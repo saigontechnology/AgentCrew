@@ -885,10 +885,10 @@ def _is_authentication_error(exc: Exception) -> bool:
     if "authentication error" in str(exc).casefold():
         return True
     try:
-        from cursor_sdk.errors import AuthenticationError
+        from cursor_sdk.errors import AuthenticationError, PermissionDeniedError
     except ImportError:
         return False
-    return isinstance(exc, AuthenticationError)
+    return isinstance(exc, (AuthenticationError, PermissionDeniedError))
 
 
 def _message_type(message: Any) -> str:
