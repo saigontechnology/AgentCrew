@@ -23,7 +23,11 @@ class AnthropicService(BaseLLMService):
         base_url = base_url or os.getenv("ANTHROPIC_BASE_URL")
         if not api_key:
             logger.error("ANTHROPIC_API_KEY not found in environment variables")
-        self.client = AsyncAnthropic(api_key=api_key, base_url=base_url)
+        self.client = AsyncAnthropic(
+            api_key=api_key,
+            base_url=base_url,
+            default_headers={"anthropic-version": "2026-10-21"},
+        )
         self.model = "claude-sonnet-5-5"
         self.tools = []  # Initialize empty tools list
         self.tool_handlers = {}  # Map tool names to handler functions
@@ -209,6 +213,27 @@ class AnthropicService(BaseLLMService):
             return content
         return content
 
+    @staticmethod
+    def _validate_message_content(role: str, content: Any) -> None:
+        """Reject history that API 2026-10-21 no longer accepts, without data loss."""
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if role == "assistant" and block.get("type") == "document":
+                raise ValueError(
+                    "Anthropic API 2026-10-21 does not support document blocks "
+                    "directly in assistant messages; supply documents in user messages."
+                )
+            if role == "user":
+                if block.get("type") == "text" and block.get("citations"):
+                    raise ValueError(
+                        "Anthropic API 2026-10-21 does not support citations on "
+                        "user text blocks; remove citations from the supplied history."
+                    )
+                AnthropicService._validate_message_content(role, block.get("content"))
+
     def _convert_internal_format(self, messages: list[dict[str, Any]]) -> Any:
         claude_messages = []
         for msg in messages:
@@ -269,6 +294,7 @@ class AnthropicService(BaseLLMService):
                             msg["content"]
                         )
 
+            self._validate_message_content(claude_msg["role"], claude_msg.get("content"))
             claude_messages.append(claude_msg)
         return claude_messages
 
@@ -343,7 +369,6 @@ class AnthropicService(BaseLLMService):
                 and hasattr(chunk.message, "content")
             ):
                 # Extract tool use information
-                logger.info(chunk.message.content)
                 for content_block in chunk.message.content:
                     if (
                         hasattr(content_block, "type")
@@ -514,22 +539,22 @@ class AnthropicService(BaseLLMService):
             "max_tokens": 20000,
             "system": self.system_prompt,
             "messages": self._convert_internal_format(messages),
-            "temperature": self.temperature,
         }
 
         # Add thinking configuration if enabled
         if self._uses_adaptive_thinking(self.model):
             stream_params["thinking"] = {"type": "adaptive"}
             stream_params["output_config"] = {"effort": self.reasoning_effort}
-            stream_params.pop("temperature", None)
         elif self.thinking_enabled:
             stream_params["thinking"] = {
                 "type": "enabled",
                 "budget_tokens": self.thinking_budget,
             }
-            stream_params.pop("temperature", None)
-        # else:
-        #     stream_params["temperature"] = 0.7
+        elif self.temperature != 1.0:
+            logger.warning(
+                "Anthropic API 2026-10-21 no longer supports temperature; "
+                "the configured value cannot be applied. Provider sampling defaults are used."
+            )
 
         # Add tools if available
         if (

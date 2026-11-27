@@ -1,16 +1,18 @@
 """Centralized helpers for AgentCrew-internal message metadata.
 
 The ``_metadata`` envelope (schema version 1) stores request-level context
-usage and opaque OpenAI Responses provider continuation state. Existing AgentCrew
+usage and opaque provider continuation state (OpenAI Responses and native Google). Existing AgentCrew
 custom history fields (``agent``, ``tool_name``, ``is_rejected``, ...) remain
 top-level and are intentionally NOT migrated in this slice.
 
 Security contract:
 
-- ``encrypted_content`` is opaque provider state. Never log, print, or dump it.
+- OpenAI ``encrypted_content`` and Google original ``parts`` are opaque provider
+  state. Never log, print, or dump them (including signatures and inline bytes).
 - Use :func:`safe_reasoning_diagnostics` to obtain non-secret facts (item IDs,
   presence, count, encrypted length) for debugging and tests.
 - Use :func:`redact_message_for_debug` before dumping messages for debugging.
+  This redacts captured provider state, not canonical visible message content.
 
 Persistence contract:
 
@@ -81,10 +83,17 @@ def attach_stream_metadata(
 ) -> None:
     """Attach captured provider stream state to an assistant message.
 
-    No-op when the stream captured no reasoning items or the message is empty.
+    Google captures original ordered parts; Responses captures reasoning items.
+    No-op when the stream captured no provider state or the message is empty.
     """
     if not message or not stream_state:
         return
+    google_state = stream_state.get("google_genai")
+    if google_state and google_state.get("parts"):
+        metadata = message.setdefault(METADATA_FIELD, {"version": METADATA_VERSION})
+        metadata.setdefault("provider_state", {})["google_genai"] = copy.deepcopy(
+            google_state
+        )
     reasoning_items = stream_state.get("reasoning_items") or []
     if not reasoning_items:
         return
@@ -211,14 +220,20 @@ def strip_internal_metadata(
 
 
 def redact_message_for_debug(message: dict[str, Any]) -> dict[str, Any]:
-    """Return a debug-safe deep copy with encrypted payloads redacted."""
+    """Copy and redact opaque OpenAI payloads and all captured Google parts.
+
+    Persisted history remains untouched for signed replay. This helper does not
+    promise secret redaction of canonical visible content or tool calls.
+    """
     redacted = copy.deepcopy(message)
+    google_state = get_google_provider_state(redacted)
+    if google_state is not None and "parts" in google_state:
+        google_state["parts"] = "<redacted>"
     state = get_responses_provider_state(redacted)
-    if state is None:
-        return redacted
-    for item in state.get("output_items", []) or []:
-        if isinstance(item, dict) and item.get("encrypted_content"):
-            item["encrypted_content"] = "<redacted>"
+    if state is not None:
+        for item in state.get("output_items", []) or []:
+            if isinstance(item, dict) and item.get("encrypted_content"):
+                item["encrypted_content"] = "<redacted>"
     return redacted
 
 
@@ -226,7 +241,8 @@ def safe_reasoning_diagnostics(message: dict[str, Any]) -> dict[str, Any]:
     """Return non-secret diagnostic facts about stored Responses reasoning state.
 
     Reports item IDs, count, and encrypted payload lengths only — never the
-    encrypted payloads themselves.
+    encrypted payloads themselves. Google original parts are never inspected or
+    returned; canonical visible message content is outside this helper's scope.
     """
     state = get_responses_provider_state(message)
     if state is None:
@@ -245,3 +261,13 @@ def safe_reasoning_diagnostics(message: dict[str, Any]) -> dict[str, Any]:
             len(item.get("encrypted_content") or "") for item in items
         ],
     }
+
+
+def get_google_provider_state(message: dict[str, Any]) -> dict[str, Any] | None:
+    """Read JSON-safe original Google parts for native signed history replay."""
+    metadata = message.get(METADATA_FIELD)
+    if not isinstance(metadata, dict):
+        return None
+    providers = metadata.get("provider_state")
+    state = providers.get("google_genai") if isinstance(providers, dict) else None
+    return state if isinstance(state, dict) else None

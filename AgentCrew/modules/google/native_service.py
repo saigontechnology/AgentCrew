@@ -9,6 +9,7 @@ from google import genai
 from google.genai import types
 from loguru import logger
 
+from AgentCrew.modules.agents.message_metadata import get_google_provider_state
 from AgentCrew.modules.llm.base import BaseLLMService, base64_to_bytes
 from AgentCrew.modules.llm.model_registry import ModelRegistry
 from AgentCrew.modules.llm.token_usage import TokenUsage
@@ -52,7 +53,7 @@ class GoogleStreamAdapter:
             # Handle any Google GenAI specific exceptions
             logger.error(f"Error in Google GenAI stream: {e!s}")
             traceback.print_exc()
-            raise StopAsyncIteration
+            raise
 
 
 class GoogleAINativeService(BaseLLMService):
@@ -70,7 +71,7 @@ class GoogleAINativeService(BaseLLMService):
             logger.error("GEMINI_API_KEY not found in environment variables")
 
         # Initialize the Google GenAI client
-        http_options = types.HttpOptions(base_url=base_url) if base_url else None
+        http_options = types.HttpOptions(api_version="v1", base_url=base_url)
         self.client = genai.Client(api_key=api_key, http_options=http_options)
 
         # Default model
@@ -95,10 +96,11 @@ class GoogleAINativeService(BaseLLMService):
     def set_think(self, budget_tokens) -> bool:
         """
         Enable or disable thinking mode with the specified token budget.
-        Currently not supported in Google GenAI.
+        Known level-based models cannot fully disable thinking: a zero request
+        selects their lowest supported level, warns, and returns False.
 
         Args:
-            budget_tokens (int): Token budget for thinking. 0 to disable thinking mode.
+            budget_tokens: minimal, low, medium, high, or 0/none for the lowest effort.
 
         Returns:
             bool: True if thinking mode is supported and successfully set, False otherwise.
@@ -109,18 +111,45 @@ class GoogleAINativeService(BaseLLMService):
             logger.warning("Thinking mode is disabled for this model.")
             return False
 
-        if budget_tokens == "0" or budget_tokens == "none":
+        levels = self._thinking_levels(self.model)
+        if str(budget_tokens) in {"0", "none"}:
+            if levels:
+                self.thinking_enabled = True
+                self.reasoning_effort = types.ThinkingLevel(levels[0])
+                logger.warning(
+                    f"{self.model} cannot disable thinking; using {levels[0]} instead."
+                )
+                return False
             self.thinking_enabled = False
-            self.reasoning_effort = types.ThinkingLevel.THINKING_LEVEL_UNSPECIFIED
-            logger.info("Thinking mode disabled.")
             return True
-        if budget_tokens not in ["minimal", "low", "medium", "high"]:
-            raise ValueError("budget_tokens must be minimal, low, medium or high")
-
+        level = str(budget_tokens).upper()
+        if level not in (levels or ("MINIMAL", "LOW", "MEDIUM", "HIGH")):
+            raise ValueError(f"Unsupported thinking level {level!r} for {self.model}")
         self.thinking_enabled = True
-        self.reasoning_effort = types.ThinkingLevel(budget_tokens.upper())
-        logger.info(f"Thinking mode enabled with budget of {budget_tokens} tokens.")
+        self.reasoning_effort = types.ThinkingLevel(level)
         return True
+
+    @staticmethod
+    def _thinking_levels(model: str) -> tuple[str, ...]:
+        if model in {"gemini-3.6-flash", "gemini-3.5-flash-lite"}:
+            return ("MINIMAL", "LOW", "MEDIUM", "HIGH")
+        if model in {"gemini-3.8-flash", "gemini-4-carbon", "gemini-4-argon",
+                     "gemini-4-hydrogen", "gemini-4-neon"}:
+            return ("LOW", "MEDIUM", "HIGH")
+        if model.startswith("gemma-4-"):
+            return ("MINIMAL", "HIGH")
+        return ()
+
+    @staticmethod
+    def _omit_sampling(model: str) -> bool:
+        return model in {
+            "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
+            "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon",
+        }
+
+    def create_stream_state(self) -> dict[str, Any]:
+        """Keep original ordered SDK parts local to one response stream."""
+        return {"google_genai": {"model": self.model, "parts": []}}
 
     def calculate_cost(
         self, input_tokens: int, output_tokens: int, cached_tokens: int = 0
@@ -162,26 +191,19 @@ class GoogleAINativeService(BaseLLMService):
         cached_tokens = 0
 
         selected_model = model_id or self.model
+        levels = self._thinking_levels(selected_model)
         thinking_config = (
-            types.ThinkingConfig(thinking_level="low")
-            if selected_model
-            in {
-                "gemini-3.8-flash",
-                "gemini-4-carbon",
-                "gemini-4-argon",
-                "gemini-4-hydrogen",
-                "gemini-4-neon",
-            }
-            else types.ThinkingConfig(thinking_budget=0)
+            types.ThinkingConfig(thinking_level=levels[0])
+            if levels else types.ThinkingConfig(thinking_budget=0)
         )
         stream_generator = await self.client.aio.models.generate_content_stream(
             model=selected_model,
-            contents=self._convert_internal_format(prompt)
+            contents=self._convert_internal_format(prompt, model=selected_model)
             if isinstance(prompt, list)
             else prompt,
             config=types.GenerateContentConfig(
                 max_output_tokens=3000,
-                temperature=temperature,
+                temperature=None if self._omit_sampling(selected_model) else temperature,
                 system_instruction=self.system_prompt,
                 thinking_config=thinking_config,
             ),
@@ -352,8 +374,9 @@ class GoogleAINativeService(BaseLLMService):
             GoogleStreamAdapter: A context manager compatible adapter
         """
         # Convert messages to Google GenAI format
-        google_messages = self._convert_internal_format(messages)
-        full_model_id = f"{self._provider_name}/{self.model}"
+        effective_model = self.model
+        google_messages = self._convert_internal_format(messages, model=effective_model)
+        full_model_id = f"{self._provider_name}/{effective_model}"
 
         # Create configuration with tools
         config = types.GenerateContentConfig(
@@ -375,6 +398,11 @@ class GoogleAINativeService(BaseLLMService):
             if forced_sample_params.presence_penalty is not None:
                 config.presence_penalty = forced_sample_params.presence_penalty
 
+        if self._omit_sampling(effective_model):
+            config.temperature = None
+            config.top_p = None
+            config.top_k = None
+
         # Add system instruction if available
         if self.system_prompt:
             config.system_instruction = self.system_prompt
@@ -391,9 +419,13 @@ class GoogleAINativeService(BaseLLMService):
             #     include_server_side_tool_invocations=True
             # )
 
-        if self.thinking_enabled:
+        levels = self._thinking_levels(effective_model)
+        if self.thinking_enabled or levels:
+            level = self.reasoning_effort if self.thinking_enabled else levels[0]
+            if levels and level not in levels:
+                raise ValueError(f"Unsupported thinking level {level!r} for {effective_model}")
             config.thinking_config = types.ThinkingConfig(
-                include_thoughts=True, thinking_level=self.reasoning_effort
+                include_thoughts=self.thinking_enabled, thinking_level=level
             )
 
         if (
@@ -406,13 +438,13 @@ class GoogleAINativeService(BaseLLMService):
 
         # Get the stream generator
         stream_generator = await self.client.aio.models.generate_content_stream(
-            model=self.model, contents=google_messages, config=config
+            model=effective_model, contents=google_messages, config=config
         )
 
         # Wrap in adapter that supports context manager protocol
         return GoogleStreamAdapter(stream_generator)
 
-    def _convert_internal_format(self, messages: list[dict[str, Any]]):
+    def _convert_internal_format(self, messages: list[dict[str, Any]], *, model: str | None = None):
         """
         Convert standard messages to Google GenAI format.
 
@@ -427,7 +459,13 @@ class GoogleAINativeService(BaseLLMService):
         # Create a conversation in Google format
         google_messages = []
 
-        for msg in messages:
+        selected_model = model or self.model
+        call_names = {}
+        last_user = max(
+            (i for i, item in enumerate(messages)
+             if item.get("role") in {"user", "consolidated"}), default=-1
+        )
+        for index, msg in enumerate(messages):
             role = msg.get("role", "")
             content = msg.get("content", "")
             if role == "user" or role == "consolidated":
@@ -464,14 +502,55 @@ class GoogleAINativeService(BaseLLMService):
                 google_messages.append(google_content)
 
             elif role == "assistant":
-                # Create an assistant message
+                state = get_google_provider_state(msg)
+                if state and state.get("model") == selected_model:
+                    parts = [Part.model_validate(part) for part in state["parts"]]
+                    calls = [part.function_call for part in parts if part.function_call]
+                    tools = msg.get("tool_calls", [])
+                    matches = len(calls) == len(tools) and all(
+                        call.name == tool.get("name")
+                        and (not call.id or call.id == tool.get("id"))
+                        for call, tool in zip(calls, tools)
+                    )
+                    if not matches and index > last_user:
+                        raise ValueError(
+                            "Google signed tool history no longer matches tool calls; "
+                            "start a new conversation or restore complete signed history."
+                        )
+                    if matches:
+                        first_call = next((part for part in parts if part.function_call), None)
+                        if (first_call and not first_call.thought_signature
+                                and index > last_user
+                                and selected_model.startswith(("gemini-3", "gemini-4"))):
+                            raise ValueError(
+                                "Google current-turn tool history is missing original thought signatures. "
+                                "Start a new conversation or restore signed Google history."
+                            )
+                        for call, tool in zip(calls, tools):
+                            call_names[tool["id"]] = (call.name, call.id)
+                        google_messages.append(Content(role="model", parts=parts))
+                        continue
+                if msg.get("tool_calls") and index > last_user and selected_model.startswith(("gemini-3", "gemini-4")):
+                    raise ValueError(
+                        "Google current-turn tool history is missing original thought signatures. "
+                        "Start a new conversation or restore signed Google history; "
+                        "unsigned legacy/cross-provider tool calls cannot be repaired."
+                    )
+                if msg.get("tool_calls") and selected_model.startswith(("gemini-3", "gemini-4")):
+                    logger.warning(
+                        "Retaining unsigned Google tool history from a completed turn. "
+                        "If v1 rejects its missing thought signatures, start a new "
+                        "conversation or restore signed Google history; no signatures "
+                        "or fallback will be fabricated."
+                    )
                 parts = []
                 if isinstance(content, list):
                     for c in content:
                         if c.get("type", "text") == "thinking":
                             parts.append(
                                 Part(
-                                    thought=c.get("thinking", None),
+                                    thought=True,
+                                    text=c.get("thinking", ""),
                                     thought_signature=c.get("signature", None),
                                 )
                             )
@@ -483,21 +562,30 @@ class GoogleAINativeService(BaseLLMService):
                 # Add tool calls if present
                 if "tool_calls" in msg:
                     for tool_call in msg["tool_calls"]:
+                        call_names[tool_call["id"]] = (tool_call.get("name", ""), tool_call["id"])
                         parts.append(
-                            Part.from_function_call(
-                                name=tool_call.get("name", ""),
+                            Part(function_call=types.FunctionCall(
+                                id=tool_call["id"], name=tool_call.get("name", ""),
                                 args=tool_call.get("arguments", {}),
-                            )
+                            ))
                         )
 
                 google_messages.append(Content(role="model", parts=parts))
 
             elif role == "tool":
-                # Tool responses need to be sent as user messages
-                tool_content = f"Tool result: {content}"
-                google_messages.append(
-                    Content(role="user", parts=[Part.from_text(text=tool_content)])
-                )
+                tool_id = msg.get("tool_call_id")
+                if tool_id not in call_names:
+                    raise ValueError(f"Google tool result {tool_id!r} has no matching function call; restore complete history.")
+                name, native_id = call_names[tool_id]
+                failed = isinstance(content, str) and content.startswith(("ERROR:", "DENIED:"))
+                part = Part(function_response=types.FunctionResponse(
+                    name=name, id=native_id,
+                    response={"error" if failed else "output": content},
+                ))
+                if index > 0 and messages[index - 1].get("role") == "tool":
+                    google_messages[-1].parts.append(part)
+                else:
+                    google_messages.append(Content(role="user", parts=[part]))
 
         return google_messages
 
@@ -539,52 +627,38 @@ class GoogleAINativeService(BaseLLMService):
                     and candidate.content
                     and candidate.content.parts is not None
                 ):
+                    if stream_state is not None:
+                        stream_state["google_genai"]["parts"].extend(
+                            part.model_dump(mode="json", exclude_none=True)
+                            for part in candidate.content.parts
+                        )
                     # get chunk text
                     for part in candidate.content.parts:
                         # get the thinking data
-                        if hasattr(part, "thought") and isinstance(part.thought, str):
-                            thinking_content += part.thought
-
-                        if hasattr(part, "text") and isinstance(part.text, str):
-                            chunk_text += part.text
+                        if isinstance(part.text, str):
+                            if part.thought:
+                                thinking_content += part.text
+                            else:
+                                chunk_text += part.text
 
                         # Check if this part has a function call
                         if hasattr(part, "function_call") and part.function_call:
                             function_call = part.function_call
 
-                            # Create a unique ID for this tool call
-                            tool_id = f"{function_call.name}_{len(tool_uses)}"
-
-                            # Check if this function is already in tool_uses
+                            tool_id = function_call.id or f"{function_call.name}_{len(tool_uses)}"
                             existing_tool = next(
-                                (
-                                    t
-                                    for t in tool_uses
-                                    if t.get("name") == function_call.name
-                                ),
-                                None,
+                                (t for t in tool_uses if t["id"] == tool_id), None
                             )
-
-                            if existing_tool:
-                                # Update the existing tool
-                                if (
-                                    hasattr(function_call, "args")
-                                    and function_call.args
-                                ):
-                                    existing_tool["input"] = function_call.args
+                            if existing_tool is not None:
+                                existing_tool["input"] = function_call.args or {}
                             else:
-                                # Create a new tool use entry
-                                tool_uses.append(
-                                    {
-                                        "id": tool_id,
-                                        "name": function_call.name,
-                                        "input": function_call.args
-                                        if hasattr(function_call, "args")
-                                        else {},
-                                        "type": "function",
-                                        "response": "",
-                                    }
-                                )
+                                tool_uses.append({
+                                    "id": tool_id,
+                                    "name": function_call.name,
+                                    "input": function_call.args or {},
+                                    "type": "function",
+                                    "response": "",
+                                })
                 if (
                     hasattr(candidate, "finish_reason")
                     and candidate.finish_reason is not None

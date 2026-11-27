@@ -6,6 +6,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from functools import cache
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -83,7 +84,7 @@ ANYDOC_FORMATS = [
 ]
 
 # Fixed provider configuration for Docling picture description.
-# Each entry has: fixed chat completions URL, API key env var, and vision model.
+# Each entry has: fixed API URL (native root for Google), API key env var, and vision model.
 # The first provider whose API key env var is set will be used.
 # Ordered by cost (cheapest first).
 PICTURE_DESCRIPTION_PROVIDERS = {
@@ -113,7 +114,7 @@ PICTURE_DESCRIPTION_PROVIDERS = {
         "model": "mimo-v2.5",
     },
     "google": {
-        "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "url": "https://generativelanguage.googleapis.com",
         "api_key_env": "GEMINI_API_KEY",
         "model": "gemini-3.5-flash-lite",
     },
@@ -308,6 +309,100 @@ def _run_async_bridge(coro) -> Any | None:
     return run_async_bridge(coro)
 
 
+@cache
+def _native_google_picture_types():
+    """Load Docling's local stage hook only when Google picture description is used."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from docling.datamodel.pipeline_options import PictureDescriptionApiOptions
+    from docling.models.stages.picture_description.picture_description_api_model import (
+        PictureDescriptionApiModel,
+    )
+    from docling.pipeline.simple_pipeline import SimplePipeline
+    from docling.pipeline.standard_pdf_pipeline import StandardPdfPipeline
+    from pydantic import Field, SecretStr
+
+    class GooglePictureOptions(PictureDescriptionApiOptions):
+        api_key: SecretStr = Field(exclude=True, repr=False)
+
+    class GooglePictureModel(PictureDescriptionApiModel):
+        """Sync Docling stage; owns and closes one native SDK client per image batch.
+
+        Docling runs enrichment synchronously (FileHandler's async API offloads
+        conversion to a worker). No async client or event loop is shared here.
+        The batch's thread pool shares only the synchronous HTTP client, with
+        a per-request timeout in milliseconds, not the SDK's default API version.
+        """
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.provenance = f"google/{self.options.params['model']}"
+
+        def _annotate_images(self, images):
+            from google import genai
+            from google.genai import types
+
+            def describe(image):
+                stream = BytesIO()
+                image.save(stream, format="PNG")
+                response = client.models.generate_content(
+                    model=self.options.params["model"],
+                    contents=[
+                        self.options.prompt,
+                        types.Part.from_bytes(
+                            data=stream.getvalue(), mime_type="image/png"
+                        ),
+                    ],
+                    config=types.GenerateContentConfig(
+                        temperature=self.options.params["temperature"],
+                        max_output_tokens=self.options.params["max_tokens"],
+                    ),
+                )
+                text = response.text
+                if not text or not text.strip():
+                    raise ValueError("Empty picture description")
+                return text.strip()
+
+            try:
+                with genai.Client(
+                    enterprise=False,
+                    api_key=self.options.api_key.get_secret_value(),
+                    http_options=types.HttpOptions(
+                        base_url=PICTURE_DESCRIPTION_PROVIDERS["google"]["url"],
+                        api_version="v1",
+                        timeout=int(self.options.timeout * 1000),
+                        client_args={"follow_redirects": False},
+                    ),
+                ) as client, ThreadPoolExecutor(max_workers=self.concurrency) as executor:
+                    yield from executor.map(describe, images)
+            except Exception:
+                raise RuntimeError(
+                    "Google v1 picture description failed; no substitution within Google adapter"
+                ) from None
+
+    class GooglePicturePipelineMixin:
+        def _get_picture_description_model(self, artifacts_path=None):
+            if not isinstance(
+                self.pipeline_options.picture_description_options, GooglePictureOptions
+            ):
+                return super()._get_picture_description_model(artifacts_path)
+            return GooglePictureModel(
+                enabled=self.pipeline_options.do_picture_description,
+                enable_remote_services=self.pipeline_options.enable_remote_services,
+                artifacts_path=artifacts_path,
+                options=self.pipeline_options.picture_description_options,
+                accelerator_options=self.pipeline_options.accelerator_options,
+            )
+
+    class GoogleSimplePipeline(GooglePicturePipelineMixin, SimplePipeline):
+        pass
+
+    class GooglePdfPipeline(GooglePicturePipelineMixin, StandardPdfPipeline):
+        pass
+
+    return GooglePictureOptions, GoogleSimplePipeline, GooglePdfPipeline
+
+
 class FileHandler:
     """Handler for handling file operations with Docling integration."""
 
@@ -412,6 +507,31 @@ class FileHandler:
 
             from .vision_preprocessing import VISION_DESCRIPTION_PROMPT
 
+            def make_options(provider, config, api_key):
+                options_type = PictureDescriptionApiOptions
+                credentials = {
+                    "headers": {
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    }
+                }
+                if provider == "google":
+                    options_type, _, _ = _native_google_picture_types()
+                    credentials = {"api_key": api_key}
+                logger.info(
+                    f"Picture description enabled with provider: {provider}, model: {config['model']}"
+                )
+                return options_type(
+                    url=AnyUrl(config["url"]),
+                    params={
+                        "model": config["model"], "temperature": 0.6, "max_tokens": 1000
+                    },
+                    concurrency=4,
+                    prompt=VISION_DESCRIPTION_PROMPT,
+                    timeout=120,
+                    **credentials,
+                )
+
             last_used_provider = GlobalConfig().get_last_used_provider()
 
             if last_used_provider:
@@ -419,54 +539,14 @@ class FileHandler:
                 if config:
                     api_key = os.getenv(config["api_key_env"])
                     if api_key:
-                        headers = {
-                            "Content-Type": "application/json",
-                            "Authorization": f"Bearer {api_key}",
-                        }
-                        params = {
-                            "model": config["model"],
-                            "temperature": 0.6,
-                            "max_tokens": 1000,
-                        }
-
-                        logger.info(
-                            f"Picture description enabled with provider: {last_used_provider}, model: {config['model']}"
-                        )
-                        return PictureDescriptionApiOptions(
-                            url=AnyUrl(config["url"]),
-                            headers=headers,
-                            params=params,
-                            concurrency=4,
-                            prompt=VISION_DESCRIPTION_PROMPT,
-                            timeout=120,
-                        )
+                        return make_options(last_used_provider, config, api_key)
 
             for provider, config in PICTURE_DESCRIPTION_PROVIDERS.items():
                 api_key = os.getenv(config["api_key_env"])
                 if not api_key:
                     continue
 
-                headers = {
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {api_key}",
-                }
-                params = {
-                    "model": config["model"],
-                    "temperature": 0.6,
-                    "max_tokens": 1000,
-                }
-
-                logger.info(
-                    f"Picture description enabled with provider: {provider}, model: {config['model']}"
-                )
-                return PictureDescriptionApiOptions(
-                    url=AnyUrl(config["url"]),
-                    headers=headers,
-                    params=params,
-                    concurrency=4,
-                    prompt=VISION_DESCRIPTION_PROMPT,
-                    timeout=120,
-                )
+                return make_options(provider, config, api_key)
 
             logger.info(
                 "No vision model available for picture description (no API keys set)"
@@ -539,19 +619,32 @@ class FileHandler:
                     pdf_pipeline_options.accelerator_options = AcceleratorOptions(
                         num_threads=2, device=AcceleratorDevice.MPS
                     )
+                pipeline_classes = {}
+                if picture_desc_options is not None and hasattr(
+                    picture_desc_options, "api_key"
+                ):
+                    _, simple_pipeline, pdf_pipeline = _native_google_picture_types()
+                    pipeline_classes = {
+                        "simple": {"pipeline_cls": simple_pipeline},
+                        "pdf": {"pipeline_cls": pdf_pipeline},
+                    }
                 self.converter = DocumentConverter(
                     format_options={
                         InputFormat.PDF: PdfFormatOption(
-                            pipeline_options=pdf_pipeline_options
+                            pipeline_options=pdf_pipeline_options,
+                            **pipeline_classes.get("pdf", {}),
                         ),
                         InputFormat.DOCX: WordFormatOption(
-                            pipeline_options=word_pipeline_options
+                            pipeline_options=word_pipeline_options,
+                            **pipeline_classes.get("simple", {}),
                         ),
                         InputFormat.XLSX: ExcelFormatOption(
-                            pipeline_options=word_pipeline_options
+                            pipeline_options=word_pipeline_options,
+                            **pipeline_classes.get("simple", {}),
                         ),
                         InputFormat.PPTX: PowerpointFormatOption(
-                            pipeline_options=word_pipeline_options
+                            pipeline_options=word_pipeline_options,
+                            **pipeline_classes.get("simple", {}),
                         ),
                     }
                 )
@@ -710,11 +803,17 @@ class FileHandler:
             self.initialize_docling_parser()
 
             if self.converter:
+                from docling.datamodel.base_models import ConversionStatus
                 from docling.exceptions import ConversionError
 
                 try:
                     logger.info(f"Processing file with Docling: {file_path}")
-                    result = self.converter.convert(file_path)
+                    result = self.converter.convert(file_path, raises_on_error=False)
+                    if result.status != ConversionStatus.SUCCESS or result.errors:
+                        errors = "; ".join(error.error_message for error in result.errors)
+                        raise ConversionError(
+                            f"Conversion returned {result.status.value}: {errors}"
+                        )
                     markdown_content = result.document.export_to_markdown()
 
                     return {
@@ -760,7 +859,7 @@ class FileHandler:
                 }
                 return message_content
         # Directly read text-based files
-        else:
+        elif mime_type not in DOCLING_FORMATS:
             try:
                 with open(file_path, "r", encoding="utf-8") as f:
                     content = f.read()

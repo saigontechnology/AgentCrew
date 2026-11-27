@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 
 class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
-    """To use this EmbeddingFunction, you must have the google.generativeai Python package installed and have a Google API key."""
+    """To use this EmbeddingFunction, you must have the google-genai Python package installed and have a Google API key."""
 
     def __init__(
         self,
@@ -25,13 +25,14 @@ class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
         api_key_env_var: str = "CHROMA_GOOGLE_GENAI_API_KEY",
     ):
         """
-        Initialize the GoogleGenerativeAiEmbeddingFunction.
+        Initialize the GoogleGenAiEmbeddingFunction.
 
         Args:
             api_key_env_var (str, optional): Environment variable name that contains your API key for the Google Generative AI API.
                 Defaults to "CHROMA_GOOGLE_GENAI_API_KEY".
             model_name (str, optional): The name of the model to use for text embeddings.
-                Defaults to "models/embedding-001".
+                The retained legacy default "models/embedding-001" is retired and
+                raises an actionable error; configure a supported model explicitly.
             task_type (str, optional): The task type for the embeddings.
                 Use "RETRIEVAL_DOCUMENT" for embedding documents and "RETRIEVAL_QUERY" for embedding queries.
                 Defaults to "RETRIEVAL_DOCUMENT".
@@ -40,7 +41,7 @@ class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
             from google import genai
         except ImportError:
             raise ValueError(
-                "The Google Generative AI python package is not installed. Please install it with `pip install google-generativeai`"
+                "The Google Generative AI python package is not installed. Please install it with `uv pip install google-genai`"
             )
 
         self.api_key_env_var = api_key_env_var
@@ -51,7 +52,9 @@ class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
         self.model_name = model_name
         self.task_type = task_type
 
-        self._genai = genai.Client(api_key=self.api_key)
+        self._genai = genai.Client(
+            api_key=self.api_key, http_options=types.HttpOptions(api_version="v1")
+        )
 
     def __call__(self, input: Documents) -> Embeddings:
         """
@@ -67,6 +70,23 @@ class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
         if not all(isinstance(item, str) for item in input):
             raise ValueError(
                 "Google Generative AI only supports text documents, not images"
+            )
+
+        if (
+            input
+            and self.model_name.removeprefix("models/") == "embedding-001"
+        ):
+            raise ValueError(
+                f"Google model {self.model_name} was retired on 2025-10-30. "
+                "Explicitly configure a supported embedding model and re-embed into "
+                "a new or rebuilt collection with compatible dimensions. Existing "
+                "collection configuration is unchanged; no fallback was attempted."
+            )
+
+        if input and self.model_name.removeprefix("models/") == "gemini-embedding-2" and self.task_type:
+            raise ValueError(
+                "gemini-embedding-2 does not support task_type; configure a supported "
+                "model/task combination explicitly. No fallback was attempted."
             )
 
         embeddings_list: list[npt.NDArray[np.float32]] = []

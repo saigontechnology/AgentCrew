@@ -126,7 +126,7 @@ async def test_existing_and_custom_claude_request_semantics_are_unchanged(
         assert "temperature" not in params
     else:
         assert "thinking" not in params
-        assert params["temperature"] == 0.7
+        assert not {"temperature", "top_p", "top_k"} & params.keys()
 
 
 @pytest.mark.asyncio
@@ -163,6 +163,9 @@ async def test_google_auxiliary_path_uses_supported_thinking_parameters(model_id
     config = params["config"].thinking_config
     if model_id in GEMINI_MODELS:
         assert config.thinking_level == "LOW"
+        assert config.thinking_budget is None
+    elif model_id == "gemini-3.6-flash":
+        assert config.thinking_level == "MINIMAL"
         assert config.thinking_budget is None
     else:
         assert config.thinking_budget == 0

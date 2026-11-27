@@ -873,7 +873,11 @@ class LocalAgent(BaseAgent):
         request_usage: dict[str, Any],
         tools_enabled: bool = True,
     ):
-        """Private async iterator implementing the stream lifecycle."""
+        """Run the stream lifecycle, refreshing owned state after model hooks.
+
+        Keep the wrapper's container identity while binding provider continuation
+        metadata to the effective request model before the SDK can yield control.
+        """
         if not self.llm:
             return
 
@@ -926,6 +930,9 @@ class LocalAgent(BaseAgent):
         # ─────────────────────────────────────────────────────────
 
         try:
+            if stream_state is not None:
+                stream_state.clear()
+                stream_state.update(self.create_stream_state() or {})
             async with await self.llm.stream_assistant_response(
                 final_messages, tools_enabled=tools_enabled
             ) as stream:

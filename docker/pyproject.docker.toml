@@ -19,15 +19,15 @@ readme = "README.md"
 dependencies = [
   "click==8.4.2",
   "python-dotenv==1.2.4",
-  "anthropic==1.0.0",
+  "anthropic==2.14.0",
   "prompt-toolkit==3.0.53",
   "rich==15.0.0",
   "pyperclip==1.11.0",
   "tavily-python==0.8.5",
-  "pillow==12.3.0",
+  "pillow==13.0.0",
   "openai==3.60.0",
   "mcp==2.3.0",
-  "google-genai==2.20.0",
+  "google-genai==3.6.1",
   "markdown==3.11.4",
   "tree-sitter-language-pack==1.15.8",
   "pywin32; sys_platform == 'win32'",
@@ -58,13 +58,13 @@ cpu = [
   "torch==2.11.0",
   "torchvision==0.26.0",
   "torchaudio==2.11.0",
-  "docling==2.122.0",
+  "docling==2.153.0",
 ]
 nvidia = [
   "torch==2.11.0",
   "torchvision==0.26.0",
   "torchaudio==2.11.0",
-  "docling==2.122.0",
+  "docling==2.153.0",
 ]
 
 redis = ["redis==8.2.0"]
