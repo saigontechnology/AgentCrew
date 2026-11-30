@@ -61,8 +61,7 @@ class SessionLifecycle:
                 await self._replay_tool_message(session_id, message, known_tool_calls)
 
     async def _replay_user_message(self, session_id: str, message: dict[str, Any]):
-        from acp import text_block
-        from acp.schema import UserMessageChunk
+        from acp.schema import TextContentBlock, UserMessageChunk
 
         content = message_content_to_text(message.get("content", ""))
         if not content.strip() or self._client_comm.conn is None:
@@ -70,7 +69,7 @@ class SessionLifecycle:
         await self._client_comm.conn.session_update(
             session_id,
             UserMessageChunk(
-                content=text_block(content),
+                content=TextContentBlock(text=content),
                 session_update="user_message_chunk",
             ),
         )

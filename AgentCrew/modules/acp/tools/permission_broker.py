@@ -3,12 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from acp import text_block, tool_content
 from acp.schema import (
     ContentToolCallContent,
     FileEditToolCallContent,
     PermissionOption,
     TerminalToolCallContent,
+    TextContentBlock,
     ToolCallUpdate,
 )
 from loguru import logger
@@ -56,7 +56,7 @@ class AcpPermissionBroker:
             return "reject"
 
         if self.conn is None:
-            return "allow_once"
+            return "reject"
 
         try:
             outcome = await self._call_client_permission(tool_use)
@@ -81,7 +81,11 @@ class AcpPermissionBroker:
                 | TerminalToolCallContent
             ]
             | None
-        ) = [tool_content(text_block(str(tool_input)))] if tool_input else None
+        ) = (
+            [ContentToolCallContent(content=TextContentBlock(text=str(tool_input)))]
+            if tool_input
+            else None
+        )
 
         tool_call_update = ToolCallUpdate(
             tool_call_id=tool_id,
@@ -129,7 +133,7 @@ class AcpPermissionBroker:
                 if selected_id == "reject_always":
                     self.always_denied.add(tool_name)
                 return "reject"
-            return "allow_once"
+            return "reject"
 
         return "reject"
 

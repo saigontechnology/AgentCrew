@@ -197,7 +197,6 @@ class AgentCrewAcpAgent(Agent):
         from acp.schema import (
             AgentCapabilities,
             AuthMethodAgent,
-            EnvVarAuthMethod,
             Implementation,
             InitializeResponse,
             McpCapabilities,
@@ -211,7 +210,7 @@ class AgentCrewAcpAgent(Agent):
 
         import AgentCrew
 
-        auth_methods: list[AuthMethodAgent | TerminalAuthMethod | EnvVarAuthMethod] = [
+        auth_methods: list[AuthMethodAgent | TerminalAuthMethod] = [
             AuthMethodAgent(
                 id="agentcrew-auth",
                 name="Agentcrew Api keys Auththenticate",
