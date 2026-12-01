@@ -270,7 +270,7 @@ agentcrew a2a-server --host 0.0.0.0 --port 41241
 | `file_editing`      | Write/modify files (search-replace blocks, backups)  | Coding and documentation agents               |
 | `web_search`        | Search the web via Tavily                            | Research and fact-checking agents             |
 | `fetch_webpage`     | Extract content from a URL                           | Research agents                               |
-| `browser`           | Full browser automation (navigate, click, form fill) | QA, web scraping, form-filling agents         |
+| `browser`           | Full browser automation (navigate, click, form fill); supports external Chromium via [`--browser-cdp-url`](CONFIGURATION.md#browser-cdp-connection) | QA, web scraping, form-filling agents         |
 | `command_execution` | Run shell commands (rate limits, audit logs)         | DevOps, code execution agents                 |
 | `memory`            | Store and retrieve conversation context              | Almost every agent                            |
 | `clipboard`         | Read/write system clipboard                          | Agents that interact with other apps          |

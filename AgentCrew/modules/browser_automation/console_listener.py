@@ -14,6 +14,7 @@ from loguru import logger
 
 BUFFER_SIZE = 500
 TAB_CHECK_INTERVAL_SECONDS = 5.0
+REMOTE_CONNECT_TIMEOUT_SECONDS = 5.0
 
 CDP_LEVEL_MAP: dict[str, str] = {
     "verbose": "debug",
@@ -34,12 +35,45 @@ def _find_page_tab_index(host: str, port: int) -> int:
     return 0
 
 
+def connect_remote_tab(
+    interface: PyChromeDevTools.ChromeInterface,
+    tab: dict[str, Any],
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Connect only the owned target, bounding the handshake and closing on stop."""
+    connection = None
+    try:
+        interface.close()
+        interface.ws = None
+        interface.tabs = [tab]
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Remote CDP connection stopped")
+        connection = websocket.create_connection(
+            tab["webSocketDebuggerUrl"],
+            timeout=REMOTE_CONNECT_TIMEOUT_SECONDS,
+            suppress_origin=True,
+        )
+        connection.settimeout(interface.timeout)
+        interface.ws = connection
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Remote CDP connection stopped")
+    except Exception:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                logger.debug("Failed to disconnect remote CDP socket")
+        interface.ws = None
+        raise RuntimeError("Remote CDP connection failed or was stopped") from None
+
+
 class ConsoleListener:
     """Captures CDP Log.entryAdded / Runtime.consoleAPICalled / Runtime.exceptionThrown
     on a dedicated ChromeInterface and stores them in a fixed-size ring buffer."""
 
     def __init__(self, debug_port: int = 9222):
         self._host = "localhost"
+        self._remote_tab: dict[str, Any] | None = None
         self._port = debug_port
 
         self._interface: PyChromeDevTools.ChromeInterface | None = None
@@ -54,11 +88,14 @@ class ConsoleListener:
         self._current_tab_index: int | None = None
         self._last_tab_check_at = 0.0
 
-    def start(self):
+    def start(self, remote_tab: dict[str, Any] | None = None):
         with self._lifecycle_lock:
             if self._thread and self._thread.is_alive():
+                if self._stop_event.is_set():
+                    logger.warning("Console listener is still stopping; restart deferred")
                 return
 
+            self._remote_tab = remote_tab
             self._stop_event.clear()
             self._current_tab_index = None
             self._last_tab_check_at = 0.0
@@ -70,8 +107,14 @@ class ConsoleListener:
                     suppress_origin=True,
                 )
                 self._reconnect_interface(force_tab_refresh=True)
+                if self._stop_event.is_set():
+                    self._close_interface()
+                    return
             except Exception as e:
-                logger.warning(f"Failed to initialize console listener: {e}")
+                if self._remote_tab is not None:
+                    logger.warning("Failed to initialize remote browser console listener")
+                else:
+                    logger.warning(f"Failed to initialize console listener: {e}")
                 self._close_interface()
                 return
 
@@ -86,8 +129,16 @@ class ConsoleListener:
     def stop(self):
         self._stop_event.set()
         with self._lifecycle_lock:
+            self._stop_event.set()
             if self._thread and self._thread.is_alive():
+                if self._interface is not None:
+                    try:
+                        self._interface.close()
+                    except Exception:
+                        logger.debug("Failed to interrupt CDP listener socket")
                 self._thread.join(timeout=3)
+                if self._thread.is_alive():
+                    return
             self._thread = None
             self._close_interface()
             self._current_tab_index = None
@@ -158,15 +209,22 @@ class ConsoleListener:
                 continue
             except Exception as e:
                 if not self._stop_event.is_set():
-                    logger.warning(f"Console listener error: {e}")
+                    if self._remote_tab is not None:
+                        logger.warning("Remote browser console listener disconnected")
+                    else:
+                        logger.warning(f"Console listener error: {e}")
                     try:
                         self._reconnect_interface(force_tab_refresh=True)
                     except Exception as reconnect_error:
                         if not self._stop_event.is_set():
-                            logger.warning(
-                                f"Listener reconnect failed: {reconnect_error}"
-                            )
+                            if self._remote_tab is not None:
+                                logger.warning("Remote console listener reconnect failed")
+                            else:
+                                logger.warning(
+                                    f"Listener reconnect failed: {reconnect_error}"
+                                )
                             self._stop_event.wait(1.0)
+        self._close_interface()
 
     def _should_refresh_tab_index(self) -> bool:
         return (
@@ -175,18 +233,27 @@ class ConsoleListener:
 
     def _refresh_tab_index(self) -> int:
         self._last_tab_check_at = time.monotonic()
+        if self._remote_tab is not None:
+            return 0
         return _find_page_tab_index(self._host, self._port)
 
     def _reconnect_interface(self, force_tab_refresh: bool):
-        if self._interface is None:
+        interface = self._interface
+        if interface is None:
             raise RuntimeError("Console listener interface is not initialized")
 
         if force_tab_refresh or self._current_tab_index is None:
             self._current_tab_index = self._refresh_tab_index()
 
-        self._interface.connect(tab=self._current_tab_index)
-        self._interface.Log.enable()
-        self._interface.Runtime.enable()
+        if self._remote_tab is not None:
+            connect_remote_tab(interface, self._remote_tab, self._stop_event)
+        else:
+            interface.connect(tab=self._current_tab_index)
+        if self._stop_event.is_set():
+            interface.close()
+            return
+        interface.Log.enable()
+        interface.Runtime.enable()
 
     def _close_interface(self):
         if self._interface:

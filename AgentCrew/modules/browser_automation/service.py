@@ -5,19 +5,21 @@ This service provides functionality to navigate web pages, click elements,
 scroll content, and extract page information using Chrome DevTools Protocol.
 """
 
+import os
 import time
 import urllib.parse
 import uuid
 from typing import Any
 
 import PyChromeDevTools
+import requests
 from html_to_markdown import ConversionOptions, PreprocessingOptions, convert
 from loguru import logger
 
 from AgentCrew.modules.utils.file_handler import optimize_image_data_uri
 
 from .chrome_manager import ChromeManager
-from .console_listener import ConsoleListener
+from .console_listener import ConsoleListener, connect_remote_tab
 from .element_extractor import (
     clean_markdown_images,
     extract_clickable_elements,
@@ -33,16 +35,26 @@ from .js_loader import JavaScriptExecutor, js_loader
 class BrowserAutomationService:
     """Service for browser automation using Chrome DevTools Protocol."""
 
-    def __init__(self, debug_port: int = 9222):
+    def __init__(self, debug_port: int = 9222, cdp_url: str | None = None):
         """
         Initialize browser automation service.
 
         Args:
-            debug_port: Port for Chrome DevTools Protocol
+            debug_port: Port for locally launched Chrome DevTools Protocol
+            cdp_url: External HTTP(S) CDP discovery origin; overrides the environment
         """
 
         self.debug_port = debug_port
-        self.chrome_manager = ChromeManager(debug_port=debug_port)
+        self._cdp_url = (
+            cdp_url
+            if cdp_url is not None
+            else os.getenv("AGENTCREW_BROWSER_CDP_URL") or None
+        )
+        self._remote_target_id: str | None = None
+        self._remote_base_url: str | None = None
+        self.chrome_manager = (
+            None if self._cdp_url is not None else ChromeManager(debug_port=debug_port)
+        )
         self.chrome_interface: PyChromeDevTools.ChromeInterface | None = None
         self._is_initialized = False
         self.uuid_to_xpath_mapping: dict[str, str] = {}
@@ -54,11 +66,96 @@ class BrowserAutomationService:
         try:
             self._console_listener.stop()
         finally:
-            if cleanup_chrome and self.chrome_manager:
-                self.chrome_manager.cleanup()
-            self._is_initialized = False
-            self.chrome_interface = None
-            self._clear_uuid_mappings()
+            try:
+                if self.chrome_interface is not None:
+                    self.chrome_interface.close()
+            except Exception:
+                logger.debug("Failed to disconnect browser CDP socket")
+            finally:
+                self.chrome_interface = None
+                self._close_remote_page()
+                if cleanup_chrome and self.chrome_manager:
+                    self.chrome_manager.cleanup()
+                self._is_initialized = False
+                self._clear_uuid_mappings()
+
+    def _close_remote_page(self) -> None:
+        target_id = self._remote_target_id
+        self._remote_target_id = None
+        if target_id is None or self._remote_base_url is None:
+            return
+        try:
+            response = requests.get(
+                f"{self._remote_base_url}/json/close/{urllib.parse.quote(target_id, safe='')}",
+                headers={"Host": "localhost"},
+                timeout=5,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+        except Exception:
+            logger.warning("Could not close the AgentCrew-owned remote browser page")
+
+    def _initialize_remote_chrome(self) -> None:
+        """Create one page in the user's default browser context, without launching."""
+        try:
+            endpoint = urllib.parse.urlsplit((self._cdp_url or "").strip())
+            if (
+                endpoint.scheme not in {"http", "https"}
+                or not endpoint.hostname
+                or endpoint.port == 0
+                or endpoint.path not in {"", "/"}
+                or endpoint.query
+                or endpoint.fragment
+            ):
+                raise ValueError("Expected an HTTP(S) CDP discovery origin")
+            self._remote_base_url = urllib.parse.urlunsplit(
+                (endpoint.scheme, endpoint.netloc, "", "", "")
+            )
+            response = requests.put(
+                f"{self._remote_base_url}/json/new?about:blank",
+                headers={"Host": "localhost"},
+                timeout=5,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            tab = response.json()
+            target_id = tab.get("id")
+            if not isinstance(target_id, str) or not target_id:
+                raise ValueError("CDP did not return a target ID")
+            self._remote_target_id = target_id
+            websocket_url = urllib.parse.urlsplit(tab["webSocketDebuggerUrl"])
+            if tab.get("type") != "page" or websocket_url.scheme not in {"ws", "wss"}:
+                raise ValueError("CDP did not return a page WebSocket")
+            tab["webSocketDebuggerUrl"] = urllib.parse.urlunsplit(
+                (
+                    "wss" if endpoint.scheme == "https" else "ws",
+                    endpoint.netloc,
+                    websocket_url.path,
+                    websocket_url.query,
+                    "",
+                )
+            )
+            self.chrome_interface = PyChromeDevTools.ChromeInterface(
+                auto_connect=False, suppress_origin=True, timeout=5
+            )
+            connect_remote_tab(self.chrome_interface, tab)
+            self._enable_chrome_domains()
+            self._console_listener.start(remote_tab=tab)
+            self._is_initialized = True
+        except Exception:
+            self._reset_browser_state(cleanup_chrome=False)
+            raise RuntimeError(
+                "Could not connect to the external CDP browser. Check --browser-cdp-url "
+                "(an HTTP(S) discovery origin), network access, and Chromium CDP support. "
+                "No local browser was launched."
+            ) from None
+
+    def _enable_chrome_domains(self) -> None:
+        self.chrome_interface.Network.enable()
+        self.chrome_interface.Page.enable()
+        self.chrome_interface.Runtime.enable()
+        self.chrome_interface.Emulation.enable()
+        self.chrome_interface.DOM.enable()
 
     def _generate_element_uuid(self) -> str:
         while True:
@@ -108,12 +205,20 @@ class BrowserAutomationService:
         """Ensure Chrome browser is running and connected."""
         if not self._is_initialized:
             self._initialize_chrome(profile)
-        if self.chrome_interface:
+        if self.chrome_interface and self._cdp_url is None:
             tab_index = self._find_page_tab()
             self.chrome_interface.connect(tab=tab_index)
 
     def _initialize_chrome(self, profile: str = "Default"):
         """Initialize Chrome browser and DevTools connection."""
+        if self._cdp_url is not None:
+            self._initialize_remote_chrome()
+            return
+        if os.getenv("AGENTCREW_DOCKER") == "true":
+            raise RuntimeError(
+                "Docker browser tools require --browser-cdp-url or "
+                "AGENTCREW_BROWSER_CDP_URL; this image does not bundle Chromium."
+            )
         try:
             if not self.chrome_manager.is_chrome_running():
                 self.chrome_manager.start_chrome_thread(profile)
@@ -133,12 +238,7 @@ class BrowserAutomationService:
             tab_index = self._find_page_tab()
             self.chrome_interface.connect(tab=tab_index)
 
-            self.chrome_interface.Network.enable()
-            self.chrome_interface.Page.enable()
-            self.chrome_interface.Runtime.enable()
-            self.chrome_interface.Emulation.enable()
-
-            self.chrome_interface.DOM.enable()
+            self._enable_chrome_domains()
 
             self._is_initialized = True
 

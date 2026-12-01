@@ -90,6 +90,12 @@ def common_options(func):
         help="Provider for LLM-backed background services (memory extraction, tool summaries, and code analysis). Uses a lightweight registered model; defaults to the primary provider.",
     )
     @click.option(
+        "--browser-cdp-url",
+        default=None,
+        envvar="AGENTCREW_BROWSER_CDP_URL",
+        help="HTTP(S) discovery URL of an externally managed Chromium CDP browser.",
+    )
+    @click.option(
         "--memory-path", default=None, help="Path to the memory database location"
     )
     @click.option(
@@ -106,7 +112,18 @@ def common_options(func):
     )
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        return func(*args, **kwargs)
+        browser_cdp_url = kwargs.pop("browser_cdp_url", None)
+        if browser_cdp_url is None:
+            return func(*args, **kwargs)
+        previous_url = os.environ.get("AGENTCREW_BROWSER_CDP_URL")
+        os.environ["AGENTCREW_BROWSER_CDP_URL"] = browser_cdp_url
+        try:
+            return func(*args, **kwargs)
+        finally:
+            if previous_url is None:
+                os.environ.pop("AGENTCREW_BROWSER_CDP_URL", None)
+            else:
+                os.environ["AGENTCREW_BROWSER_CDP_URL"] = previous_url
 
     return wrapper
 
@@ -206,7 +223,11 @@ class ApplicationSetup:
     async def shutdown(self) -> None:
         """Release application-owned plugin, remote-agent, and dedicated LLM resources."""
         try:
-            await self.shutdown_plugins()
+            try:
+                await self.shutdown_plugins()
+            finally:
+                if self.services and self.services.get("browser") is not None:
+                    await asyncio.to_thread(self.services["browser"].cleanup)
         finally:
             try:
                 await self._close_memory_service()

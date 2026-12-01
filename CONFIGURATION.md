@@ -645,10 +645,56 @@ export AGENTCREW_MODEL_ID="YOUR_MODEL_ID"
 | `AGENTCREW_VISION_CONCURRENCY` | Maximum concurrent document-image descriptions. |
 | `AGENTCREW_VISION_CACHE_PATH` | Directory for the vision-description cache. |
 | `AGENTCREW_VISION_CACHE_DISABLED` | Set to `true` to disable the vision-description cache. |
-| `AGENTCREW_BROWSER_PROFILE_PATH` | Browser automation profile directory. |
+| `AGENTCREW_BROWSER_CDP_URL` | External Chromium HTTP(S) CDP discovery origin, e.g. `http://browser:9223`. Overridden by the common `--browser-cdp-url` option. Connections are lazy. |
+| `AGENTCREW_BROWSER_PROFILE_PATH` | Local browser automation profile directory; ignored when attaching to external CDP. |
 
 `AGENTCREW_DISABLE_GUI` and `AGENTCREW_DOCKER` are internal process-set flags,
 not normal user configuration.
+
+## Browser CDP Connection
+
+`--browser-cdp-url` is shared by `chat` (console and GUI), `job`, `acp`, and
+`a2a-server` in both the ordinary and Docker CLIs:
+
+```bash
+agentcrew chat --console --browser-cdp-url http://127.0.0.1:9222
+agentcrew job --browser-cdp-url http://127.0.0.1:9222 "Inspect the website"
+export AGENTCREW_BROWSER_CDP_URL=http://127.0.0.1:9222
+agentcrew acp
+```
+
+Supply an **HTTP(S) origin**, not a `ws://.../devtools/browser/...` URL or a
+`/json/version` URL. The browser must expose Chromium's `PUT /json/new` and
+`GET /json/close/{targetId}` HTTP endpoints and page WebSockets. Firefox,
+WebDriver-only servers, and WebSocket-only gateways are not compatible.
+TLS verification remains enabled for HTTPS. Discovery requests use
+`Host: localhost` for Chromium's DNS-rebinding protection; a TLS/reverse proxy
+must accept that Host header and expose the standard paths at its root.
+Advertised page WebSockets use the supplied origin's host, port, and transport,
+so loopback addresses returned by a remote browser do not redirect AgentCrew
+to its own localhost. CDP versions and optional domains vary by Chromium build.
+
+The option overrides `AGENTCREW_BROWSER_CDP_URL` for that command only. Without
+either, ordinary desktop installations keep their existing local Chrome launch
+behavior. The lean Docker image instead requires a remote endpoint **only when
+a browser tool is used**; other features do not require a browser.
+
+Attachment happens on the first browser operation, with no browser launch,
+download, or silent local fallback on failure. AgentCrew creates a new page in
+the browser's existing default context and shares that context's cookies and
+sessions; it does not select or navigate a pre-existing tab. The `profile`
+browser-tool argument and `AGENTCREW_BROWSER_PROFILE_PATH` apply only to local
+launches. Cleanup disconnects both CDP clients and closes only the page created
+by AgentCrew, never the external browser or its existing tabs. If the endpoint
+becomes unreachable during cleanup, the owned page may remain open.
+
+CDP grants extensive browser privileges. Use a dedicated browser profile and
+keep the endpoint on a trusted/private network or behind controlled access.
+Never publish an unauthenticated debugging port to the Internet. Prefer an
+environment variable over putting credential-bearing URLs in shell history;
+AgentCrew's connection errors omit endpoint details.
+See the [Docker browser setup](docker/DOCKER.md#external-browser-cdp) for headless
+Chromium commands and container networking examples.
 
 ## Configuration Resolution
 
