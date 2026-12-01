@@ -431,11 +431,11 @@ class BrowserAutomationService:
                 ConversionOptions(
                     strip_newlines=True,
                     extract_metadata=False,
+                    preprocessing=PreprocessingOptions(
+                        remove_navigation=False, remove_forms=False, preset="minimal"
+                    ),
                 ),
-                PreprocessingOptions(
-                    remove_navigation=False, remove_forms=False, preset="minimal"
-                ),
-            )
+            ).content
             if not raw_markdown_content:
                 return {"success": False, "error": "Could not convert HTML to markdown"}
 

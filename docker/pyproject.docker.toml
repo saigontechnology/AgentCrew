@@ -37,7 +37,7 @@ dependencies = [
   "xmltodict==1.0.4",
   "jsonref==1.1.0",
   "pychromedevtools==1.0.4",
-  "html-to-markdown==2.30.0",
+  "html-to-markdown==3.24.0",
   "loguru==0.7.3",
   "jsonschema==4.26.0",
   "tomli-w==1.2.0",
