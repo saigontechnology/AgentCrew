@@ -52,7 +52,8 @@ stay in control, orchestrating the team from one interface.
 ### 1. Install (10 seconds)
 
 Standard prebuilt installation on macOS requires **macOS 15 or later** because of
-HTML-to-Markdown 3.x wheels. Source builds on older macOS versions are unverified.
+HTML-to-Markdown 3.x and Tree-sitter language pack wheels. Source builds on older
+macOS versions are unverified.
 
 **macOS / Linux**
 

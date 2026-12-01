@@ -12,7 +12,8 @@ you will have a working team of specialists that can hand off work to each other
 
 - A computer running macOS, Linux, or Windows (with Python 3.12 or later)
 - For standard prebuilt installation on macOS: **macOS 15 or later**, required by
-  HTML-to-Markdown 3.x wheels. Source builds on older macOS versions are unverified.
+  HTML-to-Markdown 3.x and Tree-sitter language pack wheels. Source builds on older
+  macOS versions are unverified.
 - About 30 minutes
 - One of the following:
   - An **OpenCode Go subscription** (curated open-source models, no API key needed)

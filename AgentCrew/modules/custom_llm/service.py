@@ -264,23 +264,26 @@ class CustomLLMService(OpenAIService):
             request_params["reasoning_effort"] = self._non_stream_reasoning_effort
         stream = await self.client.chat.completions.create(**request_params)
 
-        async for chunk in stream:
-            if (
-                chunk.choices
-                and hasattr(chunk.choices[0].delta, "content")
-                and chunk.choices[0].delta.content is not None
-            ):
-                result_text += chunk.choices[0].delta.content
-            if hasattr(chunk, "usage") and chunk.usage:
-                if hasattr(chunk.usage, "prompt_tokens"):
-                    input_tokens = chunk.usage.prompt_tokens
-                if hasattr(chunk.usage, "completion_tokens"):
-                    output_tokens = chunk.usage.completion_tokens
+        try:
+            async for chunk in stream:
                 if (
-                    hasattr(chunk.usage, "prompt_tokens_details")
-                    and chunk.usage.prompt_tokens_details
-                ) and hasattr(chunk.usage.prompt_tokens_details, "cached_tokens"):
-                    cached_tokens = chunk.usage.prompt_tokens_details.cached_tokens or 0
+                    chunk.choices
+                    and hasattr(chunk.choices[0].delta, "content")
+                    and chunk.choices[0].delta.content is not None
+                ):
+                    result_text += chunk.choices[0].delta.content
+                if hasattr(chunk, "usage") and chunk.usage:
+                    if hasattr(chunk.usage, "prompt_tokens"):
+                        input_tokens = chunk.usage.prompt_tokens
+                    if hasattr(chunk.usage, "completion_tokens"):
+                        output_tokens = chunk.usage.completion_tokens
+                    if (
+                        hasattr(chunk.usage, "prompt_tokens_details")
+                        and chunk.usage.prompt_tokens_details
+                    ) and hasattr(chunk.usage.prompt_tokens_details, "cached_tokens"):
+                        cached_tokens = chunk.usage.prompt_tokens_details.cached_tokens or 0
+        finally:
+            await stream.close()
 
         if cached_tokens:
             input_tokens = input_tokens - cached_tokens

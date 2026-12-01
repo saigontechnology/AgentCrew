@@ -1,5 +1,6 @@
 """Four-language static validation, without interpreter or dependency execution."""
 
+from importlib.metadata import version
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -35,7 +36,9 @@ def test_installed_parser_accepts_valid_utf8_and_rejects_invalid(
     assert (
         result["validator"] == "ast.parse+compile"
         if language == "python"
-        else result["validator"].startswith("tree-sitter-language-pack/1.15.8:")
+        else result["validator"].startswith(
+            f"tree-sitter-language-pack/{version('tree-sitter-language-pack')}:"
+        )
     )
     with pytest.raises(ValueError, match="syntax validation failed"):
         validate_script("scripts/check" + extension, language, invalid)

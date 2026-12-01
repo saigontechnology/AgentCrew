@@ -636,7 +636,7 @@ export AGENTCREW_MODEL_ID="YOUR_MODEL_ID"
 | `ANTHROPIC_BASE_URL` | Anthropic-compatible API base URL override. |
 | `OPENAI_BASE_URL` | OpenAI-compatible API base URL override. |
 | `GEMINI_BASE_URL` | Gemini API base URL override. |
-| `TOGETHER_BASE_URL` | Together API base URL override. |
+| `TOGETHER_BASE_URL` | Together OpenAI-compatible API base URL override (default `https://api.together.ai/v1`). |
 | `XAI_OAUTH_CLIENT_ID` | Optional override for the built-in xAI OAuth client ID. |
 | `CURSOR_API_KEY` | Cursor Agent SDK credential. |
 | `A2A_SERVER_API_KEY` | Inbound A2A server authentication key; equivalent to the `a2a-server --api-key` option. |
@@ -801,3 +801,21 @@ after verifying recovery/backups should an operator deliberately remove a skip
 marker to re-enable confirmed backup completion. Do not point the recovery
 command at an active SQLite store. The standalone CLI and its explicit
 `--discard-old-memory` option remain separate from startup's artifact backup.
+
+## Together AI transport
+
+Together remains a separate provider: use `TOGETHER_API_KEY`, not an OpenAI key.
+Requests use the OpenAI SDK against Together-hosted **Chat Completions**
+(`https://api.together.ai/v1/chat/completions` by default). `TOGETHER_BASE_URL`
+overrides the API root, including its `/v1` or proxy path. The native `together`
+Python package is no longer required. Model IDs, catalog prices, context limits,
+and provider selection are unchanged.
+
+Together currently documents Responses support for only GLM-5.2, GLM-5.3,
+GLM-5.3 Flash, and DeepSeek V4.1 Flash. Other models may return malformed Responses
+output, so AgentCrew consistently uses Chat Completions for the full Together
+catalog. It does not retry with another endpoint, account, or model. Thinking
+controls and output remain model-specific; supported Together reasoning fields
+are handled through the compatibility adapter. See the official
+[OpenAI compatibility](https://docs.together.ai/docs/inference/openai-compatibility)
+and [Responses limitations](https://docs.together.ai/docs/inference/responses-api).
