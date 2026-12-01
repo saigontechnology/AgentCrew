@@ -423,8 +423,14 @@ async def test_entrypoint_owns_cleanup_without_changing_transport(tmp_path):
         assert host._closing and host._sessions == {}
 
 
-@pytest.mark.parametrize("client_python", [sys.executable, os.environ.get("ACP_OLD_CLIENT_PYTHON")])
-def test_isolated_stdio_client_roundtrip(tmp_path, client_python):
+@pytest.mark.parametrize(
+    "client_python, expected_sdk_version",
+    [
+        pytest.param(sys.executable, "1.1.0", id="target"),
+        pytest.param(os.environ.get("ACP_OLD_CLIENT_PYTHON"), "0.12.1", id="legacy"),
+    ],
+)
+def test_isolated_stdio_client_roundtrip(tmp_path, client_python, expected_sdk_version):
     if client_python is None:
         pytest.fail("Set ACP_OLD_CLIENT_PYTHON to an isolated actual 0.12.1 SDK environment")
     env = {
@@ -436,7 +442,11 @@ def test_isolated_stdio_client_roundtrip(tmp_path, client_python):
         env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30, check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "stdio v1 compatibility passed" in result.stdout
+    expected_marker = f"ACP {expected_sdk_version} stdio v1 compatibility passed"
+    assert expected_marker in result.stdout.splitlines(), (
+        f"ACP client SDK version mismatch: expected {expected_sdk_version}; "
+        f"probe output: {result.stdout!r}"
+    )
 
 
 @pytest.mark.asyncio

@@ -7,7 +7,7 @@ Verified on 2026-11-30 against PyPI and official upstream release notes:
 - `agent-client-protocol`: **0.12.1 -> 1.1.0**, latest stable, non-yanked release.
 - Published 2026-11-26; SDK requires Python `>=3.10,<3.16`.
 - Stable generated schema is `schema-v1.35.0`; protocol version remains **1**.
-- Parent: `cb9143a982da456caf200f73936d5cea6bd49766`.
+- Migration parent: `cb9143a982da456caf200f73936d5cea6bd49766`.
 - Branch: `chore/migrate-acp-sdk`.
 - Worktree: `/home/quytruong/source/github.com/daltonnyx/AgentCrew-migrate-acp-sdk`.
 - Delivery is a local commit only. Leave the clean worktree open for Architect review.
@@ -143,6 +143,109 @@ Not tested: real editor applications, interactive Codex login, live providers,
 live MCP services, real terminal execution, full application/Docker image build,
 GUI/audio/GPU, macOS/Windows, other Python minor versions, all optional extras,
 or experimental v2/HTTP/WebSocket transports. No claim of full-release readiness.
+
+## Architect review follow-up: exact client SDK identity
+
+Follow-up parent: `8eeaffb4a1e3606bec0f3351513e70e23c8ca450`. This bounded
+verification-only change modifies this report and `test_acp_v1_migration.py`.
+Production source, compatibility probe helper, manifests and lock are unchanged.
+
+The stdio test now explicitly pairs each interpreter with an expected installed
+SDK version: `target` = **1.1.0**, `legacy` = **0.12.1**. It requires the exact
+version-bearing success line printed by the existing child probe, which obtains
+the installed version from `importlib.metadata.version`. A generic compatibility
+success marker no longer suffices. A missing legacy interpreter still fails;
+there is no fallback, skip, xfail, fake SDK or weakened protocol assertion.
+
+Refreshed final checks on the unchanged task-owned environments:
+
+| Follow-up check | Result |
+| --- | --- |
+| Combined selection | **53 passed, 95 deselected**, one existing AnyIO warning |
+| Docker-default host | **25 passed**, one existing AnyIO warning |
+| Actual slim container, network disabled | **25 passed**, one existing AnyIO warning |
+| Controlled wrong-version legacy counterfactual | **Expected rejection**, described below |
+| No-bytecode syntax, changed Python file | **1 passed** |
+| Ruff 0.17.6, changed Python file | **0 findings**, empty statistics and JSON `[]` |
+| `git diff --check` | **Passed** |
+
+The first three rows of the earlier final-validation table were rerun with exact
+version enforcement. Its other rows retain the original migration evidence;
+no installation, dependency downgrade, lock solve or extra import probe was needed.
+The slim invocation also reports the harmless uv warning that `--no-sync` has no
+effect alongside `--no-project`; it reuses the existing explicit interpreter.
+All historical policy, baseline, warning and untested-limit statements above
+remain applicable.
+
+For the counterfactual, `ACP_OLD_CLIENT_PYTHON` deliberately pointed to the real
+**1.1.0** host interpreter, without changing either environment. Only `[legacy]`
+ran: pytest exited **1**, with **1 failed** as expected. The child itself exited
+**0**, stderr was empty, and stdout was exactly:
+
+```text
+ACP 1.1.0 stdio v1 compatibility passed
+```
+
+The sole assertion failure was:
+
+```text
+ACP client SDK version mismatch: expected 0.12.1; probe output: 'ACP 1.1.0 stdio v1 compatibility passed\n'
+```
+
+JUnit inspection confirmed exactly one legacy testcase, one version-mismatch
+failure, and no errors or skips. This is separately captured expected-failure
+counterfactual evidence, **not a failing final positive suite**. No real terminal
+command, live provider call, external MCP connection or private data was used.
+
+### Follow-up reproduction
+
+The combined command in the next section is unchanged and was rerun. For the
+Docker-default host rerun, use the same sanitized environment and legacy client,
+set `UV_PROJECT_ENVIRONMENT=/tmp/agentcrew-acp-docker-venv`, and select only
+`verification/dependencies/test_acp_v1_migration.py` (without `-k`).
+
+Exact slim runtime invocation (reuses existing environments):
+
+```bash
+docker run --rm --network none -v "$PWD:/src:ro" \
+  -v /tmp/agentcrew-acp-slim-state:/state \
+  -v "$(command -v uv):/usr/local/bin/uv:ro" -w /src \
+  -e PYTHON_DOTENV_DISABLED=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  -e PYTHONPATH=/src -e HOME=/state/home \
+  -e AGENTCREW_CONFIG_PATH=/state/home/config.json \
+  -e ACP_OLD_CLIENT_PYTHON=/state/oldclient/bin/python python:3.12-slim \
+  uv run --no-project --no-sync --python /state/venv/bin/python python -B \
+  -m pytest -q -p no:cacheprovider -o asyncio_default_fixture_loop_scope=function \
+  verification/dependencies/test_acp_v1_migration.py
+```
+
+Exact negative invocation, intentionally expected to exit 1:
+
+```bash
+env -i PATH="$PATH" HOME=/tmp/agentcrew-acp-offline-home \
+  PYTHONPATH="$PWD" PYTHON_DOTENV_DISABLED=1 PYTHONDONTWRITEBYTECODE=1 \
+  AGENTCREW_CONFIG_PATH=/tmp/agentcrew-acp-offline-home/config.json \
+  ACP_OLD_CLIENT_PYTHON=/tmp/agentcrew-acp-migration-venv/bin/python \
+  UV_PROJECT_ENVIRONMENT=/tmp/agentcrew-acp-migration-venv \
+  uv run --no-sync python -B -m pytest -q -p no:cacheprovider \
+  -o asyncio_default_fixture_loop_scope=function \
+  --junitxml=/tmp/agentcrew-acp-version-negative.xml \
+  'verification/dependencies/test_acp_v1_migration.py::test_isolated_stdio_client_roundtrip[legacy]'
+```
+
+Follow-up syntax uses the same sanitized host environment with:
+`uv run --no-sync python -B .agents/skills/agentcrew-focused-validation/scripts/validate.py verification/dependencies/test_acp_v1_migration.py`.
+Lint commands: `uvx ruff --version`, followed by
+`uvx ruff check --no-cache --statistics verification/dependencies/test_acp_v1_migration.py`
+and the same check with `--output-format json` instead of `--statistics`.
+No automatic fixes were used.
+
+Preserved follow-up logs under `/tmp/`: `agentcrew-acp-version-combined.log`,
+`agentcrew-acp-version-docker.log`, `agentcrew-acp-version-slim.log`,
+`agentcrew-acp-version-negative.log`, `agentcrew-acp-version-negative.xml`,
+`agentcrew-acp-version-syntax.log`, `agentcrew-acp-version-ruff-version.log`,
+`agentcrew-acp-version-ruff-statistics.log`, and `agentcrew-acp-version-ruff.json`.
+Original migration logs and environments remain intact.
 
 ## Reproduction and task-owned artifacts
 
