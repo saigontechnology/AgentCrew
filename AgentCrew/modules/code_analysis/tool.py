@@ -347,7 +347,7 @@ def get_find_files_tool_handler(service_instance: FileSearchService) -> Callable
         """
         pattern = params.get("pattern")
         directory = params.get("directory", "./")
-        max_results = params.get("max_results")
+        max_results = params.get("max_results", 50)
 
         if not pattern:
             error_msg = "Parameter 'pattern' is required but was not provided"

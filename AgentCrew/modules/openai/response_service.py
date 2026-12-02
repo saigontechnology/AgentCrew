@@ -355,6 +355,8 @@ class OpenAIResponseService(BaseLLMService):
             # Already in Response API format
             converted_tool = tool_definition
 
+        converted_tool["strict"] = False
+
         self.tools.append(converted_tool)
 
         tool_name = converted_tool["name"]

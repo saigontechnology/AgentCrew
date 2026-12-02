@@ -823,6 +823,9 @@ class MessageHandler:
         except Exception as e:
             from openai import APIError
 
+            if isinstance(e, APIError):
+                logger.debug(f"{e.body}")
+
             if (
                 tool_loop_guard.tools_enabled
                 and isinstance(e, APIError)
