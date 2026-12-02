@@ -26,7 +26,7 @@ from AgentCrew.modules.llm.model_selection import (
 )
 from AgentCrew.modules.llm.reasoning_selection import (
     REASONING_LEVELS,
-    apply_reasoning_to_service,
+    apply_startup_reasoning,
     default_reasoning_for_service,
     resolve_reasoning_selection,
     validate_reason_effort,
@@ -572,7 +572,7 @@ class ApplicationSetup:
             None,
             default_reasoning_for_service(llm_service),
         )
-        apply_reasoning_to_service(llm_service, base_reasoning.level, explicit=False)
+        apply_startup_reasoning(llm_service, base_reasoning)
 
         memory_service = None
         context_service = None
@@ -986,9 +986,7 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                     validate_reason_effort(agent_def.get("reason_effort")),
                     default_reasoning_for_service(agent_llm),
                 )
-                apply_reasoning_to_service(
-                    agent_llm, reasoning.level, explicit=reasoning.is_explicit
-                )
+                reasoning = apply_startup_reasoning(agent_llm, reasoning)
 
                 agent = LocalAgent(
                     name=agent_def["name"],

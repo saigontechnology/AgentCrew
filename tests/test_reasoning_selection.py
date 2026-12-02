@@ -649,7 +649,7 @@ class TestSetupAgentsReasoning:
         assert agent_b.reasoning_selection.level == "high"
         assert agent_a.llm is not agent_b.llm
 
-    def test_non_thinking_config_effort_raises(self, agents_env, monkeypatch):
+    def test_non_thinking_config_effort_falls_back(self, agents_env, monkeypatch):
         setup, _, _ = agents_env
         monkeypatch.setattr(
             AgentManager,
@@ -672,8 +672,12 @@ class TestSetupAgentsReasoning:
             detected_model_id=None,
         )
         services = setup.setup_services(runtime, need_memory=False)
-        with pytest.raises(ValueError):
-            setup.setup_agents(services, "agents.toml", runtime_model=runtime)
+        manager = setup.setup_agents(services, "agents.toml", runtime_model=runtime)
+        agent = manager.get_local_agent("a")
+        assert agent.reasoning_selection == ReasoningSelection(
+            None, ReasoningSource.MODEL_DEFAULT
+        )
+        assert agent.llm.reasoning_effort is None
 
     def test_a2a_standalone_applies_per_agent_reasoning(self, agents_env, monkeypatch):
         setup, _, llm_manager = agents_env

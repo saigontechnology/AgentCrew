@@ -155,3 +155,30 @@ def apply_reasoning_to_service(
             f"Reasoning effort '{level}' is not supported by the selected model."
         )
     return True
+
+
+def apply_startup_reasoning(
+    service: BaseLLMService,
+    selection: ReasoningSelection,
+) -> ReasoningSelection:
+    """Apply startup reasoning, falling back only to the selected model's default.
+
+    Keep supported CLI/config selections unchanged. If the provider rejects an
+    override, return the effective model-default selection so agent lifecycle
+    code does not retain the rejected override. An absent default follows the
+    service's existing unconfigured/disabled reasoning semantics.
+    """
+    try:
+        apply_reasoning_to_service(
+            service, selection.level, explicit=selection.is_explicit
+        )
+        return selection
+    except ValueError:
+        if not selection.is_explicit:
+            raise
+
+    fallback = ReasoningSelection(
+        default_reasoning_for_service(service), ReasoningSource.MODEL_DEFAULT
+    )
+    apply_reasoning_to_service(service, fallback.level, explicit=False)
+    return fallback
