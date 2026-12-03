@@ -781,6 +781,47 @@ def test_close_closes_only_requested_owned_id(monkeypatch):
         service.cleanup()
 
 
+def test_failed_explicit_target_does_not_clear_active_content():
+    from AgentCrew.modules.browser_automation.tool import (
+        get_browser_get_content_tool_handler,
+    )
+
+    pages = [dict(TARGET), _page("second-page")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    service.open_target("https://example.com", activate=True)
+    active = service._active_session
+    inactive = service._registry.get(TARGET["id"])
+    active.last_page_content = "active-content"
+    service._last_page_content = "active-content"
+    inactive.last_page_content = "first-content"
+    interface = service.chrome_interface
+    handler = get_browser_get_content_tool_handler(service)
+    try:
+        service.remember_page_content("", "missing-page")
+        with pytest.raises(RuntimeError):
+            asyncio.run(handler(target_id="missing-page"))
+        assert active.last_page_content == "active-content"
+        assert service._last_page_content == "active-content"
+        assert inactive.last_page_content == "first-content"
+        assert service.chrome_interface is interface
+        assert service._remote_target_id == "second-page"
+
+        service.get_page_content = Mock(
+            return_value={"success": True, "content": "fresh-first", "url": "about:blank"}
+        )
+        service.capture_screenshot = Mock(return_value={"success": False})
+        asyncio.run(handler(target_id=TARGET["id"]))
+        assert inactive.last_page_content == "fresh-first"
+        assert active.last_page_content == "active-content"
+        assert service._last_page_content == "active-content"
+        assert service.chrome_interface is interface
+        assert service._remote_target_id == "second-page"
+    finally:
+        service.cleanup()
+
+
 def test_element_uuid_from_another_target_is_not_used_implicitly():
     pages = [dict(TARGET), _page("second-page")]
     browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))

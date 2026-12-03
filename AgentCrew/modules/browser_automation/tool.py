@@ -191,7 +191,8 @@ def get_browser_get_content_tool_handler(
         if target_id:
             screenshot_kwargs["target_id"] = target_id
         result = browser_service.get_page_content(**content_kwargs)
-        browser_service.remember_page_content(result.get("content", ""), target_id)
+        if result.get("success"):
+            browser_service.remember_page_content(result.get("content", ""), target_id)
         context_image = browser_service.capture_screenshot(**screenshot_kwargs)
 
         if result["success"]:

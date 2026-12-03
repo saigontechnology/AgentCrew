@@ -866,9 +866,11 @@ class BrowserAutomationService:
     def remember_page_content(self, content: str, target_id: str | None = None) -> None:
         registry = getattr(self, "_registry", None)
         active = getattr(self, "_active_session", None)
-        if target_id and registry is not None:
-            session = registry.get(target_id)
-            if session is not None and session is not active:
+        if target_id:
+            session = registry.get(target_id) if registry is not None else None
+            if session is None:
+                return
+            if session is not active:
                 session.last_page_content = content
                 return
         self._last_page_content = content
