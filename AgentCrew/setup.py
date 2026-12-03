@@ -385,6 +385,7 @@ class ApplicationSetup:
             "REFUSELESS_API_KEY",
             "TAVILY_API_KEY",
             "KEENABLE_API_KEY",
+            "SPECSTREAM_API_KEY",
             "VOYAGE_API_KEY",
             "ELEVENLABS_API_KEY",
             "CURSOR_API_KEY",
@@ -667,24 +668,32 @@ class ApplicationSetup:
 
         clipboard_service = ClipboardService()
 
+        web_search_provider = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
         try:
-            if os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower() == "keenable":
+            if web_search_provider == "keenable":
                 from AgentCrew.modules.web_search import KeenableSearchService
 
                 search_service = KeenableSearchService()
+            elif web_search_provider == "specstream":
+                from AgentCrew.modules.web_search import SpecStreamSearchService
+
+                search_service = SpecStreamSearchService()
             else:
                 from AgentCrew.modules.web_search import TavilySearchService
 
                 search_service = TavilySearchService()
         except ValueError as e:
-            click.echo(
-                f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
-                "   Without web search, agents cannot look up current information, recent events,\n"
-                "   documentation, or real-time data from the internet.\n"
-                "   \U0001f4a1 Get a free Tavily API key (no credit card, 1,000 calls/month) at:\n"
-                "   https://app.tavily.com/\n"
-                "   Then set it via the TAVILY_API_KEY environment variable or config.json."
-            )
+            if web_search_provider == "specstream":
+                click.echo(f"\u26a0\ufe0f Web search tools not available: {e!s}")
+            else:
+                click.echo(
+                    f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
+                    "   Without web search, agents cannot look up current information, recent events,\n"
+                    "   documentation, or real-time data from the internet.\n"
+                    "   \U0001f4a1 Get a free Tavily API key (no credit card, 1,000 calls/month) at:\n"
+                    "   https://app.tavily.com/\n"
+                    "   Then set it via the TAVILY_API_KEY environment variable or config.json."
+                )
             search_service = None
         except Exception as e:
             click.echo(f"\u26a0\ufe0f Web search tools not available: {e!s}")
