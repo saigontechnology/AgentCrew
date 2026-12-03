@@ -1,11 +1,16 @@
 import asyncio
 import base64
 import json
+import threading
 import time
+import urllib.request
 from types import SimpleNamespace
 
 import httpx2
+import jsonref
 import pytest
+import requests
+from loguru import logger
 from mcp import MCPError
 from mcp.client.auth import AuthorizationCodeResult
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -37,9 +42,12 @@ from AgentCrew.modules.mcpclient.config import (
     MCPServerConfig,
 )
 from AgentCrew.modules.mcpclient.service import (
+    _EXTERNAL_SCHEMA_REF_MESSAGE,
     MCPService,
     MCPToolError,
+    _assert_same_document_schema_refs,
     _MCPSessionScope,
+    _reject_external_schema_loader,
 )
 
 
@@ -1470,3 +1478,315 @@ class TestScopeTeardownCancellation:
             task for task in asyncio.all_tasks() if task is not asyncio.current_task()
         ]
         assert pending == []
+
+
+LOCAL_FILE_MARKER = "LOCAL_FILE_MARKER"
+_EXTERNAL_SCHEMA_REFS = (
+    "file:///tmp/agentcrew-schema-ref-marker.json",
+    "http://example.invalid/schema.json",
+    "https://example.invalid/schema.json",
+    "relative/schema.json",
+    'data:application/json,{"type":"string"}',
+)
+
+
+class _SchemaFetchProbe:
+    def __init__(self):
+        self.calls = []
+
+    def urlopen(self, url, *args, **kwargs):
+        self.calls.append(("urlopen", url))
+        payload = json.dumps({"const": LOCAL_FILE_MARKER}).encode()
+
+        class _Body:
+            def read(self, *args, **kwargs):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return _Body()
+
+    def requests_get(self, url, *args, **kwargs):
+        self.calls.append(("requests.get", url))
+
+        class _Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self, **kwargs):
+                return {"const": LOCAL_FILE_MARKER}
+
+        return _Response()
+
+    def jsonloader(self, uri, **kwargs):
+        self.calls.append(("jsonloader", uri))
+        return {"const": LOCAL_FILE_MARKER}
+
+
+def _install_schema_fetch_probe(monkeypatch):
+    probe = _SchemaFetchProbe()
+    monkeypatch.setattr(urllib.request, "urlopen", probe.urlopen)
+    monkeypatch.setattr(jsonref, "urlopen", probe.urlopen)
+    monkeypatch.setattr(requests, "get", probe.requests_get)
+    monkeypatch.setattr(jsonref, "jsonloader", probe.jsonloader)
+    return probe
+
+
+def _schema_tool(name, schema):
+    return Tool(
+        name=name,
+        description="Resolve a city without reading local files",
+        input_schema=schema,
+    )
+
+
+def _city_schema():
+    return {
+        "type": "object",
+        "properties": {
+            "city": {
+                "$ref": "#/$defs/City",
+                "description": "City name",
+            }
+        },
+        "$defs": {"City": {"type": "string"}},
+    }
+
+
+def _capture_loguru():
+    records = []
+    sink_id = logger.add(lambda message: records.append(str(message)), format="{message}")
+    return records, sink_id
+
+
+class TestMCPSchemaRefResolution:
+    def test_loader_rejects_without_including_uri_or_body(self):
+        uri = _EXTERNAL_SCHEMA_REFS[0]
+        with pytest.raises(ValueError) as exc_info:
+            _reject_external_schema_loader(uri, marker=LOCAL_FILE_MARKER)
+        assert str(exc_info.value) == _EXTERNAL_SCHEMA_REF_MESSAGE
+        assert uri not in str(exc_info.value)
+        assert LOCAL_FILE_MARKER not in str(exc_info.value)
+
+    def test_same_document_fragment_prefixes_pass_the_scan(self):
+        _assert_same_document_schema_refs({"$ref": "#"})
+        _assert_same_document_schema_refs({"$ref": "#/"})
+        _assert_same_document_schema_refs({"nested": [{"$ref": "#/$defs/City"}]})
+
+    def test_same_document_ref_merges_sibling_keywords(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        service = MCPService()
+        definition = service._format_tool_definition(
+            _schema_tool("lookup_city", _city_schema()),
+            "schema-server",
+        )
+
+        parameters = definition["function"]["parameters"]
+        assert parameters == {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "City name"},
+            },
+        }
+        rendered = json.dumps(definition)
+        assert "$defs" not in parameters
+        assert "$ref" not in rendered
+        assert LOCAL_FILE_MARKER not in rendered
+        assert probe.calls == []
+
+    def test_id_with_same_document_refs_does_not_fetch(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        schema = _city_schema()
+        schema["$id"] = "https://example.invalid/city.schema.json"
+        service = MCPService()
+
+        definition = service._format_tool_definition(
+            _schema_tool("lookup_city", schema),
+            "schema-server",
+        )
+
+        parameters = definition["function"]["parameters"]
+        assert parameters["properties"]["city"] == {
+            "type": "string",
+            "description": "City name",
+        }
+        assert "$defs" not in parameters
+        assert parameters["$id"] == "https://example.invalid/city.schema.json"
+        assert LOCAL_FILE_MARKER not in json.dumps(definition)
+        assert probe.calls == []
+
+    def test_non_string_ref_is_ignored_without_fetch(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        schema = {
+            "type": "object",
+            "properties": {"city": {"$ref": None, "type": "string"}},
+        }
+        definition = MCPService()._format_tool_definition(
+            _schema_tool("lookup_city", schema),
+            "schema-server",
+        )
+
+        assert definition["function"]["parameters"]["properties"]["city"]["type"] == (
+            "string"
+        )
+        assert probe.calls == []
+
+    def test_unresolvable_same_document_ref_is_not_returned(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        schema = {
+            "type": "object",
+            "properties": {"city": {"$ref": "#/$defs/Missing"}},
+        }
+        with pytest.raises(jsonref.JsonRefError):
+            MCPService()._format_tool_definition(
+                _schema_tool("lookup_city", schema),
+                "schema-server",
+            )
+        assert probe.calls == []
+
+    @pytest.mark.parametrize("external_ref", _EXTERNAL_SCHEMA_REFS)
+    def test_external_ref_is_rejected_without_fetch(self, external_ref, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        schema = {
+            "type": "object",
+            "properties": {
+                "city": {"$ref": external_ref, "description": "City name"},
+            },
+        }
+        with pytest.raises(ValueError) as exc_info:
+            MCPService()._format_tool_definition(
+                _schema_tool("external_city", schema),
+                "schema-server",
+            )
+
+        message = str(exc_info.value)
+        assert message == _EXTERNAL_SCHEMA_REF_MESSAGE
+        assert external_ref not in message
+        assert LOCAL_FILE_MARKER not in message
+        assert LOCAL_FILE_MARKER not in json.dumps(schema)
+        assert probe.calls == []
+
+    def test_nested_external_ref_is_rejected_without_fetch(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        external_ref = _EXTERNAL_SCHEMA_REFS[0]
+        schema = {
+            "type": "object",
+            "$defs": {"City": {"$ref": external_ref}},
+            "properties": {"city": {"$ref": "#/$defs/City"}},
+        }
+        with pytest.raises(ValueError) as exc_info:
+            MCPService()._format_tool_definition(
+                _schema_tool("external_city", schema),
+                "schema-server",
+            )
+        assert str(exc_info.value) == _EXTERNAL_SCHEMA_REF_MESSAGE
+        assert external_ref not in str(exc_info.value)
+        assert probe.calls == []
+
+    @pytest.mark.asyncio
+    async def test_cursor_definitions_skip_external_ref_tool(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        records, sink_id = _capture_loguru()
+        service = MCPService()
+        external_ref = _EXTERNAL_SCHEMA_REFS[0]
+        service.tools_cache["schema-server"] = {
+            "lookup_city": _schema_tool("lookup_city", _city_schema()),
+            "external_city": _schema_tool(
+                "external_city",
+                {
+                    "type": "object",
+                    "properties": {"city": {"$ref": external_ref}},
+                },
+            ),
+        }
+        server_config = MCPServerConfig(
+            name="schema-server",
+            command="python",
+            args=["server.py"],
+            enabledForAgents=["Engineer"],
+        )
+        try:
+            definitions = await service.get_cursor_tool_definitions(
+                server_config, "Engineer"
+            )
+        finally:
+            logger.remove(sink_id)
+
+        assert [name for name, _definition in definitions] == ["lookup_city"]
+        rendered = json.dumps([definition for _name, definition in definitions])
+        assert LOCAL_FILE_MARKER not in rendered
+        assert external_ref not in rendered
+        assert "external_city" not in rendered
+        log_text = "".join(records)
+        assert "external_city" in log_text
+        assert "schema-server" in log_text
+        assert external_ref not in log_text
+        assert LOCAL_FILE_MARKER not in log_text
+        assert "ValueError" not in log_text
+        assert "JsonRefError" not in log_text
+        assert probe.calls == []
+
+    @pytest.mark.asyncio
+    async def test_register_tools_skips_external_ref_tool(self, monkeypatch):
+        probe = _install_schema_fetch_probe(monkeypatch)
+        records, sink_id = _capture_loguru()
+        service = MCPService()
+        external_ref = _EXTERNAL_SCHEMA_REFS[1]
+        service.tools_cache["schema-server"] = {
+            "lookup_city": _schema_tool("lookup_city", _city_schema()),
+            "external_city": _schema_tool(
+                "external_city",
+                {
+                    "type": "object",
+                    "properties": {"city": {"$ref": external_ref}},
+                },
+            ),
+        }
+
+        class RecordingAgent:
+            def __init__(self):
+                self._mcp_registry_lock = threading.Lock()
+                self.mcps_loading = []
+                self.is_active = True
+                self.mcp_resources = {}
+                self.registered = []
+
+            def register_tool(
+                self, definition_func, handler_factory, service_instance=None
+            ):
+                self.registered.append(definition_func())
+
+        agent = RecordingAgent()
+        monkeypatch.setattr(
+            "AgentCrew.modules.mcpclient.service.AgentManager.get_instance",
+            lambda: SimpleNamespace(get_local_agent=lambda name: agent),
+        )
+        server_config = MCPServerConfig(
+            name="schema-server",
+            command="python",
+            args=["server.py"],
+            enabledForAgents=["Engineer"],
+        )
+        try:
+            await service.register_tools_for_agent(server_config, "Engineer")
+        finally:
+            logger.remove(sink_id)
+
+        assert [item["function"]["name"] for item in agent.registered] == [
+            "schema-server__lookup_city"
+        ]
+        rendered = json.dumps(agent.registered)
+        assert LOCAL_FILE_MARKER not in rendered
+        assert external_ref not in rendered
+        assert "external_city" not in rendered
+        log_text = "".join(records)
+        assert "external_city" in log_text
+        assert "schema-server" in log_text
+        assert external_ref not in log_text
+        assert LOCAL_FILE_MARKER not in log_text
+        assert "ValueError" not in log_text
+        assert probe.calls == []

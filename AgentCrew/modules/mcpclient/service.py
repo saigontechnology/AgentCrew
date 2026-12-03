@@ -158,6 +158,41 @@ class _MCPSessionScope:
             raise teardown_cancel
 
 
+_EXTERNAL_SCHEMA_REF_MESSAGE = (
+    "external JSON reference is not allowed in MCP tool schemas"
+)
+_INVALID_TOOL_SCHEMA_LOG = (
+    "MCPService: Skipping invalid tool schema '{}' on server '{}'"
+)
+
+
+def _reject_external_schema_loader(_uri: str, **_kwargs: Any) -> Any:
+    raise ValueError(_EXTERNAL_SCHEMA_REF_MESSAGE)
+
+
+def _assert_same_document_schema_refs(schema: Any) -> None:
+    seen: set[int] = set()
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict) and not isinstance(node, list):
+            return
+        node_id = id(node)
+        if node_id in seen:
+            return
+        seen.add(node_id)
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref != "#" and not ref.startswith("#/"):
+                raise ValueError(_EXTERNAL_SCHEMA_REF_MESSAGE)
+            for value in node.values():
+                walk(value)
+            return
+        for value in node:
+            walk(value)
+
+    walk(schema)
+
+
 class MCPService:
     """Stateless service for interacting with Model Context Protocol (MCP) servers.
 
@@ -490,12 +525,19 @@ class MCPService:
 
                         return get_definition
 
-                    handler_factory = self._create_stateless_tool_handler(
-                        server_config, tool.name
-                    )
-                    agent.register_tool(
-                        tool_definition_factory(), handler_factory, self
-                    )
+                    try:
+                        handler_factory = self._create_stateless_tool_handler(
+                            server_config, tool.name
+                        )
+                        agent.register_tool(
+                            tool_definition_factory(), handler_factory, self
+                        )
+                    except Exception:
+                        logger.warning(
+                            _INVALID_TOOL_SCHEMA_LOG,
+                            tool.name,
+                            server_config.name,
+                        )
 
                 logger.info(
                     f"MCPService: Registered {len(filtered_tools)} tools for "
@@ -525,7 +567,8 @@ class MCPService:
                 )
             except Exception:
                 logger.warning(
-                    "MCPService: Skipping invalid tool schema on server '{}'",
+                    _INVALID_TOOL_SCHEMA_LOG,
+                    tool.name,
                     server_config.name,
                 )
         return definitions
@@ -892,11 +935,17 @@ class MCPService:
 
         from jsonref import replace_refs
 
+        _assert_same_document_schema_refs(tool.input_schema)
         merged_inputSchema_string = json.dumps(
             replace_refs(
                 tool.input_schema,
-                merge_props=True,
+                base_uri="",
+                loader=_reject_external_schema_loader,
                 jsonschema=True,
+                merge_props=True,
+                proxies=False,
+                lazy_load=False,
+                load_on_repr=False,
             ),
             indent=2,
         )
