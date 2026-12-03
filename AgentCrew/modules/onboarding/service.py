@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -623,10 +622,19 @@ class OnboardingService:
     def _extract_toml(text: str) -> str | None:
         """Extract TOML content from a ```toml markdown block or raw [[agents]] text."""
         text = text.strip()
-        pattern = r"```(toml)?\s*\n?((?:.|\n)*?)\n?```"
-        match = re.search(pattern, text, re.DOTALL)
-        if match:
-            return match.group(2).strip()
+        fence = "```"
+        search_from = 0
+        while True:
+            open_at = text.find(fence, search_from)
+            if open_at < 0:
+                break
+            cursor = open_at + len(fence)
+            if text.startswith("toml", cursor):
+                cursor += len("toml")
+            close_at = text.find(fence, cursor)
+            if close_at >= 0:
+                return text[cursor:close_at].strip()
+            search_from = cursor
         if text.startswith("[[agents]]"):
             return text
         return None

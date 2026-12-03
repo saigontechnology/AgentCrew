@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+from urllib.parse import urlparse
 
 import pytest
 from click.testing import CliRunner
@@ -109,7 +110,17 @@ def test_missing_tavily_key_outside_job_mode_goes_to_stderr(job_setup, capsys):
     assert services["web_search"] is None
     assert "Web search tools not available" not in captured.out
     assert "TAVILY_API_KEY not found" in captured.err
-    assert "https://app.tavily.com/" in captured.err
+    reported = [
+        urlparse(token.rstrip(".,;:)"))
+        for token in captured.err.split()
+        if "://" in token
+    ]
+    assert any(
+        parsed.scheme == "https"
+        and parsed.hostname == "app.tavily.com"
+        and parsed.path in {"", "/"}
+        for parsed in reported
+    )
 
 
 def test_job_output_mode_restores_previous_value(monkeypatch):

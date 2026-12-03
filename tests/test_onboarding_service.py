@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -153,3 +154,28 @@ class TestCreateAgent(unittest.TestCase):
         mock_logger.warning.assert_called_once()
         message = mock_print_error.call_args.args[0]
         self.assertIn("Reason: RuntimeError: async boom", message)
+
+
+class TestExtractToml(unittest.TestCase):
+    """Fence extraction must stay correct without backtracking."""
+
+    def test_fenced_toml(self):
+        text = 'Here is the agent:\n\n```toml\n[[agents]]\nname = "TestAgent"\n```\n'
+        self.assertEqual(
+            OnboardingService._extract_toml(text),
+            '[[agents]]\nname = "TestAgent"',
+        )
+
+    def test_fenced_block_without_language_tag(self):
+        text = '```\nname = "TestAgent"\n```'
+        self.assertEqual(OnboardingService._extract_toml(text), 'name = "TestAgent"')
+
+    def test_raw_agents_table_without_fence(self):
+        text = '[[agents]]\nname = "TestAgent"\n'
+        self.assertEqual(OnboardingService._extract_toml(text), text.strip())
+
+    def test_unclosed_fence_with_many_newlines_stays_fast(self):
+        text = "```" + ("\n" * 20000)
+        started = time.perf_counter()
+        self.assertIsNone(OnboardingService._extract_toml(text))
+        self.assertLess(time.perf_counter() - started, 0.5)
