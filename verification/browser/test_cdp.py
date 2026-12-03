@@ -781,6 +781,25 @@ def test_close_closes_only_requested_owned_id(monkeypatch):
         service.cleanup()
 
 
+def test_element_uuid_from_another_target_is_not_used_implicitly():
+    pages = [dict(TARGET), _page("second-page")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    service.open_target("https://example.com", activate=True)
+    try:
+        service._registry.get(TARGET["id"]).uuid_to_xpath_mapping["abc12345"] = "//owned"
+        result = service.click_element("abc12345")
+        assert result["success"] is False
+        assert "agentcrew-page" in result["error"]
+        explicit = service.click_element("abc12345", target_id="second-page")
+        assert explicit["success"] is False
+        assert "agentcrew-page" in explicit["error"]
+        assert service._remote_target_id == "second-page"
+    finally:
+        service.cleanup()
+
+
 def test_closing_active_target_activates_remaining():
     pages = [dict(TARGET), _page("second-page")]
     browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
