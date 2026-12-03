@@ -679,14 +679,19 @@ either, ordinary desktop installations keep their existing local Chrome launch
 behavior. The lean Docker image instead requires a remote endpoint **only when
 a browser tool is used**; other features do not require a browser.
 
-Attachment happens on the first browser operation, with no browser launch,
-download, or silent local fallback on failure. AgentCrew creates a new page in
-the browser's existing default context and shares that context's cookies and
-sessions; it does not select or navigate a pre-existing tab. The `profile`
-browser-tool argument and `AGENTCREW_BROWSER_PROFILE_PATH` apply only to local
-launches. Cleanup disconnects both CDP clients and closes only the page created
-by AgentCrew, never the external browser or its existing tabs. If the endpoint
-becomes unreachable during cleanup, the owned page may remain open.
+Attachment is lazy and happens on the first browser operation, with no browser
+launch, download, or silent local fallback on failure when a remote endpoint is
+configured. AgentCrew may own multiple pages in the browser's existing default
+context and shares that context's cookies and sessions. It connects only to
+pages it created and to page targets those pages open when the opener or parent
+chain proves ownership. It does not attach to, list, log, or close unrelated
+pre-existing tabs. OS windows are not separately controllable; popup pages are
+ordinary page targets. The `profile` browser-tool argument and
+`AGENTCREW_BROWSER_PROFILE_PATH` apply only to local launches, not to
+`open_browser_target`. Cleanup disconnects the CDP clients for tracked owned
+pages and closes only those tracked pages, never the external browser or
+unrelated tabs. If the endpoint becomes unreachable during cleanup, tracked
+pages may remain open.
 
 CDP grants extensive browser privileges. Use a dedicated browser profile and
 keep the endpoint on a trusted/private network or behind controlled access.

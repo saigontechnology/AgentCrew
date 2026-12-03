@@ -140,6 +140,12 @@ def test_cli_override_restored_after_failure(monkeypatch):
 
 
 def test_local_mode_remains_lazy_and_launches_on_demand():
+    local_tab = {
+        "id": "local-page",
+        "type": "page",
+        "webSocketDebuggerUrl": "ws://localhost:9333/devtools/page/local-page",
+    }
+    browser.PyChromeDevTools.ChromeInterface.return_value.tabs = [local_tab]
     service = browser.BrowserAutomationService(debug_port=9333)
     try:
         browser.ChromeManager.assert_called_once_with(debug_port=9333)
@@ -151,7 +157,11 @@ def test_local_mode_remains_lazy_and_launches_on_demand():
             host="localhost", port=9333, auto_connect=False, suppress_origin=True
         )
         service.chrome_interface.Network.enable.assert_called_once()
-        service._console_listener.start.assert_called_once_with()
+        service.chrome_interface.connect.assert_not_called()
+        service._console_listener.start.assert_called_once_with(remote_tab={
+            **local_tab,
+            "webSocketDebuggerUrl": "ws://localhost:9333/devtools/page/local-page",
+        })
         browser.requests.put.assert_not_called()
     finally:
         service.cleanup()
@@ -550,6 +560,334 @@ def test_application_shutdown_cleans_browser_even_if_plugins_fail(plugin_failure
             asyncio.run(setup.shutdown())
     setup.services["browser"].cleanup.assert_called_once()
     setup._close_memory_service.assert_awaited_once()
+
+
+def _page(target_id, url="about:blank"):
+    return {
+        "id": target_id,
+        "type": "page",
+        "title": target_id,
+        "url": url,
+        "webSocketDebuggerUrl": f"ws://localhost:9222/devtools/page/{target_id}",
+    }
+
+
+def test_second_open_issues_second_put_and_tracks_both_ids():
+    pages = [dict(TARGET), _page("second-page", "https://example.com")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    opened = service.open_target("https://example.com")
+    try:
+        assert opened["success"] is True
+        assert opened["target_id"] == "second-page"
+        assert set(service._registry.sessions) == {"agentcrew-page", "second-page"}
+        assert browser.requests.put.call_count == 2
+        assert browser.requests.put.call_args_list[1] == call(
+            f"{ENDPOINT}/json/new?https%3A%2F%2Fexample.com",
+            headers={"Host": "localhost"},
+            timeout=5,
+            allow_redirects=False,
+        )
+    finally:
+        service.cleanup()
+
+
+def test_list_before_use_does_not_launch_or_create():
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    listed = service.list_targets()
+    assert listed == {
+        "success": True,
+        "targets": [],
+        "popup_discovery": "unavailable",
+    }
+    browser.requests.put.assert_not_called()
+    browser.requests.get.assert_not_called()
+    browser.ChromeManager.assert_not_called()
+    browser.PyChromeDevTools.ChromeInterface.assert_not_called()
+    service.cleanup()
+
+
+def test_list_omits_unrelated_pages(monkeypatch):
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    secret = "https://user:password@private.example/secret"
+    unrelated_id = "user-tab"
+    monkeypatch.setattr(
+        service,
+        "_discover_target_infos",
+        lambda: [
+            {"targetId": TARGET["id"], "type": "page", "title": "Owned", "url": "about:blank"},
+            {
+                "targetId": unrelated_id,
+                "type": "page",
+                "title": "User",
+                "url": secret,
+                "openerId": "someone-else",
+            },
+            {"targetId": "browser-target", "type": "browser", "url": secret},
+        ],
+    )
+    messages = []
+    monkeypatch.setattr(browser.logger, "warning", messages.append)
+    monkeypatch.setattr(browser.logger, "error", messages.append)
+    try:
+        listed = service.list_targets()
+        ids = {row["target_id"] for row in listed["targets"]}
+        assert TARGET["id"] in ids
+        assert unrelated_id not in ids
+        assert "browser-target" not in ids
+        assert secret not in str(listed) + str(messages)
+        assert "password" not in str(listed) + str(messages)
+    finally:
+        service.cleanup()
+
+
+def test_connect_refuses_unrelated_id_without_opening_its_websocket(monkeypatch):
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    unrelated = "user-tab"
+    secret_url = "https://user:password@private.example/secret"
+    monkeypatch.setattr(
+        service,
+        "_discover_target_infos",
+        lambda: [{
+            "targetId": unrelated,
+            "type": "page",
+            "title": "User",
+            "url": secret_url,
+            "webSocketDebuggerUrl": "ws://user:password@browser:9222/devtools/page/user-tab",
+        }],
+    )
+    before = list(console.websocket.create_connection.call_args_list)
+    try:
+        result = service.connect_target(unrelated)
+        assert result["success"] is False
+        assert "password" not in str(result)
+        assert "private.example" not in str(result)
+        assert console.websocket.create_connection.call_args_list == before
+        browser.requests.get.assert_not_called()
+    finally:
+        service.cleanup()
+
+
+def test_opener_chain_is_connectable_and_unlinked_page_is_not(monkeypatch):
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    child = "popup-child"
+    grandchild = "popup-grand"
+    unrelated = "user-tab"
+    monkeypatch.setattr(
+        service,
+        "_discover_target_infos",
+        lambda: [
+            {"targetId": TARGET["id"], "type": "page", "title": "Owned", "url": "about:blank"},
+            {
+                "targetId": child,
+                "type": "page",
+                "title": "Child",
+                "url": "https://owned.example/child",
+                "openerId": TARGET["id"],
+            },
+            {
+                "targetId": grandchild,
+                "type": "page",
+                "title": "Grand",
+                "url": "https://owned.example/grand",
+                "parentId": child,
+            },
+            {
+                "targetId": unrelated,
+                "type": "page",
+                "title": "User",
+                "url": "https://secret.example/nope",
+            },
+        ],
+    )
+    try:
+        listed = {row["target_id"] for row in service.list_targets()["targets"]}
+        assert {TARGET["id"], child, grandchild} <= listed
+        assert unrelated not in listed
+        connected = service.connect_target(grandchild)
+        assert connected["success"] is True
+        assert service._remote_target_id == grandchild
+        opened = [item.args[0] for item in console.websocket.create_connection.call_args_list]
+        assert any(grandchild in url for url in opened)
+        assert all(unrelated not in url for url in opened)
+        assert all("secret.example" not in url for url in opened)
+        refused = service.connect_target(unrelated)
+        assert refused["success"] is False
+        assert "secret.example" not in str(refused)
+    finally:
+        service.cleanup()
+
+
+def test_explicit_target_id_routes_without_changing_active_alias():
+    first = Mock()
+    second = Mock()
+    first.timeout = 5
+    second.timeout = 5
+    browser.PyChromeDevTools.ChromeInterface.side_effect = [first, second]
+    pages = [dict(TARGET), _page("second-page", "https://example.com")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    opened = service.open_target("https://example.com", activate=True)
+    try:
+        assert opened["target_id"] == "second-page"
+        assert service.chrome_interface is second
+        assert service._remote_target_id == "second-page"
+        refreshed = service.refresh(target_id=TARGET["id"])
+        assert refreshed["success"] is True
+        first.Page.reload.assert_called()
+        second.Page.reload.assert_not_called()
+        assert service.chrome_interface is second
+        assert service._remote_target_id == "second-page"
+        service.refresh()
+        second.Page.reload.assert_called()
+        first.Page.reload.assert_called_once()
+        assert service.chrome_interface is second
+    finally:
+        service.cleanup()
+
+
+def test_close_closes_only_requested_owned_id(monkeypatch):
+    pages = [dict(TARGET), _page("second-page")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    service.open_target("https://example.com", activate=True)
+    monkeypatch.setattr(service, "_discover_target_infos", list)
+    try:
+        closed = service.close_target(TARGET["id"])
+        assert closed["success"] is True
+        assert [item.args[0] for item in browser.requests.get.call_args_list] == [
+            f"{ENDPOINT}/json/close/{TARGET['id']}"
+        ]
+        assert service._remote_target_id == "second-page"
+        assert set(service._registry.sessions) == {"second-page"}
+        closed_active = service.close_target("second-page")
+        assert closed_active["success"] is True
+        assert service._remote_target_id is None
+        assert service.chrome_interface is None
+        assert service._registry.sessions == {}
+        refused = service.close_target("user-tab")
+        assert refused["success"] is False
+        assert [item.args[0] for item in browser.requests.get.call_args_list] == [
+            f"{ENDPOINT}/json/close/{TARGET['id']}",
+            f"{ENDPOINT}/json/close/second-page",
+        ]
+    finally:
+        service.cleanup()
+
+
+def test_closing_active_target_activates_remaining():
+    pages = [dict(TARGET), _page("second-page")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    service.open_target("https://example.com", activate=True)
+    try:
+        closed = service.close_target("second-page")
+        assert closed["success"] is True
+        assert service._remote_target_id == TARGET["id"]
+        assert service._active_session.target_id == TARGET["id"]
+        assert [item.args[0] for item in browser.requests.get.call_args_list] == [
+            f"{ENDPOINT}/json/close/second-page"
+        ]
+    finally:
+        service.cleanup()
+
+
+def test_cleanup_closes_all_tracked_created_ids_and_no_others():
+    pages = [dict(TARGET), _page("second-page")]
+    browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
+    service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
+    service._ensure_chrome_running()
+    service.open_target("https://example.com", activate=False)
+    service.cleanup()
+    closed = [item.args[0] for item in browser.requests.get.call_args_list]
+    assert set(closed) == {
+        f"{ENDPOINT}/json/close/{TARGET['id']}",
+        f"{ENDPOINT}/json/close/second-page",
+    }
+    assert len(closed) == 2
+    assert all("/json/version" not in url and "/json/list" not in url for url in closed)
+    service.cleanup()
+    assert len(browser.requests.get.call_args_list) == 2
+
+
+def test_local_listener_stays_pinned_after_second_target(monkeypatch):
+    class RecordingListener:
+        def __init__(self, debug_port=9222):
+            self.debug_port = debug_port
+            self.remote_tab = None
+            self.starts = []
+
+        def start(self, remote_tab=None):
+            self.remote_tab = dict(remote_tab) if remote_tab else None
+            self.starts.append(self.remote_tab)
+
+        def stop(self):
+            pass
+
+    listeners = []
+
+    def factory(*args, **kwargs):
+        listener = RecordingListener(*args, **kwargs)
+        listeners.append(listener)
+        return listener
+
+    monkeypatch.setattr(browser, "ConsoleListener", factory)
+    local_tab = {
+        "id": "local-page",
+        "type": "page",
+        "webSocketDebuggerUrl": "ws://localhost:9333/devtools/page/local-page",
+    }
+    first = Mock()
+    second = Mock()
+    first.tabs = [local_tab]
+    first.timeout = 5
+    second.timeout = 5
+    browser.PyChromeDevTools.ChromeInterface.side_effect = [first, second]
+    browser.requests.put.return_value.json.side_effect = lambda: {
+        "id": "local-2",
+        "type": "page",
+        "webSocketDebuggerUrl": "ws://localhost:9333/devtools/page/local-2",
+    }
+    service = browser.BrowserAutomationService(debug_port=9333)
+    service._ensure_chrome_running()
+    opened = service.open_target("https://example.com", activate=True)
+    try:
+        assert opened["success"] is True
+        assert listeners[0].remote_tab["id"] == "local-page"
+        assert len(listeners[0].starts) == 1
+        assert listeners[1].remote_tab["id"] == "local-2"
+        first.connect.assert_not_called()
+        second.connect.assert_not_called()
+        assert listeners[0].remote_tab["webSocketDebuggerUrl"].endswith("/local-page")
+    finally:
+        service.cleanup()
+
+
+def test_multi_target_errors_redact_endpoint_secrets(monkeypatch):
+    endpoint = "http://user:password@browser:9222"
+    service = browser.BrowserAutomationService(cdp_url=endpoint)
+    service._ensure_chrome_running()
+    browser.requests.put.side_effect = requests.ConnectionError(f"Failed: {endpoint}")
+    messages = []
+    monkeypatch.setattr(browser.logger, "error", messages.append)
+    monkeypatch.setattr(browser.logger, "warning", messages.append)
+    try:
+        result = service.open_target("https://example.com")
+        refused = service.connect_target("user-tab")
+        blob = str(result) + str(refused) + str(messages)
+        assert result["success"] is False
+        assert refused["success"] is False
+        assert "password" not in blob
+        assert "browser:9222" not in blob
+    finally:
+        service.cleanup()
 
 
 def test_docker_packaging_keeps_client_but_not_browser():

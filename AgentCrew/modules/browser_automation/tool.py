@@ -13,6 +13,27 @@ def _truncate_text(text: str, max_chars: int) -> str:
     )
 
 
+def _target_id_argument() -> dict[str, Any]:
+    return {
+        "type": "string",
+        "description": (
+            "Optional page target id from list_browser_targets. "
+            "Omit to use the active target. When set, the action applies only to that target "
+            "and does not change the active target."
+        ),
+    }
+
+
+def _target_suffix(browser_service: Any, explicit: str | None) -> str:
+    target_id = explicit or None
+    if not target_id:
+        active = getattr(browser_service, "_active_session", None)
+        target_id = getattr(active, "target_id", None)
+    if not target_id:
+        return ""
+    return f"\ntarget_id={target_id}"
+
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Any
@@ -59,6 +80,13 @@ def browser_instruction_prompt() -> str:
     - Do not use static fetch tools to infer live UI state.
     - If the page is inconsistent, blocked, or failing silently, inspect DOM state and browser logs before retrying.
   </Efficiency_And_Reliability_Rules>
+  <Targets>
+    - Use list_browser_targets to see pages AgentCrew created and popups whose opener or parent chain proves ownership. Listing does not launch the browser or create a page.
+    - Pass target_id to act on a specific page. Omitting target_id uses the active target. Passing target_id does not change the active target.
+    - Re-read each target after actions. Element UUIDs belong to one target; if a UUID belongs to another target, pass that target_id explicitly instead of acting on it implicitly.
+    - Popups appear only when ownership is proven. Unrelated existing tabs are never listed, attached, or closed.
+    - OS windows are not separately controllable. Popup pages are ordinary page targets.
+  </Targets>
 </Browser_Tools_Instruction>"""
 
 
@@ -75,6 +103,7 @@ def get_browser_navigate_tool_definition() -> dict[str, Any]:
             "description": "Chrome user profile directory name (default: 'Default'). Allows agent to choose which Chrome user profile to use.",
             "default": "Default",
         },
+        "target_id": _target_id_argument(),
     }
     tool_required = ["url"]
 
@@ -109,6 +138,7 @@ def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
             "type": "string",
             "description": "UUID of the target element from `get_browser_content` or `get_browser_elements_by_text`.",
         },
+        "target_id": _target_id_argument(),
     }
     tool_required = ["action", "element_uuid"]
 
@@ -132,7 +162,7 @@ def get_browser_get_content_tool_definition() -> dict[str, Any]:
         "Extract live rendered page content as markdown with tables of clickable, input, and scrollable elements. Use this after opening a page when you need interactive element discovery, workflow testing, authenticated or session-specific content, or inspection of rendered output. UUIDs remain stable across repeated calls when the XPath stays the same, but may become invalid after page rerenders or element removal. "
         "get_browser_content tool's result is UNIQUE in whole conversation. Remember to summarize important information before calling again."
     )
-    tool_arguments = {}
+    tool_arguments = {"target_id": _target_id_argument()}
     tool_required = []
 
     return {
@@ -155,18 +185,24 @@ def get_browser_get_content_tool_handler(
     """Get the handler function for the browser content extraction tool."""
 
     async def handle_browser_get_content(**params) -> list[dict[str, Any]] | str:
-        result = browser_service.get_page_content()
-        browser_service._last_page_content = result.get("content", "")
-        context_image = browser_service.capture_screenshot(
-            format="jpeg",
-            quality=70,
-        )
+        target_id = params.get("target_id")
+        content_kwargs = {"target_id": target_id} if target_id else {}
+        screenshot_kwargs = {"format": "jpeg", "quality": 70}
+        if target_id:
+            screenshot_kwargs["target_id"] = target_id
+        result = browser_service.get_page_content(**content_kwargs)
+        browser_service.remember_page_content(result.get("content", ""), target_id)
+        context_image = browser_service.capture_screenshot(**screenshot_kwargs)
 
         if result["success"]:
+            text = (
+                f"[UNIQUE]{result.get('content', 'Cannot get page content. Please try again.')}[/UNIQUE]"
+                f"{_target_suffix(browser_service, target_id)}"
+            )
             tool_result = [
                 {
                     "type": "text",
-                    "text": f"[UNIQUE]{result.get('content', 'Cannot get page content. Please try again.')}[/UNIQUE]",
+                    "text": text,
                 },
             ]
             if context_image.get("success", False):
@@ -190,7 +226,8 @@ def get_browser_navigate_tool_handler(
         if not url:
             return "Error: No URL provided for navigation."
 
-        result = browser_service.navigate(url, profile=profile)
+        target_id = params.get("target_id")
+        result = browser_service.navigate(url, profile=profile, target_id=target_id)
 
         if result.get("success", True):
             profile_info = (
@@ -198,7 +235,10 @@ def get_browser_navigate_tool_handler(
                 if result.get("profile")
                 else ""
             )
-            return f"{result.get('message', 'Success')}\nURL: {result.get('current_url', 'Unknown')}{profile_info}"
+            return (
+                f"{result.get('message', 'Success')}\nURL: {result.get('current_url', 'Unknown')}"
+                f"{profile_info}{_target_suffix(browser_service, target_id)}"
+            )
         else:
             raise RuntimeError(f"Navigation failed: {result['error']}")
 
@@ -217,24 +257,27 @@ def get_browser_mouse_action_tool_handler(
         if not element_uuid:
             raise RuntimeError("No element_uuid provided for browser mouse action.")
 
+        target_id = params.get("target_id")
         if action == "click":
-            result = browser_service.click_element(element_uuid)
+            result = browser_service.click_element(element_uuid, target_id=target_id)
             if result.get("success", True):
                 return (
                     f"{result.get('message', 'Success')}\n"
                     f"action={action} uuid={element_uuid}\n"
                     f"element={result.get('elementInfo', {}).get('text', 'Unknown')}"
+                    f"{_target_suffix(browser_service, target_id)}"
                 )
             raise RuntimeError(
                 f"Mouse action failed: {result['error']}\naction={action} uuid={element_uuid}"
             )
 
         if action == "scroll_to":
-            result = browser_service.scroll_to_element(element_uuid)
+            result = browser_service.scroll_to_element(element_uuid, target_id=target_id)
             if result.get("success", True):
                 return (
                     f"{result.get('message', 'Success')}\n"
                     f"action={action} uuid={element_uuid}"
+                    f"{_target_suffix(browser_service, target_id)}"
                 )
             raise RuntimeError(
                 f"Mouse action failed: {result['error']}\nAction: {action}\nUUID: {element_uuid}"
@@ -276,6 +319,7 @@ def get_browser_keyboard_action_tool_definition() -> dict[str, Any]:
             "description": "Optional modifier keys used only with `send_key`.",
             "default": [],
         },
+        "target_id": _target_id_argument(),
     }
     tool_required = ["action"]
 
@@ -313,11 +357,15 @@ def get_browser_keyboard_action_tool_handler(
             if value is None:
                 raise RuntimeError("No value provided for input_text keyboard action.")
 
-            result = browser_service.input_data(element_uuid, str(value))
+            target_id = params.get("target_id")
+            result = browser_service.input_data(
+                element_uuid, str(value), target_id=target_id
+            )
             if result.get("success", True):
                 return (
                     f"{result.get('message', 'Success')}\n"
                     f"action={action} uuid={element_uuid} value={value}"
+                    f"{_target_suffix(browser_service, target_id)}"
                 )
             raise RuntimeError(
                 f"Keyboard action failed: {result['error']}\n"
@@ -331,7 +379,10 @@ def get_browser_keyboard_action_tool_handler(
             if not value:
                 raise RuntimeError("No value provided for send_key keyboard action.")
 
-            result = browser_service.dispatch_key_event(value, modifiers)
+            target_id = params.get("target_id")
+            result = browser_service.dispatch_key_event(
+                value, modifiers, target_id=target_id
+            )
             if result.get("success", False):
                 key_info = f"Key: {result.get('key')} (Code: {result.get('key_code')})"
                 modifiers_info = (
@@ -344,7 +395,7 @@ def get_browser_keyboard_action_tool_handler(
                 )
                 if modifiers_info:
                     success_msg += f" {modifiers_info}"
-                return success_msg
+                return f"{success_msg}{_target_suffix(browser_service, target_id)}"
             raise RuntimeError(
                 f"Keyboard action failed: {result.get('error', 'Unknown error')}\n"
                 f"Action: {action}\nValue: {value}"
@@ -364,7 +415,8 @@ def get_browser_get_elements_by_text_tool_definition() -> dict[str, Any]:
         "text": {
             "type": "string",
             "description": "Text to search for in div elements (case-insensitive).",
-        }
+        },
+        "target_id": _target_id_argument(),
     }
     tool_required = ["text"]
 
@@ -392,16 +444,22 @@ def get_browser_get_elements_by_text_tool_handler(
         if not text:
             return "Error: No text provided for element search."
 
-        result = browser_service.get_elements_by_text(text)
+        target_id = params.get("target_id")
+        result = browser_service.get_elements_by_text(text, target_id=target_id)
 
         if result.get("success", False):
             elements_found = result.get("elements_found", 0)
             if elements_found == 0:
-                return f"No elements found containing text: '{text}'"
+                return (
+                    f"No elements found containing text: '{text}'"
+                    f"{_target_suffix(browser_service, target_id)}"
+                )
 
             content = result.get("content", "")
             return (
-                f"Found {elements_found} elements containing text: '{text}'\n" + content
+                f"Found {elements_found} elements containing text: '{text}'\n"
+                + content
+                + _target_suffix(browser_service, target_id)
             )
         else:
             raise RuntimeError(
@@ -414,7 +472,7 @@ def get_browser_get_elements_by_text_tool_handler(
 def get_browser_refresh_tool_definition() -> dict[str, Any]:
     """Get tool definition for browser page refresh."""
     tool_description = "Refresh/reload the current browser page to re-check live rendered state during interaction or testing. Equivalent to pressing F5 or Ctrl+R."
-    tool_arguments = {}
+    tool_arguments = {"target_id": _target_id_argument()}
     tool_required = []
 
     return {
@@ -437,10 +495,14 @@ def get_browser_refresh_tool_handler(
     """Get the handler function for the browser refresh tool."""
 
     async def handle_browser_refresh(**params) -> str:
-        result = browser_service.refresh()
+        target_id = params.get("target_id")
+        result = browser_service.refresh(target_id=target_id)
 
         if result.get("success", False):
-            return f"{result.get('message', 'Page refreshed')}. Current URL: {result.get('current_url', 'Unknown')}"
+            return (
+                f"{result.get('message', 'Page refreshed')}. Current URL: {result.get('current_url', 'Unknown')}"
+                f"{_target_suffix(browser_service, target_id)}"
+            )
         else:
             raise RuntimeError(
                 f"Refresh failed: {result.get('error', 'Unknown error')}"
@@ -465,6 +527,7 @@ def get_browser_execute_script_tool_definition() -> dict[str, Any]:
             "description": "Whether to await the result if it is a Promise. Defaults to true.",
             "default": True,
         },
+        "target_id": _target_id_argument(),
     }
     tool_required = ["script"]
 
@@ -492,7 +555,10 @@ def get_browser_execute_script_tool_handler(
         if not script or not script.strip():
             raise RuntimeError("No script provided for execution.")
 
-        result = browser_service.execute_script(script, await_promise)
+        target_id = params.get("target_id")
+        result = browser_service.execute_script(
+            script, await_promise, target_id=target_id
+        )
 
         if result.get("success", False):
             result_type = result.get("resultType", "unknown")
@@ -508,7 +574,10 @@ def get_browser_execute_script_tool_handler(
                     str(result_value) if result_value is not None else "undefined"
                 )
             formatted = _truncate_text(formatted, SCRIPT_RESULT_MAX_CHARS)
-            return f"script_ok type={result_type}\n{formatted}"
+            return (
+                f"script_ok type={result_type}\n{formatted}"
+                f"{_target_suffix(browser_service, target_id)}"
+            )
         else:
             error = result.get("error", "Unknown error")
             stack = result.get("stack", "")
@@ -544,6 +613,7 @@ def get_browser_view_console_log_tool_definition() -> dict[str, Any]:
             "description": "If true, return only entries since last read. Defaults to true.",
             "default": True,
         },
+        "target_id": _target_id_argument(),
     }
     tool_required: list = []
 
@@ -569,10 +639,12 @@ def get_browser_view_console_log_tool_handler(
         levels = params.get("levels", None)
         since_last_read = params.get("since_last_read", True)
 
+        target_id = params.get("target_id")
         result = browser_service.get_console_logs(
             limit=limit,
             levels=levels,
             since_last_read=since_last_read,
+            target_id=target_id,
         )
 
         if not result.get("success"):
@@ -583,7 +655,10 @@ def get_browser_view_console_log_tool_handler(
 
         if count == 0:
             mode = "since last read" if since_last_read else "in buffer"
-            return f"No browser console log entries {mode}."
+            return (
+                f"No browser console log entries {mode}."
+                f"{_target_suffix(browser_service, target_id)}"
+            )
 
         lines = [f"Showing {count} browser console log entries:"]
         for entry in logs:
@@ -604,7 +679,7 @@ def get_browser_view_console_log_tool_handler(
             parts.append(text)
             lines.append(" ".join(parts))
 
-        return "\n".join(lines)
+        return "\n".join(lines) + _target_suffix(browser_service, target_id)
 
     return handle_view_browser_console_log
 
@@ -618,7 +693,8 @@ def get_browser_element_xpath_tool_definition() -> dict[str, Any]:
         "element_uuid": {
             "type": "string",
             "description": "UUID identifier of the element.",
-        }
+        },
+        "target_id": _target_id_argument(),
     }
     tool_required = ["element_uuid"]
 
@@ -644,22 +720,217 @@ def get_browser_element_xpath_tool_handler(
         if not element_uuid:
             raise RuntimeError("No element_uuid provided.")
 
-        xpath = browser_service.uuid_to_xpath_mapping.get(element_uuid)
-        if not xpath:
-            raise RuntimeError(
-                f"Element UUID '{element_uuid}' not found or is no longer valid. "
-                "Use get_browser_content to refresh the page state and inspect current element mappings."
-            )
+        target_id = params.get("target_id")
+        result = browser_service.lookup_element_xpath(element_uuid, target_id=target_id)
+        if not result.get("success"):
+            raise RuntimeError(result.get("error", "Element UUID was not found."))
 
-        return f"UUID: {element_uuid}\nXPath: {xpath}"
+        return (
+            f"UUID: {element_uuid}\nXPath: {result['xpath']}"
+            f"{_target_suffix(browser_service, target_id)}"
+        )
 
     return handle_get_browser_element_xpath
+
+
+def get_browser_list_targets_tool_definition() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "list_browser_targets",
+            "description": (
+                "List browser pages AgentCrew can connect to. Does not launch Chrome or create a page. "
+                "Returns only pages AgentCrew created or adopted and popups whose opener or parent chain proves ownership. "
+                "Empty before the first browser use. Unrelated existing tabs are omitted."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    }
+
+
+def get_browser_list_targets_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_list_browser_targets(**params) -> str:
+        result = browser_service.list_targets()
+        if not result.get("success", False):
+            raise RuntimeError(result.get("error", "Could not list browser targets."))
+        targets = result.get("targets", [])
+        discovery = result.get("popup_discovery", "unavailable")
+        if not targets:
+            return (
+                "No AgentCrew browser targets.\n"
+                f"popup_discovery={discovery}"
+            )
+        lines = [f"Browser targets ({len(targets)}). popup_discovery={discovery}"]
+        for target in targets:
+            lines.append(
+                "target_id={target_id} active={active} connected={connected} "
+                "opener_id={opener_id} title={title} url={url}".format(
+                    target_id=target.get("target_id"),
+                    active=target.get("active"),
+                    connected=target.get("connected"),
+                    opener_id=target.get("opener_id"),
+                    title=target.get("title") or "",
+                    url=target.get("url") or "",
+                )
+            )
+        return "\n".join(lines)
+
+    return handle_list_browser_targets
+
+
+def get_browser_open_target_tool_definition() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "open_browser_target",
+            "description": (
+                "Open a new AgentCrew-owned browser page. Does not attach to an existing unrelated tab "
+                "and does not control OS windows. Optional url defaults to about:blank. "
+                "activate defaults to true and makes the new page the active target."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "URL to open. Defaults to about:blank.",
+                    },
+                    "activate": {
+                        "type": "boolean",
+                        "description": "Make the new page the active target. Defaults to true.",
+                        "default": True,
+                    },
+                },
+                "required": [],
+            },
+        },
+    }
+
+
+def get_browser_open_target_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_open_browser_target(**params) -> str:
+        result = browser_service.open_target(
+            url=params.get("url"),
+            activate=params.get("activate", True),
+        )
+        if not result.get("success", False):
+            raise RuntimeError(result.get("error", "Could not open a browser target."))
+        return (
+            f"Opened browser target\ntarget_id={result.get('target_id')}\n"
+            f"active={result.get('active')}"
+        )
+
+    return handle_open_browser_target
+
+
+def get_browser_connect_target_tool_definition() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "connect_browser_target",
+            "description": (
+                "Connect an AgentCrew-owned page or a proved popup and make it the active target. "
+                "Does not navigate. Refuses unknown or unrelated target ids."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_id": {
+                        "type": "string",
+                        "description": "Page target id returned by list_browser_targets or open_browser_target.",
+                    }
+                },
+                "required": ["target_id"],
+            },
+        },
+    }
+
+
+def get_browser_connect_target_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_connect_browser_target(**params) -> str:
+        target_id = params.get("target_id")
+        if not target_id:
+            raise RuntimeError("No target_id provided.")
+        result = browser_service.connect_target(target_id)
+        if not result.get("success", False):
+            raise RuntimeError(result.get("error", "Could not connect browser target."))
+        return f"Connected browser target\ntarget_id={result.get('target_id')}"
+
+    return handle_connect_browser_target
+
+
+def get_browser_close_target_tool_definition() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "close_browser_target",
+            "description": (
+                "Close one AgentCrew-owned page or a proved popup. "
+                "Refuses unrelated target ids. Does not close the browser or other tabs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target_id": {
+                        "type": "string",
+                        "description": "Page target id to close.",
+                    }
+                },
+                "required": ["target_id"],
+            },
+        },
+    }
+
+
+def get_browser_close_target_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_close_browser_target(**params) -> str:
+        target_id = params.get("target_id")
+        if not target_id:
+            raise RuntimeError("No target_id provided.")
+        result = browser_service.close_target(target_id)
+        if not result.get("success", False):
+            raise RuntimeError(result.get("error", "Could not close browser target."))
+        return f"Closed browser target\ntarget_id={result.get('target_id')}"
+
+    return handle_close_browser_target
 
 
 def register(service_instance=None, agent=None):
     """Register browser automation tools with the central registry or directly with an agent."""
     from AgentCrew.modules.tools.registration import register_tool
 
+    register_tool(
+        get_browser_list_targets_tool_definition,
+        get_browser_list_targets_tool_handler,
+        service_instance,
+        agent,
+    )
+    register_tool(
+        get_browser_open_target_tool_definition,
+        get_browser_open_target_tool_handler,
+        service_instance,
+        agent,
+    )
+    register_tool(
+        get_browser_connect_target_tool_definition,
+        get_browser_connect_target_tool_handler,
+        service_instance,
+        agent,
+    )
+    register_tool(
+        get_browser_close_target_tool_definition,
+        get_browser_close_target_tool_handler,
+        service_instance,
+        agent,
+    )
     register_tool(
         get_browser_navigate_tool_definition,
         get_browser_navigate_tool_handler,
