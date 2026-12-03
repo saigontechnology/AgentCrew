@@ -14,7 +14,11 @@ from AgentCrew.modules.config import ConfigManagement
 from AgentCrew.modules.config.global_config import GlobalConfig
 from AgentCrew.modules.llm.model_selection import RuntimeModelInput
 from AgentCrew.modules.runtime import InteractiveAsyncRuntime
-from AgentCrew.setup import ApplicationSetup
+from AgentCrew.setup import (
+    ApplicationSetup,
+    _begin_job_output_mode,
+    _end_job_output_mode,
+)
 
 
 def _gui_application():
@@ -505,6 +509,7 @@ class AgentCrewApplication:
         from AgentCrew.modules.agents import LocalAgent, run_agent_loop
         from AgentCrew.modules.llm.model_registry import ModelRegistry
 
+        previous_output_mode, restore_job_logs = _begin_job_output_mode()
         try:
             with self._host_lifecycle() as runner:
                 runtime_model = self.setup.resolve_runtime_model(provider, model_id)
@@ -709,3 +714,5 @@ class AgentCrewApplication:
         except Exception:
             logger.exception("Failed to run job")
             raise
+        finally:
+            _end_job_output_mode(previous_output_mode, restore_job_logs)

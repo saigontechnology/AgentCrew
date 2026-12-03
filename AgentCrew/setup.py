@@ -4,8 +4,11 @@ import asyncio
 import functools
 import json
 import os
+import sys
 import time
 import webbrowser
+from collections.abc import Callable
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -126,6 +129,72 @@ def common_options(func):
                 os.environ["AGENTCREW_BROWSER_CDP_URL"] = previous_url
 
     return wrapper
+
+
+OUTPUT_MODE_ENV = "AGENTCREW_OUTPUT_MODE"
+JOB_OUTPUT_MODE = "job"
+
+
+def _in_job_output_mode() -> bool:
+    return os.environ.get(OUTPUT_MODE_ENV) == JOB_OUTPUT_MODE
+
+
+def _is_stdio_stream(stream: object) -> bool:
+    if stream is None:
+        return False
+    for candidate in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        if candidate is not None and stream is candidate:
+            return True
+    return False
+
+
+def _drop_stdio_record(_record: object) -> bool:
+    return False
+
+
+def _block_stdio_log_sinks() -> Callable[[], None]:
+    patched: list[tuple[Any, Any]] = []
+    handlers = getattr(getattr(logger, "_core", None), "handlers", None)
+    if handlers:
+        for handler in list(handlers.values()):
+            stream = getattr(getattr(handler, "_sink", None), "_stream", None)
+            if not _is_stdio_stream(stream):
+                continue
+            patched.append((handler, handler._filter))
+            handler._filter = _drop_stdio_record
+
+    def restore() -> None:
+        for handler, original_filter in patched:
+            handler._filter = original_filter
+
+    return restore
+
+
+def _begin_job_output_mode() -> tuple[str | None, Callable[[], None]]:
+    previous = os.environ.get(OUTPUT_MODE_ENV)
+    os.environ[OUTPUT_MODE_ENV] = JOB_OUTPUT_MODE
+    return previous, _block_stdio_log_sinks()
+
+
+def _end_job_output_mode(
+    previous: str | None, restore_logs: Callable[[], None]
+) -> None:
+    try:
+        restore_logs()
+    finally:
+        if previous is None:
+            os.environ.pop(OUTPUT_MODE_ENV, None)
+        else:
+            os.environ[OUTPUT_MODE_ENV] = previous
+
+
+@contextmanager
+def job_output_mode():
+    previous, restore_logs = _begin_job_output_mode()
+    try:
+        yield
+    finally:
+        _end_job_output_mode(previous, restore_logs)
 
 
 class ApplicationSetup:
@@ -341,6 +410,18 @@ class ApplicationSetup:
             self._standalone_llm_services.append(service)
         return service
 
+    @staticmethod
+    def _notify(message: str) -> None:
+        if _in_job_output_mode():
+            restore_logs = _block_stdio_log_sinks()
+            try:
+                logger.warning(message)
+            finally:
+                restore_logs()
+            return
+        logger.warning(message)
+        click.echo(message, err=True)
+
     def load_api_keys_from_config(self) -> None:
         config_file_path = os.getenv("AGENTCREW_CONFIG_PATH")
         if not config_file_path:
@@ -357,19 +438,16 @@ class ApplicationSetup:
                     ):
                         api_keys_config = loaded_config["api_keys"]
                     else:
-                        click.echo(
-                            f"\u26a0\ufe0f  API keys in {config_file_path} are not in the expected format.",
-                            err=True,
+                        self._notify(
+                            f"\u26a0\ufe0f  API keys in {config_file_path} are not in the expected format."
                         )
             except json.JSONDecodeError:
-                click.echo(
-                    f"\u26a0\ufe0f  Error decoding API keys from {config_file_path}.",
-                    err=True,
+                self._notify(
+                    f"\u26a0\ufe0f  Error decoding API keys from {config_file_path}."
                 )
             except Exception as e:
-                click.echo(
-                    f"\u26a0\ufe0f  Could not load API keys from {config_file_path}: {e}",
-                    err=True,
+                self._notify(
+                    f"\u26a0\ufe0f  Could not load API keys from {config_file_path}: {e}"
                 )
 
         keys_to_check = [
@@ -438,8 +516,7 @@ class ApplicationSetup:
                     if any(p["name"] == last_provider for p in custom_providers):
                         return last_provider
         except Exception as e:
-            logger.warning(f"Could not restore last used provider: {e}")
-            click.echo(f"\u26a0\ufe0f  Could not restore last used provider: {e}")
+            self._notify(f"\u26a0\ufe0f  Could not restore last used provider: {e}")
 
         if os.getenv("GITHUB_COPILOT_API_KEY"):
             return "github_copilot"
@@ -529,8 +606,7 @@ class ApplicationSetup:
             last_full_qualified_model = GlobalConfig().get_last_used_model()
             last_provider = GlobalConfig().get_last_used_provider()
         except Exception as e:
-            logger.warning(f"Could not restore last used model: {e}")
-            click.echo(f"\u26a0\ufe0f  Could not restore last used model: {e}")
+            self._notify(f"\u26a0\ufe0f  Could not restore last used model: {e}")
             last_full_qualified_model = None
             last_provider = None
 
@@ -546,8 +622,7 @@ class ApplicationSetup:
                     selection, standalone=own_llms
                 )
             except Exception as e:
-                logger.warning(f"Could not restore last used model: {e}")
-                click.echo(f"\u26a0\ufe0f  Could not restore last used model: {e}")
+                self._notify(f"\u26a0\ufe0f  Could not restore last used model: {e}")
                 llm_service = None
         else:
             llm_service = llm_manager.get_service_for_selection(
@@ -677,7 +752,7 @@ class ApplicationSetup:
 
                 search_service = TavilySearchService()
         except ValueError as e:
-            click.echo(
+            self._notify(
                 f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
                 "   Without web search, agents cannot look up current information, recent events,\n"
                 "   documentation, or real-time data from the internet.\n"
@@ -687,7 +762,7 @@ class ApplicationSetup:
             )
             search_service = None
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Web search tools not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Web search tools not available: {e!s}")
             search_service = None
 
         try:
@@ -706,7 +781,7 @@ class ApplicationSetup:
             if own_llms:
                 self._track_standalone_llm(code_analysis_llm)
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Code analysis tool not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Code analysis tool not available: {e!s}")
             code_analysis_service = None
 
         try:
@@ -714,7 +789,7 @@ class ApplicationSetup:
 
             browser_automation_service = BrowserAutomationService()
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Browser automation service not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Browser automation service not available: {e!s}")
             browser_automation_service = None
 
         try:
@@ -722,7 +797,7 @@ class ApplicationSetup:
 
             file_editing_service = FileEditingService()
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f File editing service not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f File editing service not available: {e!s}")
             file_editing_service = None
 
         try:
@@ -730,7 +805,9 @@ class ApplicationSetup:
 
             command_execution_service = CommandExecutionService.get_instance()
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Command execution service not available: {e!s}")
+            self._notify(
+                f"\u26a0\ufe0f Command execution service not available: {e!s}"
+            )
             command_execution_service = None
 
         try:
@@ -746,7 +823,7 @@ class ApplicationSetup:
                 project_roots=project_skill_roots,
             )
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Skills service not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Skills service not available: {e!s}")
             skills_service = None
 
         try:
@@ -763,7 +840,7 @@ class ApplicationSetup:
                     os.path.isfile(_codex_auth_path),
                 )
             ):
-                click.echo(
+                self._notify(
                     "⚠️  Image generation tool not available:"
                     " No image generation provider found.\n"
                     "   Set OPENAI_API_KEY, GEMINI_API_KEY,"
@@ -773,7 +850,7 @@ class ApplicationSetup:
                 )
                 image_generation_service = None
         except Exception as e:
-            click.echo(f"⚠️ Image generation service not available: {e!s}")
+            self._notify(f"⚠️ Image generation service not available: {e!s}")
             image_generation_service = None
 
         voice_service = None
@@ -794,7 +871,7 @@ class ApplicationSetup:
 
                     voice_service = DeepInfraVoiceService()
             except Exception as e:
-                click.echo(f"\u26a0\ufe0f Voice service not available: {e!s}")
+                self._notify(f"\u26a0\ufe0f Voice service not available: {e!s}")
 
         if voice_service is not None and run_async is not None:
             voice_service.audio_handler.run_async = run_async
@@ -902,7 +979,7 @@ class ApplicationSetup:
                 agent_definitions = AgentManager.load_agents_from_config(config_uri)
 
         if not agent_definitions:
-            click.echo(
+            self._notify(
                 f"Agent configuration not found at {config_uri}. Creating default configuration."
             )
             config_dir = os.path.dirname(config_uri)
@@ -921,7 +998,7 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
             with open(config_uri, "w+", encoding="utf-8") as f:
                 f.write(default_config)
 
-            click.echo(f"Created default agent configuration at {config_uri}")
+            self._notify(f"Created default agent configuration at {config_uri}")
             agent_definitions = AgentManager.load_agents_from_config(config_uri)
 
         base_selection = resolve_model_selection(
@@ -936,9 +1013,8 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                 from AgentCrew.modules.agents.cursor_agent import upsert_cursor_agent
 
                 if not upsert_cursor_agent(self.agent_manager, agent_def, services):
-                    click.echo(
-                        f"⚠️  Cannot set up Cursor agent '{agent_def.get('name')}', skipping.",
-                        err=True,
+                    self._notify(
+                        f"⚠️  Cannot set up Cursor agent '{agent_def.get('name')}', skipping."
                     )
                 continue
             if agent_def.get("base_url", ""):
@@ -951,12 +1027,11 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                         headers=agent_def.get("headers", {}),
                     )
                 except Exception as e:
+                    self._notify(
+                        f"⚠️  Cannot connect to remote agent '{agent_def['name']}', skipping."
+                    )
                     logger.warning(
                         f"Cannot connect to remote agent '{agent_def['name']}', skipping: {e}"
-                    )
-                    click.echo(
-                        f"⚠️  Cannot connect to remote agent '{agent_def['name']}', skipping.",
-                        err=True,
                     )
                     continue
             else:
@@ -1035,13 +1110,13 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
             ) and self.agent_manager.select_agent(last_agent):
                 initial_agent_selected = True
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f  Could not restore last used agent: {e}")
+            self._notify(f"\u26a0\ufe0f  Could not restore last used agent: {e}")
 
         if not initial_agent_selected and self.agent_manager:
             first_agent_name = next(iter(self.agent_manager.agents.keys()))
             if not self.agent_manager.select_agent(first_agent_name):
                 available_agents = ", ".join(self.agent_manager.agents.keys())
-                click.echo(
+                self._notify(
                     f"\u26a0\ufe0f Unknown agent: {first_agent_name}. Using default agent. Available agents: {available_agents}"
                 )
 

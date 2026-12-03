@@ -5,7 +5,11 @@ import click
 
 from AgentCrew.modules.config.project_trust import revoke_project_trust
 from AgentCrew.modules.unraisable_hook import custom_unraisable_hook
-from AgentCrew.setup import common_options
+from AgentCrew.setup import (
+    _begin_job_output_mode,
+    _end_job_output_mode,
+    common_options,
+)
 
 
 def _custom_unraisable_hook(unraisable):
@@ -256,11 +260,14 @@ def job(
     trusted_project_plugins,
 ):
     """Run a single job/task with an agent"""
+    from loguru import logger
+
     from AgentCrew.app import AgentCrewApplication
 
     if memory_path:
         os.environ["MEMORYDB_PATH"] = memory_path
 
+    previous_output_mode, restore_job_logs = _begin_job_output_mode()
     try:
         app = AgentCrewApplication(trusted_project_plugins)
         response = app.run_job(
@@ -279,11 +286,11 @@ def job(
         )
         click.echo(response)
     except Exception as e:
-        import traceback
-
-        print(traceback.format_exc())
+        logger.exception("Job command failed")
         click.echo(f"❌ Error: {e!s}", err=True)
-        raise SystemExit(1)
+        raise SystemExit(1) from e
+    finally:
+        _end_job_output_mode(previous_output_mode, restore_job_logs)
 
 
 @cli.command()
