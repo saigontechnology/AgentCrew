@@ -100,7 +100,7 @@ wheels = [
 
 [[package]]
 name = "agentcrew-ai"
-version = "0.25.0"
+version = "0.25.1"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk", extra = ["http-server"] },

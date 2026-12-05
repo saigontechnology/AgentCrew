@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import traceback
+import unicodedata
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -37,14 +38,22 @@ if TYPE_CHECKING:
     from AgentCrew.modules.utils.file_handler import FileHandler
 
 
-_AT_AGENT_RE = re.compile(r"@([\.\w-]+)")
-
-
 def _resolve_at_mention(user_input: str, agent_manager) -> tuple:
-    match = _AT_AGENT_RE.search(user_input)
-    if match:
-        target = match.group(1)
-        if target in agent_manager.agents:
+    names = sorted(filter(None, agent_manager.agents), key=len, reverse=True)
+    for match in re.finditer("@", user_input):
+        start = match.end()
+        for target in names:
+            if not user_input.startswith(target, start):
+                continue
+            end = start + len(target)
+            if end < len(user_input):
+                following = user_input[end]
+                if (
+                    following.isalnum()
+                    or following in "_.-"
+                    or unicodedata.category(following).startswith("M")
+                ):
+                    continue
             llm_content = (
                 f"<Tag_Action>Transfer to {target} with the user request: "
                 f"{user_input}</Tag_Action>"

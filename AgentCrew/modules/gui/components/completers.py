@@ -227,8 +227,6 @@ class GuiAtAgentCompleter:
         if at_idx == -1:
             return []
         word_after_at = text_to_cursor[at_idx + 1 :]
-        if " " in word_after_at:
-            return []
         return [
             name
             for name in self.agent_manager.agents

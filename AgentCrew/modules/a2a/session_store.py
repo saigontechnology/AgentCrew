@@ -36,6 +36,18 @@ def _safe_name(name: str) -> str:
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in name)
 
 
+def _safe_agent_name(name: str) -> str:
+    """Encode namespaces losslessly, preserving legacy alphanumeric names."""
+    if name in {".", ".."}:
+        return name.replace(".", "%2E")
+    return "".join(
+        c
+        if c.isalnum() or c in "-_."
+        else "".join(f"%{byte:02X}" for byte in c.encode("utf-8"))
+        for c in name
+    )
+
+
 def _owner_key(context: ServerCallContext | None) -> str:
     """Resolve owner from context. Default to 'default'."""
     if context and hasattr(context, "tenant") and context.tenant:
@@ -236,7 +248,7 @@ class InMemorySessionStore(AgentCrewSessionStore):
     """
 
     def __init__(self, agent_namespace: str = "") -> None:
-        self._agent = _safe_name(agent_namespace) if agent_namespace else ""
+        self._agent = _safe_agent_name(agent_namespace) if agent_namespace else ""
         self._histories: dict[str, list[dict[str, Any]]] = {}
         self._pending: dict[str, dict] = {}
         self._lock = asyncio.Lock()
@@ -245,7 +257,7 @@ class InMemorySessionStore(AgentCrewSessionStore):
         return f"{_safe_owner(owner)}:{cid}"
 
     def _pk(self, tid: str, owner: str, agent_namespace: str = "") -> str:
-        ns = _safe_name(agent_namespace) if agent_namespace else self._agent
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else self._agent
         key = f"{_safe_owner(owner)}:{tid}"
         return f"{ns}:{key}" if ns else key
 
@@ -315,7 +327,7 @@ class FileSessionStore(AgentCrewSessionStore):
     def __init__(
         self, base_dir: str = ".agentcrew/a2a_v1", agent_namespace: str = ""
     ) -> None:
-        self._agent = _safe_name(agent_namespace) if agent_namespace else ""
+        self._agent = _safe_agent_name(agent_namespace) if agent_namespace else ""
         self.base_dir = base_dir
         os.makedirs(self.base_dir, exist_ok=True)
         self._file_locks: dict[str, asyncio.Lock] = {}
@@ -332,7 +344,7 @@ class FileSessionStore(AgentCrewSessionStore):
         )
 
     def _pending_dir(self, agent_namespace: str = "") -> str:
-        ns = _safe_name(agent_namespace) if agent_namespace else self._agent
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else self._agent
         d = os.path.join(self.base_dir, ns) if ns else self.base_dir
         os.makedirs(d, exist_ok=True)
         return d
@@ -424,7 +436,7 @@ class RedisSessionStore(AgentCrewSessionStore):
         **kwargs: Any,
     ) -> None:
         self._redis_url = redis_url
-        ns = _safe_name(agent_namespace) if agent_namespace else ""
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else ""
         self._agent = ns
         self._prefix = f"a2a_v1_sesh_{ns}" if ns else "a2a_v1_sesh"
         self._history_prefix = "a2a_v1_sesh"
@@ -442,7 +454,7 @@ class RedisSessionStore(AgentCrewSessionStore):
         return f"{self._history_prefix}:history:{_safe_owner(owner)}:{_safe_name(cid)}"
 
     def _pk(self, tid: str, owner: str, agent_namespace: str = "") -> str:
-        ns = _safe_name(agent_namespace) if agent_namespace else self._agent
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else self._agent
         prefix = f"a2a_v1_sesh_{ns}" if ns else "a2a_v1_sesh"
         return f"{prefix}:pending:{_safe_owner(owner)}:{_safe_name(tid)}"
 
@@ -534,7 +546,7 @@ class InMemoryAgentCrewTaskStore(TaskStore):
     """In-memory SDK TaskStore — tasks lost on restart. Owner-keyed + agent-isolated."""
 
     def __init__(self, agent_namespace: str = "") -> None:
-        ns = _safe_name(agent_namespace) if agent_namespace else ""
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else ""
         self._prefix = f"{ns}:" if ns else ""
         self._tasks: dict[str, Task] = {}
         self._lock = asyncio.Lock()
@@ -598,7 +610,7 @@ class FileAgentCrewTaskStore(TaskStore):
     def __init__(
         self, base_dir: str = ".agentcrew/a2a_v1", agent_namespace: str = ""
     ) -> None:
-        ns = _safe_name(agent_namespace) if agent_namespace else ""
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else ""
         self._base_dir = (
             os.path.join(base_dir, ns, "tasks")
             if ns
@@ -723,7 +735,7 @@ class RedisAgentCrewTaskStore(TaskStore):
         **kwargs: Any,
     ) -> None:
         self._redis_url = redis_url
-        ns = _safe_name(agent_namespace) if agent_namespace else ""
+        ns = _safe_agent_name(agent_namespace) if agent_namespace else ""
         self._prefix = f"a2a_v1_task_{ns}" if ns else "a2a_v1_task"
         self._ttl = kwargs.get("ttl", 3600)
         self._redis = None

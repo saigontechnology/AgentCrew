@@ -224,9 +224,10 @@ class AgentCompleter(Completer):
 
         # Only provide completions for the /agent command and /export_agent command
         if text.startswith(("/agent ", "/export_agent ")):
-            word_before_cursor = document.get_word_before_cursor(
-                pattern=COMPLETER_PATTERN
-            )
+            prefix = "/agent " if text.startswith("/agent ") else "/export_agent "
+            word_before_cursor = document.text_before_cursor[len(prefix) :]
+            if prefix == "/export_agent ":
+                word_before_cursor = word_before_cursor.rsplit(",", 1)[-1].lstrip()
 
             # Get all available agents from the manager
             all_agents = []
@@ -265,8 +266,6 @@ class AtAgentCompleter(Completer):
             return
 
         word_after_at = text_to_cursor[at_idx + 1 :]
-        if " " in word_after_at:
-            return
 
         for agent_name in self.agent_manager.agents:
             if agent_name.lower().startswith(word_after_at.lower()):
@@ -300,8 +299,11 @@ class ChatCompleter(Completer):
         at_idx = text_before.rfind("@")
         if (
             at_idx != -1
-            and " " not in text_before[at_idx + 1 :]
             and not text.startswith("/")
+            and any(
+                name.lower().startswith(text_before[at_idx + 1 :].lower())
+                for name in self.at_agent_completer.agent_manager.agents
+            )
         ):
             yield from self.at_agent_completer.get_completions(document, complete_event)
             return
@@ -332,9 +334,13 @@ class ChatCompleter(Completer):
         elif text.startswith("/agent_mode "):
             yield from self.get_agent_mode_completions(document)
         elif text.startswith("/export_agent "):
-            remaining_text = text[14:]  # Remove "/export_agent "
+            remaining_text = text_before[len("/export_agent ") :]
+            partial_name = remaining_text.rsplit(",", 1)[-1].lstrip()
 
-            if " " in remaining_text and not remaining_text.endswith(","):
+            if not any(
+                name.startswith(partial_name)
+                for name in self.agent_completer.agent_manager.agents
+            ):
                 # User has entered agent names and is now entering file path
                 yield from self.file_completer.get_completions(document, complete_event)
             else:
