@@ -34,7 +34,7 @@ COMMAND_HELP_MESSAGES = [
     "Use '/debug [agent|chat|system]' to show debug information.",
     "Use '/copy <number>' to copy the nth-latest assistant response to clipboard.",
     "Use '/jump <turn_number>' to rewind the conversation to a previous turn.",
-    "Use '/agent [agent_name]' to switch agents or list available agents.",
+    "Use '/agent [agent_name]' to switch agents or list available agents. Names may include spaces and Unicode.",
     "Use '/export_agent <agent_names> <output_file>' to export selected agents to a TOML file (comma-separated names).",
     "Use '/import_agent <file_or_url>' to import/replace agent configuration from a file or URL.",
     "Use '/edit_agent' to open agent configuration file in your default editor.",

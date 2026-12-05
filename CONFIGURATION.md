@@ -434,7 +434,7 @@ Cursor agent fields are:
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `name` | Yes | Unique Cursor-agent identifier. |
+| `name` | Yes | Unique Cursor-agent name; spaces and Unicode are supported. |
 | `description` | No | Short purpose used for selection and transfers. Defaults to `""`. |
 | `enabled` | No | Whether the agent is available. Defaults to `true`. |
 | `model_id` | No | Cursor model ID. Defaults to `"composer-2.5"`. |
@@ -444,11 +444,38 @@ Cursor agent fields are:
 
 ### Agent Fields
 
+Agent names are human-readable strings, not tool/function identifiers. Use the
+same exact name in configuration, `enabledForAgents`, transfer/delegate arguments,
+and selection commands. Matching remains case-sensitive and does not normalize
+Unicode or collapse internal spaces. For example:
+
+```toml
+[[agents]]
+name = "Trợ lý Việt"
+description = "Vietnamese assistant"
+```
+
+Switch with `/agent Trợ lý Việt` or mention `@Trợ lý Việt <task>` without quotes.
+Names such as `Research Team` and `研究 助手` work the same way. When registered
+names overlap, mentions use the longest matching name. Quote names containing
+spaces when passing shell options, for example `agentcrew job --agent "Trợ lý Việt"`.
+Export uses comma-separated names, for example
+`/export_agent Trợ lý Việt,研究 助手 ./agents.toml`.
+
+A2A cards advertise percent-encoded URLs while retaining the original display
+name. A2A task/pending-state namespaces now escape spaces and other non-alphanumeric
+characters rather than replacing them with underscores; existing alphanumeric,
+Unicode-letter, hyphen, underscore, and dot namespaces are unchanged (except the
+path segments `.` and `..`). Previously sanitized state for names containing spaces
+or combining marks is not automatically migrated, because the old namespace can
+also belong to a different agent (for example `Research_Team`). Conversation
+history and ordinary chat persistence are unchanged.
+
 Local agent fields are:
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `name` | Yes | Unique local-agent identifier. |
+| `name` | Yes | Unique local-agent name; spaces and Unicode (including Vietnamese and CJK) are supported. |
 | `description` | No | Short purpose used for selection and transfers. Defaults to `""`. |
 | `system_prompt` | No | Inline agent instructions; used when no referenced file loads. Defaults to `""`. |
 | `system_prompt_ref` | No | Ordered list of UTF-8 prompt file paths (absolute or relative to the process working directory). Defaults to `[]`. |

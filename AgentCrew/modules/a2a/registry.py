@@ -5,6 +5,7 @@ Agent registry for A2A v1 server.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import quote
 
 from google.protobuf.json_format import MessageToDict
 from pydantic import BaseModel
@@ -35,7 +36,7 @@ class AgentRegistry:
     def _initialize_agent_cards(self):
         """Initialize agent cards for all registered agents."""
         for agent_name, agent in self.agent_manager.agents.items():
-            agent_url = f"{self.base_url}/{agent_name}/"
+            agent_url = f"{self.base_url}/{quote(agent_name, safe='')}/"
             if isinstance(agent, LocalAgent):
                 self._agent_cards[agent_name] = create_agent_card(agent, agent_url)
 
@@ -54,7 +55,7 @@ class AgentRegistry:
                     endpoint = iface.url
                     break
             if not endpoint:
-                endpoint = f"{self.base_url}/{agent_name}/"
+                endpoint = f"{self.base_url}/{quote(agent_name, safe='')}/"
 
             agents.append(
                 AgentInfo(
@@ -72,7 +73,7 @@ class AgentRegistry:
         """Refresh the agent card for a specific agent."""
         agent = self.agent_manager.get_agent(agent_name)
         if agent and isinstance(agent, LocalAgent):
-            agent_url = f"{self.base_url}/{agent_name}"
+            agent_url = f"{self.base_url}/{quote(agent_name, safe='')}"
             self._agent_cards[agent_name] = create_agent_card(agent, agent_url)
 
     def refresh_all_agents(self):

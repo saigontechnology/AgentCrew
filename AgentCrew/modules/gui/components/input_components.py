@@ -19,6 +19,13 @@ from AgentCrew.modules.gui.widgets.paste_aware_textedit import PasteAwareTextEdi
 from .completers import GuiChatCompleter
 
 
+def _text_before_cursor(cursor: QTextCursor) -> str:
+    """Read a Qt cursor prefix without mixing UTF-16 and Python offsets."""
+    prefix = QTextCursor(cursor.document())
+    prefix.setPosition(cursor.position(), QTextCursor.MoveMode.KeepAnchor)
+    return prefix.selectedText().replace("\u2029", "\n")
+
+
 class InputComponents:
     """Handles input-related UI components and file completion."""
 
@@ -149,14 +156,15 @@ class InputComponents:
             self.chat_window.command_completer.popup().hide()
         if self.chat_window.at_agent_completer.popup().isVisible():
             self.chat_window.at_agent_completer.popup().hide()
-        text = self.chat_window.message_input.toPlainText()
-        cursor_position = self.chat_window.message_input.textCursor().position()
-
-        text_to_cursor = text[:cursor_position]
+        text_to_cursor = _text_before_cursor(
+            self.chat_window.message_input.textCursor()
+        )
 
         # Check for @agent mention first (only when actively typing after @)
         at_idx = text_to_cursor.rfind("@")
-        has_active_at = at_idx != -1 and " " not in text_to_cursor[at_idx + 1 :]
+        has_active_at = at_idx != -1 and bool(
+            self.chat_completer.get_at_completions(text_to_cursor)
+        )
         if has_active_at and not text_to_cursor.startswith("/"):
             self._check_for_at_completion(text_to_cursor)
             return
@@ -251,11 +259,9 @@ class InputComponents:
 
     def check_for_command_completion(self):
         """Check if the current text should trigger command completion."""
-        text = self.chat_window.message_input.toPlainText()
-        cursor_position = self.chat_window.message_input.textCursor().position()
-
-        # Get the text up to the cursor position
-        text_to_cursor = text[:cursor_position]
+        text_to_cursor = _text_before_cursor(
+            self.chat_window.message_input.textCursor()
+        )
 
         # Check if we're typing a command
         if text_to_cursor.startswith("/"):
@@ -280,11 +286,14 @@ class InputComponents:
     def insert_command_completion(self, completion: str):
         """Insert the selected command completion."""
         cursor = self.chat_window.message_input.textCursor()
-        text = self.chat_window.message_input.toPlainText()
         position = cursor.position()
 
         # Find the start of the command
-        text_to_cursor = text[:position]
+        text_to_cursor = _text_before_cursor(cursor)
+        if text_to_cursor.startswith("/agent "):
+            cursor.setPosition(len("/agent "), QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(completion)
+            return
         if text_to_cursor.startswith("/"):
             # Replace the current command with the completion
             for word in text_to_cursor.split():
@@ -312,15 +321,15 @@ class InputComponents:
     def insert_at_completion(self, completion: str):
         """Replace the partial @word with the selected agent name."""
         cursor = self.chat_window.message_input.textCursor()
-        text = self.chat_window.message_input.toPlainText()
         position = cursor.position()
-        text_to_cursor = text[:position]
+        text_to_cursor = _text_before_cursor(cursor)
 
         at_idx = text_to_cursor.rfind("@")
         if at_idx == -1:
             return
 
-        cursor.setPosition(at_idx)
+        at_position = len(text_to_cursor[:at_idx].encode("utf-16-le")) // 2
+        cursor.setPosition(at_position)
         cursor.setPosition(position, QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(f"@{completion}")
 

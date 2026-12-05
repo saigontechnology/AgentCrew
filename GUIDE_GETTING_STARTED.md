@@ -160,7 +160,7 @@ Today is {current_date}."""
 ```
 
 > **What each agent field does:**
-> - **`name`** — used in commands like `/agent Architect` or `@Coding task`
+> - **`name`** — used in commands like `/agent Architect` or `@Coding task`. Names can contain spaces and Unicode, for example `Research Team`, `Trợ lý Việt`, or `研究 助手`.
 > - **`description`** — helps other agents decide when to hand off work
 > - **`tools`** — the capabilities this agent can use (code analysis, web
 >   search, file editing, etc.)
