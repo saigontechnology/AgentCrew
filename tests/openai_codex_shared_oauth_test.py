@@ -480,11 +480,10 @@ def test_held_thread_lock_times_out_and_recovers(tmp_path, monkeypatch):
     _write(path, expires=int((time.time() + 3600) * 1000))
     oauth = OpenAICodexOAuth(str(path))
     monkeypatch.setattr(oauth_module, "LOCK_TIMEOUT_SECONDS", 0.08)
-    with oauth._refresh_lock():
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            start = time.monotonic()
-            assert pool.submit(oauth.get_valid_access_token).result(timeout=1) is None
-            assert 0.05 <= time.monotonic() - start < 0.7
+    with oauth._refresh_lock(), ThreadPoolExecutor(max_workers=1) as pool:
+        start = time.monotonic()
+        assert pool.submit(oauth.get_valid_access_token).result(timeout=1) is None
+        assert 0.05 <= time.monotonic() - start < 0.7
     assert oauth.get_valid_access_token() == "old-access"
 
 
@@ -556,9 +555,8 @@ def test_thread_and_os_acquisition_share_one_deadline(tmp_path, monkeypatch):
     monkeypatch.setattr(
         fcntl, "flock", MagicMock(side_effect=BlockingIOError(errno.EAGAIN, "held"))
     )
-    with pytest.raises(ValueError, match="timed out"):
-        with oauth._refresh_lock():
-            pytest.fail("Lock must not be acquired")
+    with pytest.raises(ValueError, match="timed out"), oauth._refresh_lock():
+        pytest.fail("Lock must not be acquired")
     assert clock[0] == pytest.approx(0.1)
 
 
@@ -597,13 +595,13 @@ async def test_async_requests_keep_heartbeat_responsive_with_held_lock(
     create.assert_not_called()
 
 
-def _jwt_exp(value):
-    payload = (
-        base64.urlsafe_b64encode(json.dumps({"exp": value}).encode())
-        .decode()
-        .rstrip("=")
-    )
+def _jwt_payload(value):
+    payload = base64.urlsafe_b64encode(value).decode().rstrip("=")
     return f"header.{payload}.signature"
+
+
+def _jwt_exp(value):
+    return _jwt_payload(json.dumps({"exp": value}).encode())
 
 
 def _relative(path, anchor=None, refresh=True, **updates):
@@ -660,11 +658,17 @@ def test_ambiguous_relative_material_requires_refresh(
 
 @pytest.mark.parametrize("expiry", [0, -1])
 @pytest.mark.parametrize("refresh", [True, False])
+@pytest.mark.parametrize("padded", [True, False])
 def test_nonpositive_jwt_expiry_is_known_expired(
-    tmp_path, monkeypatch, expiry, refresh
+    tmp_path, monkeypatch, expiry, refresh, padded
 ):
     path = tmp_path / "auth.json"
-    _relative(path, refresh=refresh, access_token=_jwt_exp(expiry))
+    access = _jwt_exp(expiry)
+    if padded:
+        header, payload, signature = access.split(".")
+        payload += "=" * (-len(payload) % 4)
+        access = f"{header}.{payload}.{signature}"
+    _relative(path, refresh=refresh, access_token=access)
     client = _client(monkeypatch, {"access_token": "new", "expires_in": 3600})
     oauth = OpenAICodexOAuth(str(path))
     assert oauth._tokens["expires"] == expiry * 1000
@@ -673,9 +677,7 @@ def test_nonpositive_jwt_expiry_is_known_expired(
     assert client.post.call_count == int(refresh)
 
 
-@pytest.mark.parametrize(
-    "expiry", [None, True, "3600", [], {}, float("nan"), float("inf"), 1e308]
-)
+@pytest.mark.parametrize("expiry", [None, True, False, "3600", [], {}, 1e308])
 def test_malformed_present_jwt_expiry_rejects_material(tmp_path, monkeypatch, expiry):
     path = tmp_path / "auth.json"
     _relative(path, anchor=1_000_000, access_token=_jwt_exp(expiry))
@@ -813,7 +815,7 @@ async def test_usage_validates_once_and_uses_validated_token(monkeypatch):
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=False)
     client.get = AsyncMock(
-        return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})
+        return_value=SimpleNamespace(raise_for_status=lambda: None, json=dict)
     )
     monkeypatch.setattr(service_module.httpx2, "AsyncClient", lambda **_: client)
     assert (await service.get_usage())["supported"]
@@ -826,6 +828,82 @@ def test_absent_expiry_retains_opaque_compatibility(tmp_path, access):
     path = tmp_path / "auth.json"
     path.write_text(json.dumps({"tokens": {"access_token": access}}))
     assert OpenAICodexOAuth(str(path)).get_valid_access_token() == access
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "eyJleHAiOjB9!",
+        "!eyJleHAiOjB9",
+        "eyJleH!AiOjB9",
+        "eyJleHAiOjB9?",
+        "eyJleHAiOjB9\u00e9",
+        "eyJleHAiOjB9\n",
+        "eyJleHAiOjB9===",
+        "eyJleHAiOjB9=garbage",
+        "e",
+        "_w",
+    ],
+)
+def test_malformed_jwt_encoding_remains_opaque(tmp_path, monkeypatch, payload):
+    path = tmp_path / "auth.json"
+    access = f"header.{payload}.signature"
+    path.write_text(json.dumps({"tokens": {"access_token": access}}))
+    client = _client(monkeypatch)
+    oauth = OpenAICodexOAuth(str(path))
+    assert oauth_module._decode_base64url_json(payload) is None
+    assert "expires" not in oauth._tokens
+    assert oauth.get_valid_access_token() == access
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("field", ["exp", "other"])
+def test_nonstandard_jwt_json_remains_opaque(tmp_path, monkeypatch, constant, field):
+    path = tmp_path / "auth.json"
+    payload = (
+        f'{{"exp":{constant}}}' if field == "exp" else f'{{"exp":0,"other":{constant}}}'
+    )
+    access = _jwt_payload(payload.encode())
+    path.write_text(json.dumps({"tokens": {"access_token": access}}))
+    client = _client(monkeypatch)
+    oauth = OpenAICodexOAuth(str(path))
+    assert "expires" not in oauth._tokens
+    assert oauth.get_valid_access_token() == access
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b'{"exp":0,}', b'{"exp":0', b'{"exp":0}\xff'])
+def test_malformed_jwt_json_remains_opaque(tmp_path, monkeypatch, payload):
+    path = tmp_path / "auth.json"
+    access = _jwt_payload(payload)
+    path.write_text(json.dumps({"tokens": {"access_token": access}}))
+    client = _client(monkeypatch)
+    oauth = OpenAICodexOAuth(str(path))
+    assert "expires" not in oauth._tokens
+    assert oauth.get_valid_access_token() == access
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("number", ["1e309", "-1e309"])
+def test_valid_json_nonfinite_jwt_expiry_rejects_material(
+    tmp_path, monkeypatch, number
+):
+    path = tmp_path / "auth.json"
+    access = _jwt_payload(f'{{"exp":{number}}}'.encode())
+    path.write_text(json.dumps({"tokens": {"access_token": access}}))
+    client = _client(monkeypatch)
+    oauth = OpenAICodexOAuth(str(path))
+    assert oauth._tokens is None
+    assert oauth.get_valid_access_token() is None
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("data", [None, [], "tokens", 42, True])
+def test_nonobject_token_response_raises_type_error(tmp_path, data):
+    oauth = OpenAICodexOAuth(str(tmp_path / "auth.json"))
+    with pytest.raises(TypeError, match="Invalid Codex OAuth token response"):
+        oauth._update_tokens_from_response(data)
 
 
 def test_anchored_access_only_expires_without_reload_extension(tmp_path, monkeypatch):

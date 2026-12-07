@@ -8,8 +8,8 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from datetime import UTC, datetime
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -84,11 +84,17 @@ def _normalize_refresh_time(value: Any) -> str | None:
     return None
 
 
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
 def _decode_base64url_json(value: str) -> dict[str, Any] | None:
     try:
         padded = value + "=" * (-len(value) % 4)
-        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
-        payload = json.loads(decoded)
+        decoded = base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        ).decode("utf-8")
+        payload = json.loads(decoded, parse_constant=_reject_json_constant)
         if isinstance(payload, dict):
             return payload
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
@@ -459,7 +465,7 @@ class OpenAICodexOAuth:
 
     def _update_tokens_from_response(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
-            raise ValueError("Invalid Codex OAuth token response")
+            raise TypeError("Invalid Codex OAuth token response")
         expires_in = data.get("expires_in", 3600)
         previous = self._tokens or {}
         if (
