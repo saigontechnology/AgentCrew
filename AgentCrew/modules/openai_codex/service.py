@@ -19,7 +19,7 @@ class OpenAICodexService(OpenAIResponseService):
 
         access_token = self._oauth.get_valid_access_token()
         if not access_token:
-            logger.error(
+            raise ValueError(
                 "No valid OpenAI Codex OAuth token found. "
                 "Run 'agentcrew chatgpt-auth' to authenticate with your ChatGPT subscription."
             )
@@ -47,10 +47,15 @@ class OpenAICodexService(OpenAIResponseService):
             self.client.api_key = new_token
             logger.debug("Refreshed OAuth access token for Codex service")
         elif not new_token:
-            logger.warning(
-                "OAuth token expired and could not be refreshed. "
+            raise ValueError(
+                "Codex OAuth token could not be refreshed. "
                 "Re-run 'agentcrew chatgpt-auth' to re-authenticate."
             )
+        headers = dict(self._extra_headers or {})
+        headers.pop("ChatGPT-Account-ID", None)
+        if self._oauth.account_id:
+            headers["ChatGPT-Account-ID"] = self._oauth.account_id
+        self._extra_headers = headers or None
 
     def _usage_url(self) -> str:
         base_url = str(self.base_url or CODEX_BASE_URL).rstrip("/")

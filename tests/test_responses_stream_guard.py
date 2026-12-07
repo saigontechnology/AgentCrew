@@ -152,7 +152,9 @@ async def test_process_message_uses_guard_and_closes(service_type, monkeypatch):
         api_key="token", responses=SimpleNamespace(create=AsyncMock(return_value=raw))
     )
     if service_type is OpenAICodexService:
-        service._oauth = SimpleNamespace(get_valid_access_token=lambda: "token")
+        service._oauth = SimpleNamespace(
+            get_valid_access_token=lambda: "token", account_id=None
+        )
     with pytest.raises(RuntimeError, match="without completion"):
         await service.process_message("hello")
     assert raw.closes == 1
