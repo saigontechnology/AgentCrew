@@ -1,4 +1,5 @@
 import base64
+import errno
 import json
 import math
 import os
@@ -22,6 +23,8 @@ DEVICE_TOKEN_ENDPOINT = f"{AUTH_BASE_URL}/api/accounts/deviceauth/token"
 DEVICE_VERIFICATION_URL = f"{AUTH_BASE_URL}/codex/device"
 DEVICE_REDIRECT_URI = f"{AUTH_BASE_URL}/deviceauth/callback"
 TOKEN_ENDPOINT = f"{AUTH_BASE_URL}/oauth/token"
+LOCK_TIMEOUT_SECONDS = 35.0
+LOCK_POLL_SECONDS = 0.05
 DEFAULT_TOKEN_PATH = os.path.expanduser("~/.codex/auth.json")
 LEGACY_TOP_LEVEL_KEYS = {
     "openai-codex",
@@ -105,11 +108,12 @@ def _derive_expires_from_access_token(access_token: str) -> int | None:
     if not payload:
         return None
 
-    exp = payload.get("exp")
-    if _positive_number(exp) and _finite_number(exp * 1000):
-        return int(exp * 1000)
-
-    return None
+    if "exp" not in payload:
+        return None
+    exp = payload["exp"]
+    if not _finite_number(exp) or not _finite_number(exp * 1000):
+        raise ValueError("Invalid Codex OAuth JWT expiry")
+    return int(exp * 1000)
 
 
 def _extract_account_id(data: dict[str, Any]) -> str | None:
@@ -166,10 +170,22 @@ class OpenAICodexOAuth:
             if field in raw_tokens and not _finite_number(raw_tokens[field]):
                 return None
         expires = raw_tokens.get("expires", raw_tokens.get("expires_at"))
-        if expires is None and "expires_in" in raw_tokens:
-            expires = _current_time_ms() + raw_tokens["expires_in"] * 1000
         if expires is None:
-            expires = _derive_expires_from_access_token(access_token)
+            try:
+                expires = _derive_expires_from_access_token(access_token)
+            except ValueError:
+                return None
+        if expires is None and "expires_in" in raw_tokens:
+            anchor = _normalize_refresh_time(last_refresh)
+            try:
+                timestamp = datetime.fromisoformat(anchor) if anchor else None
+                expires = (
+                    timestamp.timestamp() * 1000 + raw_tokens["expires_in"] * 1000
+                    if timestamp and timestamp.tzinfo is not None
+                    else 0
+                )
+            except (OverflowError, OSError, ValueError):
+                expires = 0
         if expires is not None and not _finite_number(expires):
             return None
 
@@ -181,6 +197,8 @@ class OpenAICodexOAuth:
 
         if _finite_number(expires):
             normalized["expires"] = int(expires)
+        if "expires_in" in raw_tokens:
+            normalized["expires_in"] = raw_tokens["expires_in"]
 
         id_token = raw_tokens.get("id_token")
         if isinstance(id_token, str) and id_token:
@@ -200,7 +218,12 @@ class OpenAICodexOAuth:
         return normalized
 
     def _validate_paths(self) -> None:
-        """Reject unsafe lexical token, parent and lock paths before any I/O."""
+        """Reject statically unsafe paths as defense in depth.
+
+        Credential directories and ancestors must be app-managed and not replaceable
+        by untrusted users. These lexical checks and final-component O_NOFOLLOW do
+        not sandbox same-UID/root replacement of ancestors between checks and I/O.
+        """
         paths = tuple((parent, stat.S_ISDIR) for parent in self.token_path.parents) + (
             (self.token_path.parent, stat.S_ISDIR),
             (self.token_path, stat.S_ISREG),
@@ -234,7 +257,10 @@ class OpenAICodexOAuth:
         path = os.path.abspath(self.token_path)
         with self._locks_guard:
             lock = self._locks.setdefault(path, threading.Lock())
-        with lock:
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        if not lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise ValueError("Codex OAuth credential lock timed out")
+        try:
             self._prepare_parent()
             lock_path = self.token_path.with_name(self.token_path.name + ".lock")
             try:
@@ -256,11 +282,27 @@ class OpenAICodexOAuth:
                 if os.name == "posix":
                     import fcntl
 
-                    fcntl.flock(fd, fcntl.LOCK_EX)
                 elif os.name == "nt":
                     import msvcrt
 
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Codex OAuth credential lock timed out")
+                    try:
+                        if os.name == "posix":
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        elif os.name == "nt":
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise ValueError(
+                                "Codex OAuth credential lock timed out"
+                            ) from None
+                        time.sleep(min(LOCK_POLL_SECONDS, remaining))
                 try:
                     self._validate_paths()
                     yield
@@ -271,6 +313,8 @@ class OpenAICodexOAuth:
                         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
             finally:
                 os.close(fd)
+        finally:
+            lock.release()
 
     def _load_tokens(self):
         self._tokens = None
@@ -307,8 +351,9 @@ class OpenAICodexOAuth:
                 if self._tokens:
                     return
 
-    def _save_tokens(self):
-        if not self._tokens:
+    def _save_tokens(self, candidate: dict[str, Any] | None = None):
+        candidate = self._tokens if candidate is None else candidate
+        if not candidate:
             return
         self._prepare_parent()
         existing = self._raw
@@ -325,8 +370,8 @@ class OpenAICodexOAuth:
                 "expires_in",
             }
         }
-        top_level.setdefault("auth_mode", self._tokens.get("auth_mode", "chatgpt"))
-        top_level["last_refresh"] = self._tokens.get(
+        top_level.setdefault("auth_mode", candidate.get("auth_mode", "chatgpt"))
+        top_level["last_refresh"] = candidate.get(
             "last_refresh", _current_time_rfc3339()
         )
         payload = {}
@@ -342,8 +387,8 @@ class OpenAICodexOAuth:
             ("id_token", "id_token"),
             ("account_id", "account_id"),
         ):
-            if source in self._tokens:
-                payload[dest] = self._tokens[source]
+            if source in candidate:
+                payload[dest] = candidate[source]
         top_level["tokens"] = payload
         fd, name = tempfile.mkstemp(dir=self.token_path.parent, prefix=".codex-oauth-")
         try:
@@ -367,6 +412,7 @@ class OpenAICodexOAuth:
             if os.path.exists(name):
                 os.unlink(name)
         self._raw = top_level
+        self._tokens = candidate
 
     @property
     def has_valid_tokens(self) -> bool:
@@ -411,7 +457,7 @@ class OpenAICodexOAuth:
         self._tokens = None
         return None
 
-    def _update_tokens_from_response(self, data: dict[str, Any]):
+    def _update_tokens_from_response(self, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise ValueError("Invalid Codex OAuth token response")
         expires_in = data.get("expires_in", 3600)
@@ -436,7 +482,7 @@ class OpenAICodexOAuth:
         ):
             raise ValueError("Invalid Codex OAuth token response")
         previous_tokens = self._tokens or {}
-        self._tokens = {
+        candidate = {
             "type": "oauth",
             "access": data["access_token"],
             "refresh": data.get("refresh_token") or previous_tokens.get("refresh", ""),
@@ -447,13 +493,15 @@ class OpenAICodexOAuth:
 
         id_token = data.get("id_token")
         if isinstance(id_token, str) and id_token:
-            self._tokens["id_token"] = id_token
+            candidate["id_token"] = id_token
         elif previous_tokens.get("id_token"):
-            self._tokens["id_token"] = previous_tokens["id_token"]
+            candidate["id_token"] = previous_tokens["id_token"]
 
         account_id = _extract_account_id(data) or previous_tokens.get("account_id")
         if isinstance(account_id, str) and account_id:
-            self._tokens["account_id"] = account_id
+            candidate["account_id"] = account_id
+
+        return candidate
 
     def _refresh_token(self) -> bool:
         return bool(self.get_valid_access_token())
@@ -475,10 +523,10 @@ class OpenAICodexOAuth:
                 if resp.status_code != 200:
                     logger.error("Codex OAuth token refresh failed")
                     return False
-                self._update_tokens_from_response(resp.json())
-                if not self.has_valid_tokens:
+                candidate = self._update_tokens_from_response(resp.json())
+                if candidate["expires"] <= _current_time_ms() + 60_000:
                     raise ValueError("Invalid Codex OAuth expiry")
-                self._save_tokens()
+                self._save_tokens(candidate)
                 logger.info("OAuth token refreshed successfully")
                 return True
         except Exception:
@@ -617,9 +665,9 @@ class OpenAICodexOAuth:
                     raise ValueError("Invalid token exchange response")
                 with self._refresh_lock():
                     self._load_tokens()
-                    self._update_tokens_from_response(tokens)
+                    candidate = self._update_tokens_from_response(tokens)
                     try:
-                        self._save_tokens()
+                        self._save_tokens(candidate)
                     except Exception:
                         self._tokens = None
                         raise

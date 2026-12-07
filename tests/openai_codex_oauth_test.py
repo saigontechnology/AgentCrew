@@ -444,10 +444,13 @@ def test_token_update_preserves_refresh_and_account_metadata(tmp_path):
         "id_token": _id_token("previous-account"),
         "account_id": "previous-account",
     }
-    oauth._update_tokens_from_response({"access_token": "new-access"})
-    assert oauth._tokens["refresh"] == "previous-refresh"
-    assert oauth._tokens["account_id"] == "previous-account"
-    assert oauth._tokens["id_token"] == _id_token("previous-account")
+    previous = dict(oauth._tokens)
+    candidate = oauth._update_tokens_from_response({"access_token": "new-access"})
+    assert candidate["access"] == "new-access"
+    assert candidate["refresh"] == "previous-refresh"
+    assert candidate["account_id"] == "previous-account"
+    assert candidate["id_token"] == _id_token("previous-account")
+    assert oauth._tokens == previous
 
 
 def test_device_login_rejects_malformed_token_exchange(tmp_path, monkeypatch):

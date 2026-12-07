@@ -1,3 +1,4 @@
+import asyncio
 import os
 from typing import Any
 
@@ -140,12 +141,8 @@ class OpenAICodexService(OpenAIResponseService):
         return "default"
 
     async def get_usage(self) -> dict[str, Any]:
-        self._ensure_valid_token()
-        access_token = self._oauth.get_valid_access_token()
-        if not access_token:
-            raise ValueError(
-                "No valid OpenAI Codex OAuth token found. Run 'agentcrew chatgpt-auth' to authenticate."
-            )
+        await asyncio.to_thread(self._ensure_valid_token)
+        access_token = self.client.api_key
 
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -196,7 +193,7 @@ class OpenAICodexService(OpenAIResponseService):
         temperature: float = 0,
         model_id: str | None = None,
     ) -> str:
-        self._ensure_valid_token()
+        await asyncio.to_thread(self._ensure_valid_token)
         request_params = {
             "model": model_id or self.model,
             "input": self._convert_internal_format(prompt)
@@ -262,7 +259,7 @@ class OpenAICodexService(OpenAIResponseService):
     async def stream_assistant_response(
         self, messages, *, tools_enabled: bool = True
     ) -> Any:
-        self._ensure_valid_token()
+        await asyncio.to_thread(self._ensure_valid_token)
         await self._ensure_extra_headers()
 
         input_data = self._convert_internal_format(messages)

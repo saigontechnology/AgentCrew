@@ -1,3 +1,5 @@
+import asyncio
+import base64
 import json
 import multiprocessing
 import os
@@ -6,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from loguru import logger
@@ -462,3 +464,375 @@ def test_get_auth_reloads_shared_file(tmp_path, monkeypatch):
     }
     path.unlink()
     assert OpenAICodexOAuth.get_auth() is None
+
+
+def _hold_process_lock(path, ready, release):
+    import fcntl
+
+    with open(path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        ready.set()
+        release.wait(timeout=10)
+
+
+def test_held_thread_lock_times_out_and_recovers(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    _write(path, expires=int((time.time() + 3600) * 1000))
+    oauth = OpenAICodexOAuth(str(path))
+    monkeypatch.setattr(oauth_module, "LOCK_TIMEOUT_SECONDS", 0.08)
+    with oauth._refresh_lock():
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            start = time.monotonic()
+            assert pool.submit(oauth.get_valid_access_token).result(timeout=1) is None
+            assert 0.05 <= time.monotonic() - start < 0.7
+    assert oauth.get_valid_access_token() == "old-access"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process locking")
+def test_separate_process_lock_times_out_closes_fd_and_recovers(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    _write(path, expires=int((time.time() + 3600) * 1000))
+    oauth = OpenAICodexOAuth(str(path))
+    monkeypatch.setattr(oauth_module, "LOCK_TIMEOUT_SECONDS", 0.08)
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    process = ctx.Process(
+        target=_hold_process_lock, args=(str(path) + ".lock", ready, release)
+    )
+    process.start()
+    try:
+        assert ready.wait(timeout=5)
+        real_close = os.close
+        closed = []
+
+        def close(fd):
+            closed.append(fd)
+            return real_close(fd)
+
+        monkeypatch.setattr(oauth_module.os, "close", close)
+        start = time.monotonic()
+        assert oauth.get_valid_access_token() is None
+        assert 0.05 <= time.monotonic() - start < 0.7
+        assert len(closed) == 1
+        with pytest.raises(OSError):
+            os.fstat(closed[0])
+        lock = oauth._locks[str(path)]
+        assert lock.acquire(blocking=False)
+        lock.release()
+    finally:
+        release.set()
+        process.join(timeout=5)
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+    assert process.exitcode == 0
+    assert oauth.get_valid_access_token() == "old-access"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process locking")
+def test_thread_and_os_acquisition_share_one_deadline(tmp_path, monkeypatch):
+    import errno
+    import fcntl
+
+    path = tmp_path / "auth.json"
+    oauth = OpenAICodexOAuth(str(path))
+    clock = [0.0]
+
+    class DelayedLock:
+        def acquire(self, timeout):
+            assert timeout == 0.1
+            clock[0] += 0.07
+            return True
+
+        def release(self):
+            pass
+
+    oauth._locks[str(path)] = DelayedLock()
+    monkeypatch.setattr(oauth_module, "LOCK_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(oauth_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        oauth_module.time, "sleep", lambda wait: clock.__setitem__(0, clock[0] + wait)
+    )
+    monkeypatch.setattr(
+        fcntl, "flock", MagicMock(side_effect=BlockingIOError(errno.EAGAIN, "held"))
+    )
+    with pytest.raises(ValueError, match="timed out"):
+        with oauth._refresh_lock():
+            pytest.fail("Lock must not be acquired")
+    assert clock[0] == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method", ["stream_assistant_response", "process_message", "get_usage"]
+)
+async def test_async_requests_keep_heartbeat_responsive_with_held_lock(
+    tmp_path, monkeypatch, method
+):
+    path = tmp_path / "auth.json"
+    _write(path)
+    oauth = OpenAICodexOAuth(str(path))
+    monkeypatch.setattr(oauth_module, "LOCK_TIMEOUT_SECONDS", 0.25)
+    service = OpenAICodexService.__new__(OpenAICodexService)
+    service._oauth = oauth
+    create = AsyncMock()
+    service.client = SimpleNamespace(
+        api_key="stale", responses=SimpleNamespace(create=create)
+    )
+    service._extra_headers = None
+    args = () if method == "get_usage" else ([],)
+    with oauth._refresh_lock():
+        task = asyncio.create_task(getattr(service, method)(*args))
+        try:
+            start = time.monotonic()
+            await asyncio.sleep(0.03)
+            assert time.monotonic() - start < 0.15
+            assert not task.done()
+            with pytest.raises(ValueError, match="could not be refreshed"):
+                await asyncio.wait_for(task, timeout=1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    create.assert_not_called()
+
+
+def _jwt_exp(value):
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"exp": value}).encode())
+        .decode()
+        .rstrip("=")
+    )
+    return f"header.{payload}.signature"
+
+
+def _relative(path, anchor=None, refresh=True, **updates):
+    tokens = {"access_token": "opaque", "expires_in": 3600, **updates}
+    if refresh:
+        tokens["refresh_token"] = "old-refresh"
+    data = {"tokens": tokens}
+    if anchor is not None:
+        data["last_refresh"] = anchor
+    path.write_text(json.dumps(data))
+    return data
+
+
+@pytest.mark.parametrize(
+    "anchor", [1_000_000, "1970-01-01T00:16:40Z", "1970-01-01T01:16:40+01:00"]
+)
+def test_relative_expiry_is_stable_across_reloads_and_refreshes(
+    tmp_path, monkeypatch, anchor
+):
+    path = tmp_path / "auth.json"
+    _relative(path, anchor)
+    monkeypatch.setattr(oauth_module.time, "time", lambda: 1000)
+    oauth = OpenAICodexOAuth(str(path))
+    assert oauth._tokens["expires"] == 4_600_000
+    assert oauth._tokens["expires_in"] == 3600
+    assert oauth.has_valid_tokens
+    monkeypatch.setattr(oauth_module.time, "time", lambda: 5000)
+    oauth._load_tokens()
+    assert oauth._tokens["expires"] == 4_600_000
+    assert not oauth.has_valid_tokens
+    client = _client(monkeypatch, {"access_token": "new", "expires_in": 3600})
+    assert oauth.get_valid_access_token() == "new"
+    client.post.assert_called_once()
+    saved = json.loads(path.read_text())["tokens"]
+    assert saved["expires"] == 8_600_000
+    assert "expires_in" not in saved
+
+
+@pytest.mark.parametrize("anchor", [None, "bad", True, "1970-01-01T00:16:40", 1e300])
+@pytest.mark.parametrize("refresh", [True, False])
+def test_ambiguous_relative_material_requires_refresh(
+    tmp_path, monkeypatch, anchor, refresh
+):
+    path = tmp_path / "auth.json"
+    original = _relative(path, anchor, refresh)
+    client = _client(monkeypatch, {"access_token": "new", "expires_in": 3600})
+    oauth = OpenAICodexOAuth(str(path))
+    assert not oauth.has_valid_tokens
+    assert oauth._raw == original
+    assert oauth._tokens["expires_in"] == 3600
+    assert oauth.get_valid_access_token() == ("new" if refresh else None)
+    assert client.post.call_count == int(refresh)
+
+
+@pytest.mark.parametrize("expiry", [0, -1])
+@pytest.mark.parametrize("refresh", [True, False])
+def test_nonpositive_jwt_expiry_is_known_expired(
+    tmp_path, monkeypatch, expiry, refresh
+):
+    path = tmp_path / "auth.json"
+    _relative(path, refresh=refresh, access_token=_jwt_exp(expiry))
+    client = _client(monkeypatch, {"access_token": "new", "expires_in": 3600})
+    oauth = OpenAICodexOAuth(str(path))
+    assert oauth._tokens["expires"] == expiry * 1000
+    assert not oauth.has_valid_tokens
+    assert oauth.get_valid_access_token() == ("new" if refresh else None)
+    assert client.post.call_count == int(refresh)
+
+
+@pytest.mark.parametrize(
+    "expiry", [None, True, "3600", [], {}, float("nan"), float("inf"), 1e308]
+)
+def test_malformed_present_jwt_expiry_rejects_material(tmp_path, monkeypatch, expiry):
+    path = tmp_path / "auth.json"
+    _relative(path, anchor=1_000_000, access_token=_jwt_exp(expiry))
+    client = _client(monkeypatch)
+    oauth = OpenAICodexOAuth(str(path))
+    assert oauth._tokens is None
+    assert oauth.get_valid_access_token() is None
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["expires", "expires_at", "expires_in"])
+@pytest.mark.parametrize("value", [None, True, "3600", float("nan"), float("inf")])
+def test_all_recognized_expiry_fields_validated_even_when_unused(
+    tmp_path, field, value
+):
+    path = tmp_path / "auth.json"
+    fields = {"expires": 9_999_999_999_999, field: value}
+    _relative(path, **fields)
+    assert OpenAICodexOAuth(str(path))._tokens is None
+
+
+def test_expiry_precedence_is_absolute_then_jwt_then_relative(tmp_path):
+    path = tmp_path / "auth.json"
+    _relative(
+        path,
+        anchor=1_000_000,
+        access_token=_jwt_exp(7000),
+        expires=9_000_000,
+        expires_at=8_000_000,
+    )
+    assert OpenAICodexOAuth(str(path))._tokens["expires"] == 9_000_000
+    _relative(path, anchor=1_000_000, access_token=_jwt_exp(7000), expires_at=8_000_000)
+    assert OpenAICodexOAuth(str(path))._tokens["expires"] == 8_000_000
+    _relative(path, anchor=1_000_000, access_token=_jwt_exp(7000))
+    assert OpenAICodexOAuth(str(path))._tokens["expires"] == 7_000_000
+
+
+@pytest.mark.parametrize("operation", ["refresh", "login"])
+@pytest.mark.parametrize("stage", ["file", "directory"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_candidates_not_observable_before_durable_save(
+    tmp_path, monkeypatch, operation, stage, fail
+):
+    if stage == "directory" and os.name != "posix":
+        pytest.skip("POSIX directory fsync")
+    path = tmp_path / "auth.json"
+    original = _write(path)
+    oauth = OpenAICodexOAuth(str(path))
+    response = {
+        "access_token": "candidate",
+        "refresh_token": "rotated",
+        "id_token": "new-id",
+        "account_id": "new-account",
+        "expires_in": 3600,
+    }
+    client = _client(monkeypatch, response)
+    if operation == "login":
+        client.post.side_effect = [
+            SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "device_auth_id": "test-device",
+                    "user_code": "test-code",
+                    "interval": 1,
+                },
+            ),
+            SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "authorization_code": "test-code",
+                    "code_challenge": "test-challenge",
+                    "code_verifier": "test-verifier",
+                },
+            ),
+            SimpleNamespace(status_code=200, json=lambda: response),
+        ]
+    real_fsync = os.fsync
+    paused, release = threading.Event(), threading.Event()
+
+    def fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode) == (stage == "directory"):
+            paused.set()
+            assert release.wait(timeout=3)
+            if fail:
+                raise OSError("test persistence failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(oauth_module.os, "fsync", fsync)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            oauth.get_valid_access_token
+            if operation == "refresh"
+            else lambda: oauth.login(display=lambda _: None)
+        )
+        try:
+            assert paused.wait(timeout=3)
+            assert oauth.access_token == "old-access"
+            assert oauth.account_id == "account-1"
+            assert not oauth.has_valid_tokens
+            assert oauth._raw == original
+        finally:
+            release.set()
+        result = future.result(timeout=3)
+    if fail:
+        if operation == "refresh":
+            assert result is None
+        else:
+            assert result is False
+        assert oauth.access_token is None
+        assert oauth.account_id is None
+        assert oauth._raw == original
+    else:
+        assert result == ("candidate" if operation == "refresh" else True)
+        assert oauth.access_token == "candidate"
+        assert oauth.account_id == "new-account"
+        assert oauth.has_valid_tokens
+        assert oauth._raw == json.loads(path.read_text())
+
+
+@pytest.mark.asyncio
+async def test_usage_validates_once_and_uses_validated_token(monkeypatch):
+    from AgentCrew.modules.openai_codex import service as service_module
+
+    service = OpenAICodexService.__new__(OpenAICodexService)
+    validate = MagicMock(return_value="renewed")
+    service._oauth = SimpleNamespace(
+        get_valid_access_token=validate, account_id="account-1"
+    )
+    service.client = SimpleNamespace(api_key="old")
+    service._extra_headers = None
+    service.base_url = "https://offline.invalid/backend-api/codex"
+    service._provider_name = "openai_codex"
+    service.model = "offline-model"
+    client = MagicMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    client.get = AsyncMock(
+        return_value=SimpleNamespace(raise_for_status=lambda: None, json=lambda: {})
+    )
+    monkeypatch.setattr(service_module.httpx2, "AsyncClient", lambda **_: client)
+    assert (await service.get_usage())["supported"]
+    validate.assert_called_once_with()
+    assert client.get.call_args.kwargs["headers"]["Authorization"] == "Bearer renewed"
+
+
+@pytest.mark.parametrize("access", ["opaque", "header.e30.signature"])
+def test_absent_expiry_retains_opaque_compatibility(tmp_path, access):
+    path = tmp_path / "auth.json"
+    path.write_text(json.dumps({"tokens": {"access_token": access}}))
+    assert OpenAICodexOAuth(str(path)).get_valid_access_token() == access
+
+
+def test_anchored_access_only_expires_without_reload_extension(tmp_path, monkeypatch):
+    path = tmp_path / "auth.json"
+    _relative(path, 1_000_000, refresh=False)
+    monkeypatch.setattr(oauth_module.time, "time", lambda: 1000)
+    oauth = OpenAICodexOAuth(str(path))
+    assert oauth.get_valid_access_token() == "opaque"
+    monkeypatch.setattr(oauth_module.time, "time", lambda: 5000)
+    assert oauth.get_valid_access_token() is None

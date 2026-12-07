@@ -205,6 +205,42 @@ Refuseless uses `https://api.refuseless.com/v1` and `refuseless/<model-id>` sele
 For OpenAI Codex subscription authentication, use `agentcrew chatgpt-auth`.
 That flow stores OAuth state and does not introduce another `*_API_KEY` setting.
 
+#### Codex shared credential contract
+
+Codex token loading validates every present `expires`, `expires_at`, and
+`expires_in` field as a finite, non-boolean number, including lower-priority
+fields. Expiry selection is:
+
+1. `expires`, then `expires_at`: absolute Unix milliseconds.
+2. Otherwise, a decoded JWT `exp`: finite Unix seconds, converted to milliseconds.
+   Zero and negative values are known expired; a present malformed `exp` rejects
+   the credential material rather than being treated as absent.
+3. Otherwise, `expires_in`: seconds added only to a stable valid top-level
+   `last_refresh` (positive Unix milliseconds or a timezone-aware ISO timestamp).
+   Missing, malformed, out-of-range, or timezone-naive anchors mean expired /
+   requires refresh, not an expiry relative to the current load time. Access-only
+   relative material without a trustworthy anchor is unusable.
+
+Validated relative metadata is retained on load, but a successful refresh/login
+writes canonical `expires` milliseconds and removes relative/legacy expiry aliases.
+Reloading never extends a credential's lifetime. Opaque access tokens with no
+expiry metadata retain the existing compatibility behavior. Known expiry retains
+its 60-second refresh margin.
+
+Thread and OS refresh-lock acquisition share one 35-second monotonic deadline;
+OS acquisition uses nonblocking retries. Lock failures fail closed without logging
+credential material. Async message, stream, and usage methods offload token
+validation to a worker thread; usage validates once. Refresh/login candidates are
+published on the OAuth object only after atomic replacement and successful fsync
+(file plus parent directory on POSIX). A failed parent fsync can leave the replaced
+file visible on disk, but does not publish the candidate on the failing object.
+
+**Filesystem trust boundary:** credential directories and their ancestors must be
+app-managed and not replaceable by untrusted users. Static lstat checks and
+final-component `O_NOFOLLOW` are defense in depth, not a sandbox against
+same-UID/root ancestor replacement between checks and I/O. This is not a claim of
+comprehensive race-proof path isolation.
+
 ### xAI Subscription OAuth
 
 AgentCrew supports xAI Subscription through its built-in OAuth device login and
