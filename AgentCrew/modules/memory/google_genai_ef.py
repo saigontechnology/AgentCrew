@@ -72,10 +72,7 @@ class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
                 "Google Generative AI only supports text documents, not images"
             )
 
-        if (
-            input
-            and self.model_name.removeprefix("models/") == "embedding-001"
-        ):
+        if input and self.model_name.removeprefix("models/") == "embedding-001":
             raise ValueError(
                 f"Google model {self.model_name} was retired on 2025-10-30. "
                 "Explicitly configure a supported embedding model and re-embed into "
@@ -83,7 +80,11 @@ class GoogleGenAiEmbeddingFunction(EmbeddingFunction[Documents]):
                 "collection configuration is unchanged; no fallback was attempted."
             )
 
-        if input and self.model_name.removeprefix("models/") == "gemini-embedding-2" and self.task_type:
+        if (
+            input
+            and self.model_name.removeprefix("models/") == "gemini-embedding-2"
+            and self.task_type
+        ):
             raise ValueError(
                 "gemini-embedding-2 does not support task_type; configure a supported "
                 "model/task combination explicitly. No fallback was attempted."

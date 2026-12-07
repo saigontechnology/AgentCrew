@@ -364,16 +364,19 @@ def _native_google_picture_types():
                 return text.strip()
 
             try:
-                with genai.Client(
-                    enterprise=False,
-                    api_key=self.options.api_key.get_secret_value(),
-                    http_options=types.HttpOptions(
-                        base_url=PICTURE_DESCRIPTION_PROVIDERS["google"]["url"],
-                        api_version="v1",
-                        timeout=int(self.options.timeout * 1000),
-                        client_args={"follow_redirects": False},
-                    ),
-                ) as client, ThreadPoolExecutor(max_workers=self.concurrency) as executor:
+                with (
+                    genai.Client(
+                        enterprise=False,
+                        api_key=self.options.api_key.get_secret_value(),
+                        http_options=types.HttpOptions(
+                            base_url=PICTURE_DESCRIPTION_PROVIDERS["google"]["url"],
+                            api_version="v1",
+                            timeout=int(self.options.timeout * 1000),
+                            client_args={"follow_redirects": False},
+                        ),
+                    ) as client,
+                    ThreadPoolExecutor(max_workers=self.concurrency) as executor,
+                ):
                     yield from executor.map(describe, images)
             except Exception:
                 raise RuntimeError(
@@ -524,7 +527,9 @@ class FileHandler:
                 return options_type(
                     url=AnyUrl(config["url"]),
                     params={
-                        "model": config["model"], "temperature": 0.6, "max_tokens": 1000
+                        "model": config["model"],
+                        "temperature": 0.6,
+                        "max_tokens": 1000,
                     },
                     concurrency=4,
                     prompt=VISION_DESCRIPTION_PROMPT,
@@ -810,7 +815,9 @@ class FileHandler:
                     logger.info(f"Processing file with Docling: {file_path}")
                     result = self.converter.convert(file_path, raises_on_error=False)
                     if result.status != ConversionStatus.SUCCESS or result.errors:
-                        errors = "; ".join(error.error_message for error in result.errors)
+                        errors = "; ".join(
+                            error.error_message for error in result.errors
+                        )
                         raise ConversionError(
                             f"Conversion returned {result.status.value}: {errors}"
                         )

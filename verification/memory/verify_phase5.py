@@ -472,7 +472,8 @@ def checks_m502_m503_m504_service():
 
         service.load_conversation_context("sess-a", "FictionalAgent")
         require(
-            ("FictionalAgent", "sess-a") in service._worker.current_conversation_context,
+            ("FictionalAgent", "sess-a")
+            in service._worker.current_conversation_context,
             "Session context not loaded",
         )
         service.clear_conversation_context()

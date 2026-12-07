@@ -216,7 +216,9 @@ async def test_after_hook_mutation_updates_context_cache(
     await worker._store_conversation_internal(copy.deepcopy(SAMPLE_OPERATION_DATA))
 
     session_id = SAMPLE_OPERATION_DATA["session_id"]
-    cached = worker.current_conversation_context.get((SAMPLE_OPERATION_DATA["agent_name"], session_id), "")
+    cached = worker.current_conversation_context.get(
+        (SAMPLE_OPERATION_DATA["agent_name"], session_id), ""
+    )
     assert "Added by after hook" in cached, (
         f"Expected after-hook CONTEXT in cache, got: {cached}"
     )

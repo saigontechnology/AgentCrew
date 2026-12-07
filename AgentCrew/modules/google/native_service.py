@@ -133,8 +133,13 @@ class GoogleAINativeService(BaseLLMService):
     def _thinking_levels(model: str) -> tuple[str, ...]:
         if model in {"gemini-3.6-flash", "gemini-3.5-flash-lite"}:
             return ("MINIMAL", "LOW", "MEDIUM", "HIGH")
-        if model in {"gemini-3.8-flash", "gemini-4-carbon", "gemini-4-argon",
-                     "gemini-4-hydrogen", "gemini-4-neon"}:
+        if model in {
+            "gemini-3.8-flash",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+        }:
             return ("LOW", "MEDIUM", "HIGH")
         if model.startswith("gemma-4-"):
             return ("MINIMAL", "HIGH")
@@ -143,8 +148,12 @@ class GoogleAINativeService(BaseLLMService):
     @staticmethod
     def _omit_sampling(model: str) -> bool:
         return model in {
-            "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
-            "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon",
+            "gemini-3.6-flash",
+            "gemini-3.8-flash",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
         }
 
     def create_stream_state(self) -> dict[str, Any]:
@@ -194,7 +203,8 @@ class GoogleAINativeService(BaseLLMService):
         levels = self._thinking_levels(selected_model)
         thinking_config = (
             types.ThinkingConfig(thinking_level=levels[0])
-            if levels else types.ThinkingConfig(thinking_budget=0)
+            if levels
+            else types.ThinkingConfig(thinking_budget=0)
         )
         stream_generator = await self.client.aio.models.generate_content_stream(
             model=selected_model,
@@ -203,7 +213,9 @@ class GoogleAINativeService(BaseLLMService):
             else prompt,
             config=types.GenerateContentConfig(
                 max_output_tokens=3000,
-                temperature=None if self._omit_sampling(selected_model) else temperature,
+                temperature=None
+                if self._omit_sampling(selected_model)
+                else temperature,
                 system_instruction=self.system_prompt,
                 thinking_config=thinking_config,
             ),
@@ -423,7 +435,9 @@ class GoogleAINativeService(BaseLLMService):
         if self.thinking_enabled or levels:
             level = self.reasoning_effort if self.thinking_enabled else levels[0]
             if levels and level not in levels:
-                raise ValueError(f"Unsupported thinking level {level!r} for {effective_model}")
+                raise ValueError(
+                    f"Unsupported thinking level {level!r} for {effective_model}"
+                )
             config.thinking_config = types.ThinkingConfig(
                 include_thoughts=self.thinking_enabled, thinking_level=level
             )
@@ -444,7 +458,9 @@ class GoogleAINativeService(BaseLLMService):
         # Wrap in adapter that supports context manager protocol
         return GoogleStreamAdapter(stream_generator)
 
-    def _convert_internal_format(self, messages: list[dict[str, Any]], *, model: str | None = None):
+    def _convert_internal_format(
+        self, messages: list[dict[str, Any]], *, model: str | None = None
+    ):
         """
         Convert standard messages to Google GenAI format.
 
@@ -462,8 +478,12 @@ class GoogleAINativeService(BaseLLMService):
         selected_model = model or self.model
         call_names = {}
         last_user = max(
-            (i for i, item in enumerate(messages)
-             if item.get("role") in {"user", "consolidated"}), default=-1
+            (
+                i
+                for i, item in enumerate(messages)
+                if item.get("role") in {"user", "consolidated"}
+            ),
+            default=-1,
         )
         for index, msg in enumerate(messages):
             role = msg.get("role", "")
@@ -518,10 +538,15 @@ class GoogleAINativeService(BaseLLMService):
                             "start a new conversation or restore complete signed history."
                         )
                     if matches:
-                        first_call = next((part for part in parts if part.function_call), None)
-                        if (first_call and not first_call.thought_signature
-                                and index > last_user
-                                and selected_model.startswith(("gemini-3", "gemini-4"))):
+                        first_call = next(
+                            (part for part in parts if part.function_call), None
+                        )
+                        if (
+                            first_call
+                            and not first_call.thought_signature
+                            and index > last_user
+                            and selected_model.startswith(("gemini-3", "gemini-4"))
+                        ):
                             raise ValueError(
                                 "Google current-turn tool history is missing original thought signatures. "
                                 "Start a new conversation or restore signed Google history."
@@ -530,13 +555,19 @@ class GoogleAINativeService(BaseLLMService):
                             call_names[tool["id"]] = (call.name, call.id)
                         google_messages.append(Content(role="model", parts=parts))
                         continue
-                if msg.get("tool_calls") and index > last_user and selected_model.startswith(("gemini-3", "gemini-4")):
+                if (
+                    msg.get("tool_calls")
+                    and index > last_user
+                    and selected_model.startswith(("gemini-3", "gemini-4"))
+                ):
                     raise ValueError(
                         "Google current-turn tool history is missing original thought signatures. "
                         "Start a new conversation or restore signed Google history; "
                         "unsigned legacy/cross-provider tool calls cannot be repaired."
                     )
-                if msg.get("tool_calls") and selected_model.startswith(("gemini-3", "gemini-4")):
+                if msg.get("tool_calls") and selected_model.startswith(
+                    ("gemini-3", "gemini-4")
+                ):
                     logger.warning(
                         "Retaining unsigned Google tool history from a completed turn. "
                         "If v1 rejects its missing thought signatures, start a new "
@@ -562,12 +593,18 @@ class GoogleAINativeService(BaseLLMService):
                 # Add tool calls if present
                 if "tool_calls" in msg:
                     for tool_call in msg["tool_calls"]:
-                        call_names[tool_call["id"]] = (tool_call.get("name", ""), tool_call["id"])
+                        call_names[tool_call["id"]] = (
+                            tool_call.get("name", ""),
+                            tool_call["id"],
+                        )
                         parts.append(
-                            Part(function_call=types.FunctionCall(
-                                id=tool_call["id"], name=tool_call.get("name", ""),
-                                args=tool_call.get("arguments", {}),
-                            ))
+                            Part(
+                                function_call=types.FunctionCall(
+                                    id=tool_call["id"],
+                                    name=tool_call.get("name", ""),
+                                    args=tool_call.get("arguments", {}),
+                                )
+                            )
                         )
 
                 google_messages.append(Content(role="model", parts=parts))
@@ -575,13 +612,20 @@ class GoogleAINativeService(BaseLLMService):
             elif role == "tool":
                 tool_id = msg.get("tool_call_id")
                 if tool_id not in call_names:
-                    raise ValueError(f"Google tool result {tool_id!r} has no matching function call; restore complete history.")
+                    raise ValueError(
+                        f"Google tool result {tool_id!r} has no matching function call; restore complete history."
+                    )
                 name, native_id = call_names[tool_id]
-                failed = isinstance(content, str) and content.startswith(("ERROR:", "DENIED:"))
-                part = Part(function_response=types.FunctionResponse(
-                    name=name, id=native_id,
-                    response={"error" if failed else "output": content},
-                ))
+                failed = isinstance(content, str) and content.startswith(
+                    ("ERROR:", "DENIED:")
+                )
+                part = Part(
+                    function_response=types.FunctionResponse(
+                        name=name,
+                        id=native_id,
+                        response={"error" if failed else "output": content},
+                    )
+                )
                 if index > 0 and messages[index - 1].get("role") == "tool":
                     google_messages[-1].parts.append(part)
                 else:
@@ -645,20 +689,25 @@ class GoogleAINativeService(BaseLLMService):
                         if hasattr(part, "function_call") and part.function_call:
                             function_call = part.function_call
 
-                            tool_id = function_call.id or f"{function_call.name}_{len(tool_uses)}"
+                            tool_id = (
+                                function_call.id
+                                or f"{function_call.name}_{len(tool_uses)}"
+                            )
                             existing_tool = next(
                                 (t for t in tool_uses if t["id"] == tool_id), None
                             )
                             if existing_tool is not None:
                                 existing_tool["input"] = function_call.args or {}
                             else:
-                                tool_uses.append({
-                                    "id": tool_id,
-                                    "name": function_call.name,
-                                    "input": function_call.args or {},
-                                    "type": "function",
-                                    "response": "",
-                                })
+                                tool_uses.append(
+                                    {
+                                        "id": tool_id,
+                                        "name": function_call.name,
+                                        "input": function_call.args or {},
+                                        "type": "function",
+                                        "response": "",
+                                    }
+                                )
                 if (
                     hasattr(candidate, "finish_reason")
                     and candidate.finish_reason is not None

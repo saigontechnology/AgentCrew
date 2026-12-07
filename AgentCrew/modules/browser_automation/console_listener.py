@@ -92,7 +92,9 @@ class ConsoleListener:
         with self._lifecycle_lock:
             if self._thread and self._thread.is_alive():
                 if self._stop_event.is_set():
-                    logger.warning("Console listener is still stopping; restart deferred")
+                    logger.warning(
+                        "Console listener is still stopping; restart deferred"
+                    )
                 return
 
             self._remote_tab = remote_tab
@@ -112,7 +114,9 @@ class ConsoleListener:
                     return
             except Exception as e:
                 if self._remote_tab is not None:
-                    logger.warning("Failed to initialize remote browser console listener")
+                    logger.warning(
+                        "Failed to initialize remote browser console listener"
+                    )
                 else:
                     logger.warning(f"Failed to initialize console listener: {e}")
                 self._close_interface()
@@ -218,7 +222,9 @@ class ConsoleListener:
                     except Exception as reconnect_error:
                         if not self._stop_event.is_set():
                             if self._remote_tab is not None:
-                                logger.warning("Remote console listener reconnect failed")
+                                logger.warning(
+                                    "Remote console listener reconnect failed"
+                                )
                             else:
                                 logger.warning(
                                     f"Listener reconnect failed: {reconnect_error}"

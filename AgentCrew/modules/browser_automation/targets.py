@@ -66,16 +66,22 @@ class TargetRegistry:
         self.sessions.clear()
 
     def owned_ids(self) -> set[str]:
-        return {target_id for target_id, session in self.sessions.items() if session.owned}
+        return {
+            target_id for target_id, session in self.sessions.items() if session.owned
+        }
 
     def created_count(self) -> int:
-        return sum(1 for session in self.sessions.values() if session.created_by_agentcrew)
+        return sum(
+            1 for session in self.sessions.values() if session.created_by_agentcrew
+        )
 
     def tracked_close_ids(self) -> list[str]:
         return [
             session.target_id
             for session in self.sessions.values()
-            if session.created_by_agentcrew or session.adopted or session.discovered_descendant
+            if session.created_by_agentcrew
+            or session.adopted
+            or session.discovered_descendant
         ]
 
 
@@ -105,7 +111,11 @@ def connectable_target_ids(
     """Return page ids created/adopted by AgentCrew or proved via opener/parent chain."""
 
     by_id = {target.target_id: target for target in targets}
-    pages = {target_id: target for target_id, target in by_id.items() if target.type == "page"}
+    pages = {
+        target_id: target
+        for target_id, target in by_id.items()
+        if target.type == "page"
+    }
 
     def reaches(target_id: str, depth: int, seen: set[str]) -> bool:
         if target_id in owned_ids:

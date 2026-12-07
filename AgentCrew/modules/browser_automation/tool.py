@@ -273,7 +273,9 @@ def get_browser_mouse_action_tool_handler(
             )
 
         if action == "scroll_to":
-            result = browser_service.scroll_to_element(element_uuid, target_id=target_id)
+            result = browser_service.scroll_to_element(
+                element_uuid, target_id=target_id
+            )
             if result.get("success", True):
                 return (
                     f"{result.get('message', 'Success')}\n"
@@ -759,10 +761,7 @@ def get_browser_list_targets_tool_handler(
         targets = result.get("targets", [])
         discovery = result.get("popup_discovery", "unavailable")
         if not targets:
-            return (
-                "No AgentCrew browser targets.\n"
-                f"popup_discovery={discovery}"
-            )
+            return f"No AgentCrew browser targets.\npopup_discovery={discovery}"
         lines = [f"Browser targets ({len(targets)}). popup_discovery={discovery}"]
         for target in targets:
             lines.append(

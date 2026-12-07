@@ -44,7 +44,8 @@ def page(monkeypatch):
     instance.cleanup = Mock()
     instance._ensure_chrome_running = Mock()
     monkeypatch.setattr(
-        browser.JavaScriptExecutor, "filter_hidden_elements",
+        browser.JavaScriptExecutor,
+        "filter_hidden_elements",
         Mock(return_value={"success": False}),
     )
     real_convert = Mock(wraps=convert)
@@ -63,9 +64,20 @@ def page(monkeypatch):
 
         instance.chrome_interface = SimpleNamespace(
             DOM=SimpleNamespace(
-                getDocument=Mock(return_value=(None, [{"result": {"root": {
-                    "children": [{"nodeName": "HTML", "nodeId": 1}],
-                }}}])),
+                getDocument=Mock(
+                    return_value=(
+                        None,
+                        [
+                            {
+                                "result": {
+                                    "root": {
+                                        "children": [{"nodeName": "HTML", "nodeId": 1}],
+                                    }
+                                }
+                            }
+                        ],
+                    )
+                ),
                 getOuterHTML=Mock(return_value=({"result": {"outerHTML": html}}, [])),
             ),
             Runtime=SimpleNamespace(evaluate=Mock(side_effect=evaluate)),
@@ -103,17 +115,32 @@ def test_real_target_result_and_typed_options(page):
 @pytest.mark.parametrize(
     ("html", "expected"),
     [
-        ("<h1>Title</h1><h2>Section</h2><p>Paragraph <strong>bold</strong> <em>em</em>.</p>",
-         "# Title\n## Section\nParagraph **bold** *em*."),
+        (
+            "<h1>Title</h1><h2>Section</h2><p>Paragraph <strong>bold</strong> <em>em</em>.</p>",
+            "# Title\n## Section\nParagraph **bold** *em*.",
+        ),
         ("<ul><li>A<ul><li>B</li></ul></li><li>C</li></ul>", "- A\n  * B\n- C"),
         ("<ol><li>First</li><li>Second</li></ol>", "1. First\n2. Second"),
-        ("<blockquote><p>Quoted <code>inline()</code></p></blockquote>", "> Quoted `inline()`"),
+        (
+            "<blockquote><p>Quoted <code>inline()</code></p></blockquote>",
+            "> Quoted `inline()`",
+        ),
         ("<p>Café 世界 &amp; tea &#169; &#x1F680;</p>", "Café 世界 & tea © 🚀"),
         ("<p>Unclosed <b>bold", "Unclosed **bold**"),
-        ("<nav>Navigation</nav><form><label>Name</label><button>Send</button></form>",
-         "Navigation\nName Send"),
+        (
+            "<nav>Navigation</nav><form><label>Name</label><button>Send</button></form>",
+            "Navigation\nName Send",
+        ),
     ],
-    ids=["headings", "nested-list", "ordered-list", "inline-code", "unicode", "malformed", "navigation-form"],
+    ids=[
+        "headings",
+        "nested-list",
+        "ordered-list",
+        "inline-code",
+        "unicode",
+        "malformed",
+        "navigation-form",
+    ],
 )
 def test_browser_text_structures(page, html, expected):
     _, render, _ = page
@@ -122,16 +149,26 @@ def test_browser_text_structures(page, html, expected):
 
 def test_padded_gfm_table_is_not_flattened(page):
     _, render, _ = page
-    assert body(render(
-        "<table><tr><th>Name</th><th>Value</th></tr><tr><td>X</td><td>42</td></tr></table>"
-    )) == "| Name | Value |\n| ---- | ----- |\n| X    | 42    |"
+    assert (
+        body(
+            render(
+                "<table><tr><th>Name</th><th>Value</th></tr><tr><td>X</td><td>42</td></tr></table>"
+            )
+        )
+        == "| Name | Value |\n| ---- | ----- |\n| X    | 42    |"
+    )
 
 
 def test_code_fences_and_existing_strip_newlines_policy(page):
     _, render, _ = page
-    assert body(render(
-        '<pre><code class="language-python">if True:\n    print("ok")\n</code></pre>'
-    )) == '```python\nif True:     print("ok") \n```'
+    assert (
+        body(
+            render(
+                '<pre><code class="language-python">if True:\n    print("ok")\n</code></pre>'
+            )
+        )
+        == '```python\nif True:     print("ok") \n```'
+    )
 
 
 def test_links_images_and_existing_cleanup_policy(page):
@@ -155,13 +192,16 @@ def test_long_image_urls_keep_existing_truncation(page):
     assert body(render(f'<img src="{url}" alt="Long">')) == f"![Long]({url[:50]}...)"
 
 
-@pytest.mark.parametrize("hidden", [
-    '<div style="display: none"><span>Secret</span></div>',
-    '<div style="visibility: hidden">Secret</div>',
-    '<div aria-hidden="true">Secret</div>',
-    '<div hidden>Secret</div>',
-    '<script>Secret()</script><style>Secret { color: red }</style><svg><text>Secret</text></svg>',
-])
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        '<div style="display: none"><span>Secret</span></div>',
+        '<div style="visibility: hidden">Secret</div>',
+        '<div aria-hidden="true">Secret</div>',
+        "<div hidden>Secret</div>",
+        "<script>Secret()</script><style>Secret { color: red }</style><svg><text>Secret</text></svg>",
+    ],
+)
 def test_hidden_and_noisy_content_is_local_and_omitted(page, hidden):
     _, render, _ = page
     assert body(render(f"{hidden}<p>Visible</p>")) == "Visible"
@@ -174,7 +214,10 @@ def test_escaped_tag_text_remains_visible_not_markup():
 @pytest.mark.parametrize("html", [" ", "<div></div>", "<script>ignored()</script>"])
 def test_empty_conversion_preserves_error_shape(page, html):
     _, render, _ = page
-    assert render(html) == {"success": False, "error": "Could not convert HTML to markdown"}
+    assert render(html) == {
+        "success": False,
+        "error": "Could not convert HTML to markdown",
+    }
 
 
 def test_empty_dom_preserves_extraction_error(page):
@@ -199,9 +242,12 @@ def test_native_conversion_failure_is_not_stringified(page, monkeypatch):
 
 def test_initialization_failure_returns_without_conversion(page):
     instance, render, spy = page
-    instance._ensure_chrome_running.side_effect = RuntimeError("Synthetic initialization failure")
+    instance._ensure_chrome_running.side_effect = RuntimeError(
+        "Synthetic initialization failure"
+    )
     assert render("<p>Content</p>") == {
-        "success": False, "error": "Content extraction error: Synthetic initialization failure",
+        "success": False,
+        "error": "Content extraction error: Synthetic initialization failure",
     }
     spy.assert_not_called()
 
@@ -210,8 +256,23 @@ def test_ui_sections_stable_ids_and_pruning(page):
     instance, render, _ = page
     fixtures = {
         "clickable": [{"xpath": "/html/body/button", "type": "button", "text": "Send"}],
-        "inputs": [{"xpath": "/html/body/input", "type": "text", "description": "Name", "name": "name", "value": "Typed"}],
-        "scrollable": [{"xpath": "/html/body/main", "tagName": "main", "scrollDirections": "vertical", "description": "Article"}],
+        "inputs": [
+            {
+                "xpath": "/html/body/input",
+                "type": "text",
+                "description": "Name",
+                "name": "name",
+                "value": "Typed",
+            }
+        ],
+        "scrollable": [
+            {
+                "xpath": "/html/body/main",
+                "tagName": "main",
+                "scrollDirections": "vertical",
+                "description": "Article",
+            }
+        ],
     }
     first = render("<p>Content</p>", **fixtures)
     body(first)
@@ -252,7 +313,8 @@ def test_tool_conversion_error_remains_runtime_error(page):
 def test_computed_style_filtered_html_path(page, monkeypatch):
     instance, render, _ = page
     monkeypatch.setattr(
-        browser.JavaScriptExecutor, "filter_hidden_elements",
+        browser.JavaScriptExecutor,
+        "filter_hidden_elements",
         Mock(return_value={"success": True, "html": "<h2>Rendered content</h2>"}),
     )
     assert body(render("<p>Unused DOM fallback</p>")) == "## Rendered content"

@@ -281,7 +281,9 @@ class CustomLLMService(OpenAIService):
                         hasattr(chunk.usage, "prompt_tokens_details")
                         and chunk.usage.prompt_tokens_details
                     ) and hasattr(chunk.usage.prompt_tokens_details, "cached_tokens"):
-                        cached_tokens = chunk.usage.prompt_tokens_details.cached_tokens or 0
+                        cached_tokens = (
+                            chunk.usage.prompt_tokens_details.cached_tokens or 0
+                        )
         finally:
             await stream.close()
 

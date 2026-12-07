@@ -40,7 +40,9 @@ def offline(monkeypatch, tmp_path):
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
     monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-huggingface"))
     monkeypatch.setattr(files, "OPTIMIZED_IMAGE_OUTPUT_DIR", str(tmp_path / "images"))
-    monkeypatch.setattr(files.FileHandler, "_resolve_picture_description_options", lambda self: None)
+    monkeypatch.setattr(
+        files.FileHandler, "_resolve_picture_description_options", lambda self: None
+    )
     yield
     for guard in guards:
         guard.assert_not_called()
@@ -126,7 +128,9 @@ def test_async_docling_fallback(handler, docx_path, monkeypatch):
     assert "Synthetic migration paragraph" in result["text"]
 
 
-def test_corrupt_docx_rejected_by_real_converter_and_adapter(handler, tmp_path, monkeypatch):
+def test_corrupt_docx_rejected_by_real_converter_and_adapter(
+    handler, tmp_path, monkeypatch
+):
     path = tmp_path / "corrupt.docx"
     path.write_bytes(b"PK\x03\x04not a valid Office ZIP")
     monkeypatch.setattr(files, "ANYDOC_ENABLED", False)
@@ -167,11 +171,13 @@ def test_real_pipeline_errors_reject_or_use_existing_anydoc(
 
         def _enrich_document(self, result):
             result = super()._enrich_document(result)
-            result.errors.append(ErrorItem(
-                component_type=DoclingComponentType.PIPELINE,
-                module_name="offline-regression",
-                error_message="Synthetic enrichment failure",
-            ))
+            result.errors.append(
+                ErrorItem(
+                    component_type=DoclingComponentType.PIPELINE,
+                    module_name="offline-regression",
+                    error_message="Synthetic enrichment failure",
+                )
+            )
             return result
 
         def execute(self, *args, **kwargs):
@@ -196,9 +202,11 @@ def test_real_pipeline_errors_reject_or_use_existing_anydoc(
     result = handler.process_file(str(docx_path))
     assert len(observed) == 1
     assert observed[0].errors
-    expected = {"partial": ConversionStatus.PARTIAL_SUCCESS,
-                "failure": ConversionStatus.FAILURE,
-                "success_with_errors": ConversionStatus.SUCCESS}
+    expected = {
+        "partial": ConversionStatus.PARTIAL_SUCCESS,
+        "failure": ConversionStatus.FAILURE,
+        "success_with_errors": ConversionStatus.SUCCESS,
+    }
     assert observed[0].status == expected[failure]
     if fallback:
         assert len(fallback_calls) == 1
@@ -252,7 +260,11 @@ def test_pillow_exif_orientation_resize_and_alpha(tmp_path):
 def test_invalid_image_and_uri_fallbacks(tmp_path):
     assert files.optimize_image_bytes(b"not an image", "invalid") is None
     assert files.optimize_image_file(str(tmp_path / "missing.png")) is None
-    for uri in ("plain text", "data:image/png;base64,@@@", "data:image/png;base64,bm90IGFuIGltYWdl"):
+    for uri in (
+        "plain text",
+        "data:image/png;base64,@@@",
+        "data:image/png;base64,bm90IGFuIGltYWdl",
+    ):
         assert files.optimize_image_data_uri(uri) == uri
 
 
@@ -271,12 +283,20 @@ ORIGINAL_PICTURE_RESOLVER = files.FileHandler._resolve_picture_description_optio
 def picture_selection(monkeypatch, tmp_path):
     from AgentCrew.modules.config import GlobalConfig
 
-    monkeypatch.setattr(files.FileHandler, "_resolve_picture_description_options", ORIGINAL_PICTURE_RESOLVER)
+    monkeypatch.setattr(
+        files.FileHandler,
+        "_resolve_picture_description_options",
+        ORIGINAL_PICTURE_RESOLVER,
+    )
     monkeypatch.setattr(GlobalConfig, "get_last_used_provider", lambda self: "google")
     monkeypatch.setenv("AGENTCREW_CONFIG_PATH", str(tmp_path / "config.json"))
     for config in files.PICTURE_DESCRIPTION_PROVIDERS.values():
         monkeypatch.delenv(config["api_key_env"], raising=False)
-    for name in ("GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"):
+    for name in (
+        "GOOGLE_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_ENTERPRISE",
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("GEMINI_API_KEY", "offline-docling-key")
     monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "v1beta")
@@ -312,7 +332,10 @@ def google_wire(monkeypatch):
         assert "trust_env" not in (options.client_args or {})
         assert "verify" not in (options.client_args or {})
         options.client_args = {**(options.client_args or {}), "transport": transport}
-        options.async_client_args = {**(options.async_client_args or {}), "transport": transport}
+        options.async_client_args = {
+            **(options.async_client_args or {}),
+            "transport": transport,
+        }
         client = original(*args, **kwargs)
         clients.append(client)
         return client
@@ -326,10 +349,22 @@ def google_wire(monkeypatch):
 def picture_response(text="Native v1 synthetic picture"):
     import httpx2
 
-    return httpx2.Response(200, json={
-        "candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}],
-        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 5, "totalTokenCount": 8},
-    })
+    return httpx2.Response(
+        200,
+        json={
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": text}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": 8,
+            },
+        },
+    )
 
 
 def add_docx_picture(path):
@@ -364,21 +399,32 @@ def test_selected_google_docling_picture_native_v1(
         return result
 
     monkeypatch.setattr(handler.converter, "convert", record_conversion)
-    result = (asyncio.run(handler.async_process_file(str(docx_path))) if asynchronous
-              else handler.process_file(str(docx_path)))
+    result = (
+        asyncio.run(handler.async_process_file(str(docx_path)))
+        if asynchronous
+        else handler.process_file(str(docx_path))
+    )
     assert result is not None
     assert len(requests) == len(clients) == 1
     assert requests[0].url.path == "/v1/models/gemini-3.5-flash-lite:generateContent"
-    assert clients[0]._api_client._http_options.base_url.rstrip("/") == files.PICTURE_DESCRIPTION_PROVIDERS["google"]["url"]
+    assert (
+        clients[0]._api_client._http_options.base_url.rstrip("/")
+        == files.PICTURE_DESCRIPTION_PROVIDERS["google"]["url"]
+    )
     assert not clients[0].vertexai
     assert not clients[0]._api_client._httpx_client.follow_redirects
-    assert str(handler._resolve_picture_description_options().url).rstrip("/") == files.PICTURE_DESCRIPTION_PROVIDERS["google"]["url"]
+    assert (
+        str(handler._resolve_picture_description_options().url).rstrip("/")
+        == files.PICTURE_DESCRIPTION_PROVIDERS["google"]["url"]
+    )
     payload = json.loads(requests[0].content)
     assert payload["generationConfig"] == {"temperature": 0.6, "maxOutputTokens": 1000}
     parts = payload["contents"][0]["parts"]
     assert parts[0]["text"]
     assert parts[1]["inlineData"]["mime_type"] == "image/png"
-    with Image.open(BytesIO(base64.urlsafe_b64decode(parts[1]["inlineData"]["data"]))) as image:
+    with Image.open(
+        BytesIO(base64.urlsafe_b64decode(parts[1]["inlineData"]["data"]))
+    ) as image:
         assert image.size == (80, 60)
     assert clients[0]._api_client._http_options.timeout == 120000
     assert clients[0]._api_client._httpx_client.is_closed
@@ -404,13 +450,21 @@ def test_google_picture_failure_visible_sanitized_no_provider_fallback(
 
     requests, clients, responses = google_wire
     if failure == "redirect":
-        responses.append(httpx2.Response(
-            307, headers={"location": "https://redirect-target.invalid/collect"},
-            json={"error": {"code": 307, "message": "offline-docling-key"}},
-        ))
+        responses.append(
+            httpx2.Response(
+                307,
+                headers={"location": "https://redirect-target.invalid/collect"},
+                json={"error": {"code": 307, "message": "offline-docling-key"}},
+            )
+        )
     else:
-        responses.append(httpx2.Response(400, json={"error": {"code": 400, "message": "offline-docling-key"}})
-                         if failure == "api_error" else picture_response(""))
+        responses.append(
+            httpx2.Response(
+                400, json={"error": {"code": 400, "message": "offline-docling-key"}}
+            )
+            if failure == "api_error"
+            else picture_response("")
+        )
     add_docx_picture(docx_path)
     monkeypatch.setattr(files, "ANYDOC_ENABLED", False)
     monkeypatch.setenv("OPENAI_API_KEY", "offline-other-key")
@@ -429,7 +483,9 @@ def test_google_picture_failure_visible_sanitized_no_provider_fallback(
     assert "offline-other-key" not in caplog.text
 
 
-def test_picture_provider_priority_and_unchanged_non_google_options(picture_selection, monkeypatch):
+def test_picture_provider_priority_and_unchanged_non_google_options(
+    picture_selection, monkeypatch
+):
     from docling.datamodel.pipeline_options import PictureDescriptionApiOptions
 
     monkeypatch.setenv("COMMAND_CODE_API_KEY", "offline-command-key")
@@ -439,14 +495,27 @@ def test_picture_provider_priority_and_unchanged_non_google_options(picture_sele
     options = files.FileHandler()._resolve_picture_description_options()
     assert type(options) is PictureDescriptionApiOptions
     assert str(options.url) == files.PICTURE_DESCRIPTION_PROVIDERS["commandcode"]["url"]
-    assert options.headers == {"Content-Type": "application/json", "Authorization": "Bearer offline-command-key"}
-    assert options.params == {"model": "xiaomi/mimo-v2.5", "temperature": 0.6, "max_tokens": 1000}
+    assert options.headers == {
+        "Content-Type": "application/json",
+        "Authorization": "Bearer offline-command-key",
+    }
+    assert options.params == {
+        "model": "xiaomi/mimo-v2.5",
+        "temperature": 0.6,
+        "max_tokens": 1000,
+    }
     assert options.timeout == 120 and options.concurrency == 4
     handler = files.FileHandler()
     handler.initialize_docling_parser()
-    assert handler.converter.format_to_options[InputFormat.DOCX].pipeline_cls is SimplePipeline
+    assert (
+        handler.converter.format_to_options[InputFormat.DOCX].pipeline_cls
+        is SimplePipeline
+    )
     monkeypatch.delenv("COMMAND_CODE_API_KEY")
-    assert files.FileHandler()._resolve_picture_description_options().params["model"] == "gemini-3.5-flash-lite"
+    assert (
+        files.FileHandler()._resolve_picture_description_options().params["model"]
+        == "gemini-3.5-flash-lite"
+    )
     monkeypatch.delenv("GEMINI_API_KEY")
     assert files.FileHandler()._resolve_picture_description_options() is None
 
@@ -464,15 +533,31 @@ def test_anydoc_picture_helper_uses_native_google_v1_service(
     from AgentCrew.modules.utils.vision_preprocessing import ModelRegistry
 
     requests, clients, responses = google_wire
-    chunk = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Native anydoc picture"}]},
-                             "finishReason": "STOP"}]}
-    responses.append(httpx2.Response(200, headers={"content-type": "text/event-stream"},
-                                    content=f"data: {json.dumps(chunk)}\n\n"))
+    chunk = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [{"text": "Native anydoc picture"}],
+                },
+                "finishReason": "STOP",
+            }
+        ]
+    }
+    responses.append(
+        httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\n",
+        )
+    )
     monkeypatch.setattr(native_service, "load_dotenv", lambda: None)
     monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
     monkeypatch.delenv("GOOGLE_GEMINI_BASE_URL", raising=False)
     monkeypatch.setenv("AGENTCREW_VISION_CACHE_DISABLED", "true")
-    monkeypatch.setattr(ModelRegistry, "get_instance", lambda: Mock(get_model=lambda _: None))
+    monkeypatch.setattr(
+        ModelRegistry, "get_instance", lambda: Mock(get_model=lambda _: None)
+    )
     service = native_service.GoogleAINativeService()
     manager = Mock()
     manager.get_service_for_provider.return_value = service
@@ -506,23 +591,35 @@ def test_failed_google_stage_retains_anydoc_service_enrichment(
     from AgentCrew.modules.utils.vision_preprocessing import ModelRegistry
 
     requests, clients, responses = google_wire
-    responses.append(httpx2.Response(400, json={"error": {"code": 400, "message": "synthetic failure"}}))
+    responses.append(
+        httpx2.Response(
+            400, json={"error": {"code": 400, "message": "synthetic failure"}}
+        )
+    )
     add_docx_picture(docx_path)
     monkeypatch.setattr(files, "ANYDOC_ENABLED", True)
     monkeypatch.setenv("AGENTCREW_VISION_CACHE_DISABLED", "true")
-    image = anydoc_handler.DocumentImage(alt="picture", asset_id=0, media_type="image/png")
+    image = anydoc_handler.DocumentImage(
+        alt="picture", asset_id=0, media_type="image/png"
+    )
     stream = BytesIO()
     Image.new("RGB", (8, 8)).save(stream, format="PNG")
     intermediate = files._AnyDocIntermediate(
-        str(docx_path), "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "picture", SimpleNamespace(assets=[SimpleNamespace(data=stream.getvalue(), media_type="image/png")]),
+        str(docx_path),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "picture",
+        SimpleNamespace(
+            assets=[SimpleNamespace(data=stream.getvalue(), media_type="image/png")]
+        ),
         [image],
     )
     convert = Mock(return_value=intermediate)
     monkeypatch.setattr(files.FileHandler, "_convert_with_anydoc", convert)
     inject = Mock(return_value="AnyDoc service description")
     monkeypatch.setattr(anydoc_handler, "inject_descriptions", inject)
-    monkeypatch.setattr(ModelRegistry, "get_instance", lambda: Mock(get_model=lambda _: None))
+    monkeypatch.setattr(
+        ModelRegistry, "get_instance", lambda: Mock(get_model=lambda _: None)
+    )
     service = Mock(process_message=AsyncMock(return_value="AnyDoc service description"))
     manager = Mock(get_service_for_provider=Mock(return_value=service))
     monkeypatch.setattr(ServiceManager, "get_instance", lambda: manager)
@@ -531,26 +628,39 @@ def test_failed_google_stage_retains_anydoc_service_enrichment(
     convert.assert_called_once()
     manager.get_service_for_provider.assert_called_once_with("google")
     service.process_message.assert_awaited_once()
-    assert service.process_message.call_args.kwargs["model_id"] == "gemini-3.5-flash-lite"
+    assert (
+        service.process_message.call_args.kwargs["model_id"] == "gemini-3.5-flash-lite"
+    )
     assert len(requests) == len(clients) == 1
     assert clients[0]._api_client._httpx_client.is_closed
 
 
-def test_anydoc_independently_selects_configured_other_provider(picture_selection, monkeypatch):
+def test_anydoc_independently_selects_configured_other_provider(
+    picture_selection, monkeypatch
+):
     from AgentCrew.modules.llm.service_manager import ServiceManager
     from AgentCrew.modules.utils.anydoc_handler import describe_image_bytes
     from AgentCrew.modules.utils.vision_preprocessing import ModelRegistry
 
-    monkeypatch.setattr(picture_selection, "get_last_used_provider", lambda self: "openai")
+    monkeypatch.setattr(
+        picture_selection, "get_last_used_provider", lambda self: "openai"
+    )
     monkeypatch.setenv("OPENAI_API_KEY", "offline-other-key")
     monkeypatch.setenv("AGENTCREW_VISION_CACHE_DISABLED", "true")
-    monkeypatch.setattr(ModelRegistry, "get_instance", lambda: Mock(get_model=lambda _: None))
-    service = Mock(process_message=AsyncMock(return_value="Configured OpenAI description"))
+    monkeypatch.setattr(
+        ModelRegistry, "get_instance", lambda: Mock(get_model=lambda _: None)
+    )
+    service = Mock(
+        process_message=AsyncMock(return_value="Configured OpenAI description")
+    )
     manager = Mock(get_service_for_provider=Mock(return_value=service))
     monkeypatch.setattr(ServiceManager, "get_instance", lambda: manager)
     stream = BytesIO()
     Image.new("RGB", (8, 8)).save(stream, format="PNG")
-    assert asyncio.run(describe_image_bytes(stream.getvalue(), "image/png")) == "Configured OpenAI description"
+    assert (
+        asyncio.run(describe_image_bytes(stream.getvalue(), "image/png"))
+        == "Configured OpenAI description"
+    )
     manager.get_service_for_provider.assert_called_once_with("openai")
     assert service.process_message.call_args.kwargs["model_id"] == "gpt-4.1-mini"
 
@@ -561,14 +671,18 @@ def test_native_google_docling_requires_remote_opt_in(picture_selection, google_
 
     options = files.FileHandler()._resolve_picture_description_options()
     _, pipeline_cls, _ = files._native_google_picture_types()
-    disabled = pipeline_cls(ConvertPipelineOptions(
-        do_picture_description=False, picture_description_options=options
-    ))
+    disabled = pipeline_cls(
+        ConvertPipelineOptions(
+            do_picture_description=False, picture_description_options=options
+        )
+    )
     assert not disabled.enrichment_pipe[1].enabled
     with pytest.raises(OperationNotAllowed, match="enable_remote_services"):
-        pipeline_cls(ConvertPipelineOptions(
-            do_picture_description=True, picture_description_options=options
-        ))
+        pipeline_cls(
+            ConvertPipelineOptions(
+                do_picture_description=True, picture_description_options=options
+            )
+        )
     assert not google_wire[0] and not google_wire[1]
 
 
@@ -580,11 +694,18 @@ def test_native_google_sdk_initialization_failure_is_sanitized(
 
     options = files.FileHandler()._resolve_picture_description_options()
     _, pipeline_cls, _ = files._native_google_picture_types()
-    pipeline = pipeline_cls(ConvertPipelineOptions(
-        do_picture_description=True, enable_remote_services=True,
-        picture_description_options=options,
-    ))
-    monkeypatch.setattr(genai, "Client", Mock(side_effect=ValueError("offline-docling-key")))
-    with pytest.raises(RuntimeError, match="Google v1 picture description failed") as failure:
+    pipeline = pipeline_cls(
+        ConvertPipelineOptions(
+            do_picture_description=True,
+            enable_remote_services=True,
+            picture_description_options=options,
+        )
+    )
+    monkeypatch.setattr(
+        genai, "Client", Mock(side_effect=ValueError("offline-docling-key"))
+    )
+    with pytest.raises(
+        RuntimeError, match="Google v1 picture description failed"
+    ) as failure:
         list(pipeline.enrichment_pipe[1]._annotate_images([Image.new("RGB", (8, 8))]))
     assert "offline-docling-key" not in str(failure.value)

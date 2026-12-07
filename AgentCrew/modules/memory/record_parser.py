@@ -136,9 +136,7 @@ def _match_identifier(text: str, index: int) -> int | None:
     cursor = _word_run_end(text, index)
     matched = "_" in text[index + 1 : cursor - 1]
     while (
-        cursor + 1 < length
-        and text[cursor] in ".-"
-        and _is_word_char(text[cursor + 1])
+        cursor + 1 < length and text[cursor] in ".-" and _is_word_char(text[cursor + 1])
     ):
         cursor = _word_run_end(text, cursor + 1)
         matched = True

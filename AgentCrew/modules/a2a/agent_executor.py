@@ -113,7 +113,6 @@ class AgentCrewA2AExecutor(AgentExecutor):
         cancel_event = await self._get_cancel_event(task_id)
         cancel_event.clear()
         from AgentCrew.modules.agents.tool_result_summary import bind_inference_scope
-
         from AgentCrew.modules.memory.base_service import (
             bind_memory_session,
             reset_memory_session,

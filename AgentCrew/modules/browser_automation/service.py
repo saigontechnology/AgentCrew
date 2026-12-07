@@ -515,8 +515,14 @@ class BrowserAutomationService:
         session.opener_id = opener_id or session.opener_id
         session.chrome_interface = interface
         session.console_listener = listener
-        session.title = page_tab.get("title") if isinstance(page_tab.get("title"), str) else session.title
-        session.url = page_tab.get("url") if isinstance(page_tab.get("url"), str) else session.url
+        session.title = (
+            page_tab.get("title")
+            if isinstance(page_tab.get("title"), str)
+            else session.title
+        )
+        session.url = (
+            page_tab.get("url") if isinstance(page_tab.get("url"), str) else session.url
+        )
         self._registry.add(session)
         connect_remote_tab(interface, page_tab)
         self._enable_chrome_domains(interface)
@@ -543,13 +549,17 @@ class BrowserAutomationService:
         if session.console_listener is not None:
             self._console_listener_impl = session.console_listener
         self._last_page_content = session.last_page_content
-        self._remote_target_id = session.target_id if self._cdp_url is not None else None
+        self._remote_target_id = (
+            session.target_id if self._cdp_url is not None else None
+        )
         self._is_initialized = session.connected
 
     def _ensure_session_connected(self, session: BrowserPageSession) -> None:
         if session.connected and session.chrome_interface is not None:
             return
-        websocket_url = session.websocket_url or self._page_websocket_for(session.target_id)
+        websocket_url = session.websocket_url or self._page_websocket_for(
+            session.target_id
+        )
         websocket_url = self._normalize_websocket(websocket_url)
         tab = dict(session.tab)
         tab["id"] = session.target_id
@@ -597,7 +607,9 @@ class BrowserAutomationService:
             response.raise_for_status()
             payload = response.json()
             websocket_url = (
-                payload.get("webSocketDebuggerUrl") if isinstance(payload, dict) else None
+                payload.get("webSocketDebuggerUrl")
+                if isinstance(payload, dict)
+                else None
             )
             if not isinstance(websocket_url, str) or not websocket_url:
                 return None
@@ -727,8 +739,12 @@ class BrowserAutomationService:
             rows.append(
                 {
                     "target_id": target_id,
-                    "title": session.title if session and session.title else (item.title if item else ""),
-                    "url": session.url if session and session.url else (item.url if item else ""),
+                    "title": session.title
+                    if session and session.title
+                    else (item.title if item else ""),
+                    "url": session.url
+                    if session and session.url
+                    else (item.url if item else ""),
                     "active": session is not None and session is self._active_session,
                     "connected": bool(session and session.connected),
                     "opener_id": opener_id,
@@ -846,7 +862,9 @@ class BrowserAutomationService:
                 self._activate(replacement if replacement.connected else None)
         elif self._remote_target_id == target_id:
             self._remote_target_id = (
-                self._active_session.target_id if self._active_session is not None else None
+                self._active_session.target_id
+                if self._active_session is not None
+                else None
             )
         return {"success": True, "target_id": target_id}
 

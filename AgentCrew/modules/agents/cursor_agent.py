@@ -801,10 +801,10 @@ class CursorAgent(BaseAgent):
                     self._active_run = run
                 status_message = ""
                 for message in run.stream():
-                    if (
-                        _message_type(message) == "status"
-                        and run.status in {"error", "expired"}
-                    ):
+                    if _message_type(message) == "status" and run.status in {
+                        "error",
+                        "expired",
+                    }:
                         status_message = _field(message, "message")
                     enqueue(message)
                 if run.status in {"error", "expired"}:

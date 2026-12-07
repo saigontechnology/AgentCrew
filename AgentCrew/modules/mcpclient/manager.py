@@ -1,5 +1,6 @@
 import threading
 from concurrent.futures import Future
+from typing import Any
 
 from loguru import logger
 
@@ -35,7 +36,7 @@ class MCPSessionManager:
         self.mcp_service = MCPService()
         self.mcp_service._config_manager = self.config_manager
         self.initialized = False
-        self._discovery_futures: dict[str, Future] = {}
+        self._discovery_futures: dict[str | int, Future] = {}
         self._discovery_lock = threading.Lock()
 
     def initialize(self) -> None:
@@ -49,12 +50,18 @@ class MCPSessionManager:
         self.initialized = True
         logger.info("MCPSessionManager: Initialization complete.")
 
-    async def discover_mcps_for_agent(self, agent_name: str | None = None) -> None:
+    async def discover_mcps_for_agent(
+        self, agent_name: str | None = None, *, agent: Any | None = None
+    ) -> None:
         """Discover and register MCP tools, resources, and prompts for an agent (stateless).
 
         Briefly connects to each enabled server, discovers tool schemas,
         resources, and prompts, caches them, and registers lazy tool
         handlers on the agent. Connections are torn down after discovery.
+
+        Pass ``agent`` to register only that instance. Omitted ``agent`` keeps
+        the name lookup and ``enabledForAgents`` expansion used by existing
+        callers. ``enabledForAgents`` filtering stays name-based either way.
         """
         if not self.initialized:
             logger.error("MCPSessionManager: Has not initialized.")
@@ -74,14 +81,25 @@ class MCPSessionManager:
             f"enabled MCP servers for agent '{agent_name}'..."
         )
 
-        await self.deregister_tools_for_agent(agent_name)
+        await self.deregister_tools_for_agent(agent_name, agent=agent)
 
         for config in enabled_servers.values():
-            target_agents = self.mcp_service._target_agent_names(agent_name, config)
-            for target_agent_name in target_agents:
+            if agent is not None:
+                targets = [(agent_name, agent)]
+            else:
+                targets = [
+                    (target_agent_name, None)
+                    for target_agent_name in self.mcp_service._target_agent_names(
+                        agent_name, config
+                    )
+                ]
+            for target_agent_name, target_agent in targets:
                 try:
                     await self.mcp_service.register_tools_for_agent(
-                        config, target_agent_name, require_active=True
+                        config,
+                        target_agent_name,
+                        require_active=True,
+                        agent=target_agent,
                     )
                 except Exception as e:
                     logger.error(
@@ -93,7 +111,14 @@ class MCPSessionManager:
             "MCPSessionManager: Finished discovering MCPs for all enabled servers."
         )
 
-    def discover_mcps_for_agent_background(self, agent_name: str) -> Future:
+    def _discovery_key(self, agent_name: str, agent: Any | None) -> str | int:
+        if agent is not None:
+            return id(agent)
+        return agent_name
+
+    def discover_mcps_for_agent_background(
+        self, agent_name: str, *, agent: Any | None = None
+    ) -> Future:
         """Start durable background MCP discovery for an agent (non-blocking).
 
         Discovery runs on a daemon thread with its own event loop so it
@@ -104,40 +129,49 @@ class MCPSessionManager:
         cached definitions are available, so re-activation is fast even
         though a new worker starts.
 
-        Repeated calls while discovery for the same agent is still running
-        return the same future (deduplicated). The future is always settled:
-        ``None`` on success, the discovery exception on failure.
+        Repeated calls while discovery for the same target is still running
+        return the same future (deduplicated). An explicit ``agent`` is keyed
+        by ``id(agent)`` so a clone and the live same-name agent do not share
+        one future; re-activation of that same instance still deduplicates.
+        Name-only callers keep the agent-name key. The future is always
+        settled: ``None`` on success, the discovery exception on failure.
 
         Args:
             agent_name: Name of the agent to discover MCPs for
+            agent: Optional instance to register. When omitted, discovery
+                stays name-based.
 
         Returns:
             A :class:`concurrent.futures.Future` that resolves when
             discovery finishes or fails.
         """
+        discovery_key = self._discovery_key(agent_name, agent)
         with self._discovery_lock:
-            existing = self._discovery_futures.get(agent_name)
+            existing = self._discovery_futures.get(discovery_key)
             if existing is not None and not existing.done():
                 return existing
             future: Future = Future()
-            self._discovery_futures[agent_name] = future
+            self._discovery_futures[discovery_key] = future
 
         if not self.initialized:
-            self._settle_discovery(agent_name, future)
+            self._settle_discovery(discovery_key, future)
             return future
 
         self.config_manager.load_config()
         enabled_servers = self.config_manager.get_enabled_servers(agent_name)
 
         if not enabled_servers:
-            self._settle_discovery(agent_name, future)
+            self._settle_discovery(discovery_key, future)
             return future
 
         def _run_discovery():
             import asyncio
 
             try:
-                asyncio.run(self.discover_mcps_for_agent(agent_name))
+                if agent is None:
+                    asyncio.run(self.discover_mcps_for_agent(agent_name))
+                else:
+                    asyncio.run(self.discover_mcps_for_agent(agent_name, agent=agent))
             except Exception as e:
                 logger.error(
                     f"MCPSessionManager: Background discovery failed for agent "
@@ -145,7 +179,7 @@ class MCPSessionManager:
                 )
                 future.set_exception(e)
             finally:
-                self._settle_discovery(agent_name, future)
+                self._settle_discovery(discovery_key, future)
 
         thread = threading.Thread(
             target=_run_discovery,
@@ -155,7 +189,7 @@ class MCPSessionManager:
         thread.start()
         return future
 
-    def _settle_discovery(self, agent_name: str, future: Future) -> None:
+    def _settle_discovery(self, discovery_key: str | int, future: Future) -> None:
         """Settle a discovery future with success and drop manager tracking.
 
         Called from the background worker's ``finally`` block (after any
@@ -163,13 +197,19 @@ class MCPSessionManager:
         not initialized or no enabled servers).
         """
         with self._discovery_lock:
-            if self._discovery_futures.get(agent_name) is future:
-                del self._discovery_futures[agent_name]
+            if self._discovery_futures.get(discovery_key) is future:
+                del self._discovery_futures[discovery_key]
         if not future.done():
             future.set_result(None)
 
-    async def deregister_tools_for_agent(self, agent_name: str | None = None) -> None:
-        """Deregister MCP tools for an agent (no server shutdown needed)."""
+    async def deregister_tools_for_agent(
+        self, agent_name: str | None = None, *, agent: Any | None = None
+    ) -> None:
+        """Deregister MCP tools for an agent (no server shutdown needed).
+
+        Pass ``agent`` to clear only that instance. Omitted ``agent`` keeps
+        today's name lookup and does not touch shared caches or token files.
+        """
         if not self.initialized:
             return
 
@@ -179,11 +219,19 @@ class MCPSessionManager:
         enabled_servers = self.config_manager.get_enabled_servers(agent_name)
 
         for config in enabled_servers.values():
-            target_agents = self.mcp_service._target_agent_names(agent_name, config)
-            for target_agent_name in target_agents:
+            if agent is not None:
+                targets = [(agent_name, agent)]
+            else:
+                targets = [
+                    (target_agent_name, None)
+                    for target_agent_name in self.mcp_service._target_agent_names(
+                        agent_name, config
+                    )
+                ]
+            for target_agent_name, target_agent in targets:
                 try:
                     await self.mcp_service.deregister_server_tools(
-                        config.name, target_agent_name
+                        config.name, target_agent_name, agent=target_agent
                     )
                 except Exception as e:
                     logger.error(f"MCPSessionManager: Error deregistering tools: {e}")

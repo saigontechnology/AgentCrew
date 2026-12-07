@@ -789,7 +789,9 @@ class ApplicationSetup:
 
             browser_automation_service = BrowserAutomationService()
         except Exception as e:
-            self._notify(f"\u26a0\ufe0f Browser automation service not available: {e!s}")
+            self._notify(
+                f"\u26a0\ufe0f Browser automation service not available: {e!s}"
+            )
             browser_automation_service = None
 
         try:
@@ -805,9 +807,7 @@ class ApplicationSetup:
 
             command_execution_service = CommandExecutionService.get_instance()
         except Exception as e:
-            self._notify(
-                f"\u26a0\ufe0f Command execution service not available: {e!s}"
-            )
+            self._notify(f"\u26a0\ufe0f Command execution service not available: {e!s}")
             command_execution_service = None
 
         try:

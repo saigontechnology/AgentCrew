@@ -294,7 +294,9 @@ class AnthropicService(BaseLLMService):
                             msg["content"]
                         )
 
-            self._validate_message_content(claude_msg["role"], claude_msg.get("content"))
+            self._validate_message_content(
+                claude_msg["role"], claude_msg.get("content")
+            )
             claude_messages.append(claude_msg)
         return claude_messages
 

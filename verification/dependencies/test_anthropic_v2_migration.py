@@ -31,7 +31,8 @@ def message(content=None, stop_reason=None, usage=None):
         "content": content or [],
         "stop_reason": stop_reason,
         "stop_sequence": None,
-        "usage": usage or {
+        "usage": usage
+        or {
             "input_tokens": 11,
             "output_tokens": 0,
             "cache_read_input_tokens": 7,
@@ -43,18 +44,31 @@ def message(content=None, stop_reason=None, usage=None):
 def events_for(blocks=(), stop_reason="end_turn", usage=None):
     events = [{"type": "message_start", "message": message(usage=usage)}]
     for index, (block, deltas) in enumerate(blocks):
-        events.append({"type": "content_block_start", "index": index, "content_block": block})
-        events.extend({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas)
+        events.append(
+            {"type": "content_block_start", "index": index, "content_block": block}
+        )
+        events.extend(
+            {"type": "content_block_delta", "index": index, "delta": delta}
+            for delta in deltas
+        )
         events.append({"type": "content_block_stop", "index": index})
-    events.extend([
-        {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": 13}},
-        {"type": "message_stop"},
-    ])
+    events.extend(
+        [
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "usage": {"output_tokens": 13},
+            },
+            {"type": "message_stop"},
+        ]
+    )
     return events
 
 
 def encode_sse(events):
-    return "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode()
+    return "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    ).encode()
 
 
 class TrackingStream(httpx2.AsyncByteStream):
@@ -65,7 +79,7 @@ class TrackingStream(httpx2.AsyncByteStream):
 
     async def __aiter__(self):
         for offset in range(0, len(self.data), 17):
-            yield self.data[offset:offset + 17]
+            yield self.data[offset : offset + 17]
         if self.failure:
             raise self.failure("synthetic disconnect")
 
@@ -80,7 +94,11 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENTCREW_CONFIG_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     monkeypatch.setattr(service_module, "load_dotenv", lambda: None)
-    monkeypatch.setattr(service_module.ModelRegistry, "get_model_capabilities", lambda *args: ["tool_use", "thinking"])
+    monkeypatch.setattr(
+        service_module.ModelRegistry,
+        "get_model_capabilities",
+        lambda *args: ["tool_use", "thinking"],
+    )
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Real network traffic is forbidden")
@@ -94,18 +112,27 @@ def make_service(monkeypatch):
 
     def make(events=None, handler=None, failure=None):
         requests = []
-        body_stream = TrackingStream(events if events is not None else events_for(), failure)
+        body_stream = TrackingStream(
+            events if events is not None else events_for(), failure
+        )
 
         def transport(request):
             requests.append(request)
             if handler:
                 return handler(request)
-            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=body_stream)
+            return httpx2.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=body_stream
+            )
 
         def client(**kwargs):
-            return original(**kwargs, max_retries=0, http_client=anthropic.DefaultAsyncHttpxClient(
-                transport=httpx2.MockTransport(transport), trust_env=False,
-            ))
+            return original(
+                **kwargs,
+                max_retries=0,
+                http_client=anthropic.DefaultAsyncHttpxClient(
+                    transport=httpx2.MockTransport(transport),
+                    trust_env=False,
+                ),
+            )
 
         monkeypatch.setattr(service_module, "AsyncAnthropic", client)
         service = service_module.AnthropicService(api_key=FAKE_KEY, base_url=BASE_URL)
@@ -126,7 +153,9 @@ async def consume(service):
                 events.append(event)
                 if event.type == "input_json":
                     partial.append(copy.deepcopy(event.snapshot))
-                text, tools, chunk_usage, chunk_text, thought = service.process_stream_chunk(event, text, tools)
+                text, tools, chunk_usage, chunk_text, thought = (
+                    service.process_stream_chunk(event, text, tools)
+                )
                 assert chunk_text is None or isinstance(chunk_text, str)
                 usage = usage.merge(chunk_usage)
                 if thought:
@@ -162,27 +191,57 @@ def test_installed_sdk_metadata():
 
 def test_actual_stream_text_thinking_tool_input_and_usage(make_service):
     blocks = [
-        ({"type": "thinking", "thinking": "", "signature": ""}, [
-            {"type": "thinking_delta", "thinking": "reason"},
-            {"type": "signature_delta", "signature": "synthetic-signature"},
-        ]),
+        (
+            {"type": "thinking", "thinking": "", "signature": ""},
+            [
+                {"type": "thinking_delta", "thinking": "reason"},
+                {"type": "signature_delta", "signature": "synthetic-signature"},
+            ],
+        ),
         ({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Hello"}]),
-        ({"type": "tool_use", "id": "tool_test", "name": "lookup", "input": {}}, [
-            {"type": "input_json_delta", "partial_json": '{"query":'},
-            {"type": "input_json_delta", "partial_json": '"weather"}'},
-        ]),
+        (
+            {"type": "tool_use", "id": "tool_test", "name": "lookup", "input": {}},
+            [
+                {"type": "input_json_delta", "partial_json": '{"query":'},
+                {"type": "input_json_delta", "partial_json": '"weather"}'},
+            ],
+        ),
     ]
     service, requests, body_stream = make_service(events_for(blocks, "tool_use"))
-    service.register_tool({"type": "function", "function": {"name": "lookup", "description": "Lookup", "parameters": {"type": "object"}}}, lambda: None)
+    service.register_tool(
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Lookup",
+                "parameters": {"type": "object"},
+            },
+        },
+        lambda: None,
+    )
     text, tools, usage, thinking, events, partial = asyncio.run(consume(service))
     assert text == "Hello"
     assert thinking == [("reason", None), (None, "synthetic-signature")]
     assert len(tools) == 1
-    assert {key: tools[0][key] for key in ("id", "name", "input")} == {"id": "tool_test", "name": "lookup", "input": {"query": "weather"}}
+    assert {key: tools[0][key] for key in ("id", "name", "input")} == {
+        "id": "tool_test",
+        "name": "lookup",
+        "input": {"query": "weather"},
+    }
     assert tools[0]["response"].type == "tool_use"
     assert partial == [{}, {"query": "weather"}]
-    assert (usage.input_tokens, usage.cached_tokens, usage.cache_creation_tokens, usage.output_tokens, usage.total_tokens) == (11, 7, 5, 13, 36)
-    assert any(isinstance(event.delta, anthropic.types.TextDelta) for event in events if event.type == "content_block_delta")
+    assert (
+        usage.input_tokens,
+        usage.cached_tokens,
+        usage.cache_creation_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+    ) == (11, 7, 5, 13, 36)
+    assert any(
+        isinstance(event.delta, anthropic.types.TextDelta)
+        for event in events
+        if event.type == "content_block_delta"
+    )
     assert events[-1].message.stop_reason == "tool_use"
     request = requests[0]
     assert str(request.url) == BASE_URL + "v1/messages"
@@ -201,20 +260,25 @@ def test_actual_stream_text_thinking_tool_input_and_usage(make_service):
     assert body_stream.closed and service.client.is_closed()
 
 
-@pytest.mark.parametrize("model,thinking", [
-    ("claude-fable-5-2", {"type": "adaptive"}),
-    ("claude-opus-5-5", {"type": "adaptive"}),
-    ("claude-haiku-5-5", {"type": "adaptive"}),
-    ("claude-sonnet-4-6", {"type": "enabled", "budget_tokens": 2048}),
-    ("legacy-custom-model", None),
-])
+@pytest.mark.parametrize(
+    "model,thinking",
+    [
+        ("claude-fable-5-2", {"type": "adaptive"}),
+        ("claude-opus-5-5", {"type": "adaptive"}),
+        ("claude-haiku-5-5", {"type": "adaptive"}),
+        ("claude-sonnet-4-6", {"type": "enabled", "budget_tokens": 2048}),
+        ("legacy-custom-model", None),
+    ],
+)
 def test_request_thinking_routes_and_temperature_report(make_service, model, thinking):
     service, requests, _ = make_service()
     service.model = model
     service.thinking_enabled = thinking is not None
     service.thinking_budget = 2048
     warnings = []
-    sink = service_module.logger.add(lambda record: warnings.append(str(record)), level="WARNING")
+    sink = service_module.logger.add(
+        lambda record: warnings.append(str(record)), level="WARNING"
+    )
     try:
         asyncio.run(consume(service))
     finally:
@@ -223,10 +287,14 @@ def test_request_thinking_routes_and_temperature_report(make_service, model, thi
     assert body["model"] == model
     assert body.get("thinking") == thinking
     assert "temperature" not in body
-    assert any("no longer supports temperature" in warning for warning in warnings) == (thinking is None)
+    assert any("no longer supports temperature" in warning for warning in warnings) == (
+        thinking is None
+    )
 
 
-@pytest.mark.parametrize("reason", get_args(anthropic.types.StopReason) + ("future_stop",))
+@pytest.mark.parametrize(
+    "reason", get_args(anthropic.types.StopReason) + ("future_stop",)
+)
 def test_stop_reason_contract(make_service, reason):
     service, _, body_stream = make_service(events_for(stop_reason=reason))
     if reason == "refusal":
@@ -239,27 +307,50 @@ def test_stop_reason_contract(make_service, reason):
     assert body_stream.closed and service.client.is_closed()
 
 
-@pytest.mark.parametrize("block", [
-    {"type": "redacted_thinking", "data": "synthetic"},
-    {"type": "server_tool_use", "id": "srv_test", "name": "web_search", "input": {}},
-    {"type": "web_search_tool_result", "tool_use_id": "srv_test", "content": []},
-    {"type": "container_upload", "file_id": "file_test"},
-    {"type": "future_block", "opaque": "synthetic"},
-])
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "redacted_thinking", "data": "synthetic"},
+        {
+            "type": "server_tool_use",
+            "id": "srv_test",
+            "name": "web_search",
+            "input": {},
+        },
+        {"type": "web_search_tool_result", "tool_use_id": "srv_test", "content": []},
+        {"type": "container_upload", "file_id": "file_test"},
+        {"type": "future_block", "opaque": "synthetic"},
+    ],
+)
 def test_non_client_tool_blocks_not_executed(make_service, block):
     service, _, _ = make_service(events_for([(block, [])], "tool_use"))
     result = asyncio.run(consume(service))
     assert result[0] == "" and result[1] == []
 
 
-@pytest.mark.parametrize("status,error", [
-    (400, anthropic.BadRequestError), (401, anthropic.AuthenticationError),
-    (403, anthropic.PermissionDeniedError), (404, anthropic.NotFoundError),
-    (413, anthropic.RequestTooLargeError), (429, anthropic.RateLimitError),
-    (500, anthropic.InternalServerError), (529, anthropic.OverloadedError),
-])
+@pytest.mark.parametrize(
+    "status,error",
+    [
+        (400, anthropic.BadRequestError),
+        (401, anthropic.AuthenticationError),
+        (403, anthropic.PermissionDeniedError),
+        (404, anthropic.NotFoundError),
+        (413, anthropic.RequestTooLargeError),
+        (429, anthropic.RateLimitError),
+        (500, anthropic.InternalServerError),
+        (529, anthropic.OverloadedError),
+    ],
+)
 def test_mapped_status_errors(make_service, status, error):
-    service, requests, _ = make_service(handler=lambda request: httpx2.Response(status, json={"type": "error", "error": {"type": "api_error", "message": "synthetic"}}))
+    service, requests, _ = make_service(
+        handler=lambda request: httpx2.Response(
+            status,
+            json={
+                "type": "error",
+                "error": {"type": "api_error", "message": "synthetic"},
+            },
+        )
+    )
     with pytest.raises(error) as caught:
         asyncio.run(consume(service))
     assert isinstance(caught.value, anthropic.APIStatusError)
@@ -267,7 +358,13 @@ def test_mapped_status_errors(make_service, status, error):
     assert service.client.is_closed()
 
 
-@pytest.mark.parametrize("failure,error", [(httpx2.ConnectError, anthropic.APIConnectionError), (httpx2.ReadTimeout, anthropic.APITimeoutError)])
+@pytest.mark.parametrize(
+    "failure,error",
+    [
+        (httpx2.ConnectError, anthropic.APIConnectionError),
+        (httpx2.ReadTimeout, anthropic.APITimeoutError),
+    ],
+)
 def test_connection_and_timeout_mapping(make_service, failure, error):
     def handler(request):
         raise failure("synthetic", request=request)
@@ -286,22 +383,56 @@ def test_midstream_disconnect_and_close(make_service):
 
 
 def test_sse_error_and_close(make_service):
-    service, _, body_stream = make_service([{"type": "error", "error": {"type": "overloaded_error", "message": "synthetic"}}])
+    service, _, body_stream = make_service(
+        [
+            {
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "synthetic"},
+            }
+        ]
+    )
     with pytest.raises(anthropic.APIError):
         asyncio.run(consume(service))
     assert body_stream.closed and service.client.is_closed()
 
 
-@pytest.mark.parametrize("role,content", [
-    ("assistant", [{"type": "document", "source": {"type": "text", "data": "synthetic"}}]),
-    ("user", [{"type": "text", "text": "synthetic", "citations": [{"type": "synthetic"}]}]),
-    ("user", [{"type": "search_result", "content": [{"type": "text", "text": "synthetic", "citations": [1]}]}]),
-    ("tool", [{"type": "text", "text": "synthetic", "citations": [1]}]),
-])
+@pytest.mark.parametrize(
+    "role,content",
+    [
+        (
+            "assistant",
+            [{"type": "document", "source": {"type": "text", "data": "synthetic"}}],
+        ),
+        (
+            "user",
+            [
+                {
+                    "type": "text",
+                    "text": "synthetic",
+                    "citations": [{"type": "synthetic"}],
+                }
+            ],
+        ),
+        (
+            "user",
+            [
+                {
+                    "type": "search_result",
+                    "content": [
+                        {"type": "text", "text": "synthetic", "citations": [1]}
+                    ],
+                }
+            ],
+        ),
+        ("tool", [{"type": "text", "text": "synthetic", "citations": [1]}]),
+    ],
+)
 def test_incompatible_history_explicitly_rejected(make_service, role, content):
     service, requests, _ = make_service()
     try:
-        with pytest.raises(ValueError, match="Anthropic API 2026-10-21 does not support"):
+        with pytest.raises(
+            ValueError, match="Anthropic API 2026-10-21 does not support"
+        ):
             service._convert_internal_format([{"role": role, "content": content}])
         assert requests == []
     finally:
@@ -311,9 +442,28 @@ def test_incompatible_history_explicitly_rejected(make_service, role, content):
 def test_allowed_history_not_stripped(make_service):
     service, _, _ = make_service()
     history = [
-        {"role": "assistant", "content": [{"type": "text", "text": "answer", "citations": [{"type": "synthetic"}]}]},
-        {"role": "user", "content": [{"type": "document", "citations": {"enabled": True}, "source": {"type": "text", "data": "synthetic"}}]},
-        {"role": "assistant", "content": [{"type": "web_fetch_tool_result", "content": {"type": "document"}}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "answer", "citations": [{"type": "synthetic"}]}
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "document",
+                    "citations": {"enabled": True},
+                    "source": {"type": "text", "data": "synthetic"},
+                }
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "web_fetch_tool_result", "content": {"type": "document"}}
+            ],
+        },
     ]
     try:
         assert service._convert_internal_format(copy.deepcopy(history)) == history
@@ -327,11 +477,35 @@ def test_process_message_and_validate_spec(make_service, monkeypatch):
         assert request.headers["anthropic-version"] == "2026-10-21"
         assert "temperature" not in body
         if body.get("stream"):
-            return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=encode_sse(events_for([({"type": "text", "text": ""}, [{"type": "text_delta", "text": "summary"}])])))
-        return httpx2.Response(200, json=message([
-            {"type": "thinking", "thinking": "synthetic", "signature": "synthetic"},
-            {"type": "text", "text": "spec"},
-        ], "end_turn", {"input_tokens": 2, "output_tokens": 3}))
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=encode_sse(
+                    events_for(
+                        [
+                            (
+                                {"type": "text", "text": ""},
+                                [{"type": "text_delta", "text": "summary"}],
+                            )
+                        ]
+                    )
+                ),
+            )
+        return httpx2.Response(
+            200,
+            json=message(
+                [
+                    {
+                        "type": "thinking",
+                        "thinking": "synthetic",
+                        "signature": "synthetic",
+                    },
+                    {"type": "text", "text": "spec"},
+                ],
+                "end_turn",
+                {"input_tokens": 2, "output_tokens": 3},
+            ),
+        )
 
     service, requests, _ = make_service(handler=handler)
     monkeypatch.setattr(service, "calculate_cost", lambda *args: 0.0)
@@ -353,7 +527,9 @@ def test_tools_disabled_and_default_timeouts(make_service):
 
     async def run():
         try:
-            async with await service.stream_assistant_response(user_messages(), tools_enabled=False) as stream:
+            async with await service.stream_assistant_response(
+                user_messages(), tools_enabled=False
+            ) as stream:
                 async for _ in stream:
                     pass
         finally:
@@ -369,7 +545,9 @@ def test_early_exit_closes_stream(make_service):
 
     async def run():
         try:
-            async with await service.stream_assistant_response(user_messages()) as stream:
+            async with await service.stream_assistant_response(
+                user_messages()
+            ) as stream:
                 async for _ in stream:
                     break
             assert body_stream.closed
@@ -381,10 +559,27 @@ def test_early_exit_closes_stream(make_service):
 
 
 def test_unknown_event_and_citation_delta(make_service):
-    events = events_for([({"type": "text", "text": ""}, [
-        {"type": "text_delta", "text": "answer"},
-        {"type": "citations_delta", "citation": {"type": "char_location", "cited_text": "synthetic", "document_index": 0, "document_title": "test", "start_char_index": 0, "end_char_index": 9}},
-    ])])
+    events = events_for(
+        [
+            (
+                {"type": "text", "text": ""},
+                [
+                    {"type": "text_delta", "text": "answer"},
+                    {
+                        "type": "citations_delta",
+                        "citation": {
+                            "type": "char_location",
+                            "cited_text": "synthetic",
+                            "document_index": 0,
+                            "document_title": "test",
+                            "start_char_index": 0,
+                            "end_char_index": 9,
+                        },
+                    },
+                ],
+            )
+        ]
+    )
     events.insert(0, {"type": "future_event", "data": "synthetic"})
     service, _, _ = make_service(events)
     result = asyncio.run(consume(service))
@@ -393,11 +588,28 @@ def test_unknown_event_and_citation_delta(make_service):
 
 
 def test_native_tool_schema_and_no_payload_logging(make_service):
-    blocks = [({"type": "tool_use", "id": "tool_test", "name": "lookup", "input": {}}, [
-        {"type": "input_json_delta", "partial_json": '{"query":"private-synthetic-marker"}'},
-    ])]
+    blocks = [
+        (
+            {"type": "tool_use", "id": "tool_test", "name": "lookup", "input": {}},
+            [
+                {
+                    "type": "input_json_delta",
+                    "partial_json": '{"query":"private-synthetic-marker"}',
+                },
+            ],
+        )
+    ]
     service, requests, _ = make_service(events_for(blocks, "tool_use"))
-    tool = {"name": "lookup", "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": False}, "strict": True, "eager_input_streaming": True}
+    tool = {
+        "name": "lookup",
+        "input_schema": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        "strict": True,
+        "eager_input_streaming": True,
+    }
     service.register_tool(tool, lambda: None)
     logs = []
     sink = service_module.logger.add(lambda record: logs.append(str(record)))
@@ -430,9 +642,17 @@ def test_sdk_proxy_precedence_without_network(monkeypatch, mode):
 
     monkeypatch.setattr(base_client, "get_environment_proxies", environment_proxies)
     monkeypatch.setattr(base_client, "AsyncHTTPTransport", DummyTransport)
-    options = {"proxy": "http://explicit.invalid:8080"} if mode == "explicit" else {"trust_env": mode != "disabled"}
+    options = (
+        {"proxy": "http://explicit.invalid:8080"}
+        if mode == "explicit"
+        else {"trust_env": mode != "disabled"}
+    )
     client = anthropic.DefaultAsyncHttpxClient(**options)
     asyncio.run(client.aclose())
     assert calls == (["environment"] if mode == "environment" else [])
-    expected = {"environment": ["http://environment.invalid:8080", None], "explicit": ["http://explicit.invalid:8080", None], "disabled": [None]}
+    expected = {
+        "environment": ["http://environment.invalid:8080", None],
+        "explicit": ["http://explicit.invalid:8080", None],
+        "disabled": [None],
+    }
     assert transports == expected[mode]

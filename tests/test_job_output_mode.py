@@ -63,7 +63,9 @@ def job_setup(monkeypatch):
     import AgentCrew.modules.web_search.service as web_search_service
     from AgentCrew.modules import web_search
 
-    monkeypatch.setattr(web_search_service, "load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setattr(
+        web_search_service, "load_dotenv", lambda *args, **kwargs: False
+    )
     fakes = _failing_service_fakes()
     fakes.pop("AgentCrew.modules.web_search", None)
     _install_fake_modules(monkeypatch, fakes)
@@ -85,7 +87,9 @@ def _capture_logs():
     return logged, memory_sink, stderr_sink
 
 
-def test_missing_tavily_key_is_silent_on_stdio_in_job_mode(job_setup, monkeypatch, capsys):
+def test_missing_tavily_key_is_silent_on_stdio_in_job_mode(
+    job_setup, monkeypatch, capsys
+):
     logged, memory_sink, stderr_sink = _capture_logs()
     monkeypatch.setenv(OUTPUT_MODE_ENV, "job")
     try:
@@ -160,7 +164,9 @@ def test_run_job_sets_output_mode_before_service_setup(monkeypatch):
     monkeypatch.setenv(
         "AGENTCREW_CONFIG_PATH", "/tmp/agentcrew-job-output-missing-config.json"
     )
-    monkeypatch.setattr(ApplicationSetup, "resolve_runtime_model", resolve_runtime_model)
+    monkeypatch.setattr(
+        ApplicationSetup, "resolve_runtime_model", resolve_runtime_model
+    )
     monkeypatch.setattr(ApplicationSetup, "setup_services", setup_services)
 
     app = AgentCrewApplication(False)

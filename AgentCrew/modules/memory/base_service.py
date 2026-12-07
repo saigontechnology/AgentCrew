@@ -12,7 +12,6 @@ from .types import (
     MemorySearchResult,
 )
 
-
 _current_memory_session: ContextVar[str | None] = ContextVar(
     "current_memory_session", default=None
 )

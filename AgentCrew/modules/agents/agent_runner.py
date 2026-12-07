@@ -317,7 +317,6 @@ async def run_agent_loop(
         bind_inference_scope,
         reset_inference_scope,
     )
-
     from AgentCrew.modules.memory.base_service import (
         bind_memory_session,
         reset_memory_session,

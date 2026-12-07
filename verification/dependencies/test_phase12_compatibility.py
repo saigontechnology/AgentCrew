@@ -368,7 +368,7 @@ def test_openai_chat_stream_uses_real_sdk_chunks():
     service = object.__new__(OpenAIService)
     tools = []
     response = ""
-    for index, fragment in enumerate(('{"value":', '42}')):
+    for index, fragment in enumerate(('{"value":', "42}")):
         chunk = ChatCompletionChunk.model_validate(
             {
                 "id": "chunk-fixed",
@@ -418,7 +418,7 @@ def test_openai_responses_stream_uses_real_sdk_events():
         }
     )
     service.process_stream_chunk(event, "", tools)
-    for index, fragment in enumerate(('{"value":', '42}')):
+    for index, fragment in enumerate(('{"value":', "42}")):
         event = ResponseFunctionCallArgumentsDeltaEvent(
             type="response.function_call_arguments.delta",
             sequence_number=index + 1,

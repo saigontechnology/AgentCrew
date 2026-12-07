@@ -152,7 +152,9 @@ class ChromaMemoryService(BaseMemoryService):
         if len(active) > 1:
             raise provenance.MemoryFamilyError("Multiple active session contexts")
         if active:
-            self._worker.current_conversation_context[(agent_name, session_id)] = active[0]
+            self._worker.current_conversation_context[(agent_name, session_id)] = (
+                active[0]
+            )
 
     def list_memory_headers(
         self,

@@ -387,7 +387,7 @@ async def test_native_delegate_inherits_target_memory_and_task_only_history(
     )
     from tests.test_project_memory_runtime import memory_service, store
 
-    manager, _, source, target, _ = delegate_setup
+    manager, _, _source, target, _ = delegate_setup
     with memory_service(tmp_path / "project-memory.db") as memory:
         import json
         from unittest.mock import AsyncMock

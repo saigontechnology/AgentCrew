@@ -250,7 +250,9 @@ class LocalAgent(BaseAgent):
             mcp_manager = MCPSessionManager.get_instance()
             if mcp_manager.initialized:
                 self._mcp_discovery_future = (
-                    mcp_manager.discover_mcps_for_agent_background(self.name)
+                    mcp_manager.discover_mcps_for_agent_background(
+                        self.name, agent=self
+                    )
                 )
             return True
         except Exception:
@@ -297,7 +299,7 @@ class LocalAgent(BaseAgent):
         if mcp_manager.initialized:
             import asyncio
 
-            asyncio.run(mcp_manager.deregister_tools_for_agent(self.name))
+            asyncio.run(mcp_manager.deregister_tools_for_agent(self.name, agent=self))
         return True
 
     async def deactivate_async(self):
@@ -320,7 +322,7 @@ class LocalAgent(BaseAgent):
 
         mcp_manager = MCPSessionManager.get_instance()
         if mcp_manager.initialized:
-            await mcp_manager.deregister_tools_for_agent(self.name)
+            await mcp_manager.deregister_tools_for_agent(self.name, agent=self)
         return True
 
     async def activate_async(self):
@@ -382,7 +384,9 @@ class LocalAgent(BaseAgent):
             mcp_manager = MCPSessionManager.get_instance()
             if mcp_manager.initialized:
                 self._mcp_discovery_future = (
-                    mcp_manager.discover_mcps_for_agent_background(self.name)
+                    mcp_manager.discover_mcps_for_agent_background(
+                        self.name, agent=self
+                    )
                 )
             return True
         except Exception:

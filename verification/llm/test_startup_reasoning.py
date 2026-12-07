@@ -67,7 +67,9 @@ def models(monkeypatch):
 
 
 @pytest.mark.parametrize("rejection", ["false", "value_error"])
-@pytest.mark.parametrize("source", [ReasoningSource.RUNTIME_ARGS, ReasoningSource.AGENT_CONFIG])
+@pytest.mark.parametrize(
+    "source", [ReasoningSource.RUNTIME_ARGS, ReasoningSource.AGENT_CONFIG]
+)
 def test_unsupported_high_uses_declared_default(models, rejection, source):
     service = ReasoningService(models["limited"], rejection=rejection)
     selection = apply_startup_reasoning(service, ReasoningSelection("high", source))
@@ -77,7 +79,9 @@ def test_unsupported_high_uses_declared_default(models, rejection, source):
     assert not selection.is_forced
 
 
-@pytest.mark.parametrize("source", [ReasoningSource.RUNTIME_ARGS, ReasoningSource.AGENT_CONFIG])
+@pytest.mark.parametrize(
+    "source", [ReasoningSource.RUNTIME_ARGS, ReasoningSource.AGENT_CONFIG]
+)
 def test_supported_override_is_unchanged(models, source):
     service = ReasoningService(models["full"], accepted=("low", "high"))
     original = ReasoningSelection("low", source)
@@ -97,7 +101,9 @@ def test_non_reasoning_model_keeps_absent_default(models, strict):
 
 
 def test_raw_model_does_not_invent_a_default(models):
-    model = models["limited"].model_copy(update={"id": "unregistered", "default_reasoning": None})
+    model = models["limited"].model_copy(
+        update={"id": "unregistered", "default_reasoning": None}
+    )
     service = ReasoningService(model, accepted=("none",))
     selection = apply_startup_reasoning(
         service, ReasoningSelection("high", ReasoningSource.RUNTIME_ARGS)
@@ -135,7 +141,9 @@ def test_unrelated_provider_error_is_not_swallowed(models):
 def test_default_fallback_uses_existing_anthropic_adapter(models, monkeypatch):
     model = models["limited"].model_copy(update={"provider": "claude"})
     monkeypatch.setattr(
-        ModelRegistry, "get_instance", lambda: SimpleNamespace(get_model=lambda _key: model)
+        ModelRegistry,
+        "get_instance",
+        lambda: SimpleNamespace(get_model=lambda _key: model),
     )
     service = ReasoningService(model, accepted=("2048",))
     selection = apply_startup_reasoning(
@@ -211,7 +219,13 @@ def test_setup_reaches_agent_registration_with_effective_reasoning(
 ):
     instance, manager, llms = startup
     model = models[model_name]
-    accepted = ("low", "high") if model_name == "full" else ("low",) if model_name == "limited" else ()
+    accepted = (
+        ("low", "high")
+        if model_name == "full"
+        else ("low",)
+        if model_name == "limited"
+        else ()
+    )
     created = []
 
     def bind(*_args, **_kwargs):
@@ -229,9 +243,13 @@ def test_setup_reaches_agent_registration_with_effective_reasoning(
             "reason_effort": "high",
         }
     ]
-    monkeypatch.setattr(AgentManager, "load_agents_from_config", lambda _uri: definitions)
+    monkeypatch.setattr(
+        AgentManager, "load_agents_from_config", lambda _uri: definitions
+    )
     runtime = RuntimeModelInput("fictional", True, model.id, None)
-    services = instance.setup_services(runtime, reason_effort=cli_effort, need_memory=False)
+    services = instance.setup_services(
+        runtime, reason_effort=cli_effort, need_memory=False
+    )
     instance.setup_agents(
         services,
         "offline-agents.toml",
@@ -241,7 +259,9 @@ def test_setup_reaches_agent_registration_with_effective_reasoning(
     )
     agent = manager.agents["worker"]
     assert isinstance(agent, LocalAgent)
-    source = ReasoningSource.RUNTIME_ARGS if cli_effort else ReasoningSource.AGENT_CONFIG
+    source = (
+        ReasoningSource.RUNTIME_ARGS if cli_effort else ReasoningSource.AGENT_CONFIG
+    )
     expected = (
         ReasoningSelection("high", source)
         if model_name == "full"
@@ -250,7 +270,9 @@ def test_setup_reaches_agent_registration_with_effective_reasoning(
     assert agent.reasoning_selection == expected
     assert agent.llm.reasoning_effort == model.default_reasoning
     assert agent.llm is not services["llm"]
-    assert all(service.reasoning_effort == model.default_reasoning for service in created)
+    assert all(
+        service.reasoning_effort == model.default_reasoning for service in created
+    )
     assert len(created) == 2
     if cli_effort and model_name != "full":
         assert created[0].calls[0] == "high"
@@ -261,9 +283,13 @@ def test_real_openai_non_reasoning_model_starts_without_high(monkeypatch):
     from AgentCrew.modules.llm.model_definitions.openai import OPENAI_MODELS
     from AgentCrew.modules.openai.response_service import OpenAIResponseService
 
-    model = next(model for model in OPENAI_MODELS if "thinking" not in model.capabilities)
+    model = next(
+        model for model in OPENAI_MODELS if "thinking" not in model.capabilities
+    )
     monkeypatch.setattr(
-        ModelRegistry, "get_instance", lambda: SimpleNamespace(get_model=lambda _key: model)
+        ModelRegistry,
+        "get_instance",
+        lambda: SimpleNamespace(get_model=lambda _key: model),
     )
     service = OpenAIResponseService.__new__(OpenAIResponseService)
     service._provider_name = model.provider
@@ -278,6 +304,8 @@ def test_real_openai_non_reasoning_model_starts_without_high(monkeypatch):
 
 def test_absent_override_uses_model_default(models):
     service = ReasoningService(models["limited"])
-    selection = resolve_reasoning_selection(None, None, models["limited"].default_reasoning)
+    selection = resolve_reasoning_selection(
+        None, None, models["limited"].default_reasoning
+    )
     assert apply_startup_reasoning(service, selection) is selection
     assert service.calls == ["low"]

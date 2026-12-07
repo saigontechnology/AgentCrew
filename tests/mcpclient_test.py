@@ -1559,7 +1559,9 @@ def _city_schema():
 
 def _capture_loguru():
     records = []
-    sink_id = logger.add(lambda message: records.append(str(message)), format="{message}")
+    sink_id = logger.add(
+        lambda message: records.append(str(message)), format="{message}"
+    )
     return records, sink_id
 
 

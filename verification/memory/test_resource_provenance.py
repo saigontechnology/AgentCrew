@@ -1058,8 +1058,8 @@ def _ask(identifier):
 def _scripted_agent(stages):
     agent, queued = _queueing_agent()
     turns = iter(stages)
-    agent.process_messages = lambda _history, callback, tools_enabled=True: _FictionalStream(
-        callback, next(turns)
+    agent.process_messages = lambda _history, callback, tools_enabled=True: (
+        _FictionalStream(callback, next(turns))
     )
     agent.validate_tool_use = Mock(return_value=None)
     agent.llm.execute_tool = AsyncMock(return_value="Read fictional file")

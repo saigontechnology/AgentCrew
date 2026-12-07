@@ -38,14 +38,18 @@ def offline(monkeypatch):
         (socket, "create_connection"),
         (subprocess, "Popen"),
     ):
-        monkeypatch.setattr(owner, name, Mock(side_effect=AssertionError("Offline only")))
+        monkeypatch.setattr(
+            owner, name, Mock(side_effect=AssertionError("Offline only"))
+        )
     monkeypatch.setattr(browser, "ChromeManager", Mock())
     monkeypatch.setattr(browser, "ConsoleListener", Mock())
     monkeypatch.setattr(browser.time, "sleep", Mock())
     monkeypatch.setattr(browser.requests, "put", Mock())
     monkeypatch.setattr(browser.requests, "get", Mock())
     monkeypatch.setattr(browser.PyChromeDevTools, "ChromeInterface", Mock())
-    monkeypatch.setattr(console.websocket, "create_connection", Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        console.websocket, "create_connection", Mock(return_value=Mock())
+    )
     browser.PyChromeDevTools.ChromeInterface.return_value.timeout = 5
     browser.requests.put.return_value.json.side_effect = lambda: dict(TARGET)
     browser.PyChromeDevTools.ChromeInterface.return_value.tabs = [{"type": "page"}]
@@ -61,14 +65,18 @@ def cli_module(request, monkeypatch):
     monkeypatch.setattr(logger, "add", Mock())
     module = import_module(request.param)
     if hasattr(module, "_start_version_check_background"):
-        monkeypatch.setattr(module, "_start_version_check_background", Mock(return_value=({}, Mock())))
+        monkeypatch.setattr(
+            module, "_start_version_check_background", Mock(return_value=({}, Mock()))
+        )
         monkeypatch.setattr(module, "_show_version_result", Mock(return_value=False))
     return module
 
 
 @pytest.mark.parametrize("command", ["chat", "job", "acp", "a2a-server"])
 @pytest.mark.parametrize("source", ["flag", "environment", "override", "absent"])
-def test_shared_option_reaches_service(cli_module, command, source, monkeypatch, tmp_path):
+def test_shared_option_reaches_service(
+    cli_module, command, source, monkeypatch, tmp_path
+):
     monkeypatch.chdir(tmp_path)
     if source in {"environment", "override"}:
         monkeypatch.setenv("AGENTCREW_BROWSER_CDP_URL", "http://environment:9333")
@@ -93,8 +101,10 @@ def test_shared_option_reaches_service(cli_module, command, source, monkeypatch,
     result = CliRunner().invoke(cli_module.cli, arguments)
     assert result.exit_code == 0, result.output
     expected = {
-        "flag": ENDPOINT, "override": ENDPOINT,
-        "environment": "http://environment:9333", "absent": None,
+        "flag": ENDPOINT,
+        "override": ENDPOINT,
+        "environment": "http://environment:9333",
+        "absent": None,
     }[source]
     assert observed == [expected]
     assert browser.os.environ.get("AGENTCREW_BROWSER_CDP_URL") == (
@@ -158,21 +168,26 @@ def test_local_mode_remains_lazy_and_launches_on_demand():
         )
         service.chrome_interface.Network.enable.assert_called_once()
         service.chrome_interface.connect.assert_not_called()
-        service._console_listener.start.assert_called_once_with(remote_tab={
-            **local_tab,
-            "webSocketDebuggerUrl": "ws://localhost:9333/devtools/page/local-page",
-        })
+        service._console_listener.start.assert_called_once_with(
+            remote_tab={
+                **local_tab,
+                "webSocketDebuggerUrl": "ws://localhost:9333/devtools/page/local-page",
+            }
+        )
         browser.requests.put.assert_not_called()
     finally:
         service.cleanup()
     service.chrome_manager.cleanup.assert_called_once()
 
 
-@pytest.mark.parametrize("endpoint,websocket_origin", [
-    (ENDPOINT, "ws://browser:9222"),
-    ("https://browser.example", "wss://browser.example"),
-    ("http://[::1]:9222/", "ws://[::1]:9222"),
-])
+@pytest.mark.parametrize(
+    "endpoint,websocket_origin",
+    [
+        (ENDPOINT, "ws://browser:9222"),
+        ("https://browser.example", "wss://browser.example"),
+        ("http://[::1]:9222/", "ws://[::1]:9222"),
+    ],
+)
 def test_remote_attachment_owns_only_new_page(endpoint, websocket_origin):
     service = browser.BrowserAutomationService(cdp_url=endpoint)
     assert service.chrome_manager is None
@@ -181,18 +196,24 @@ def test_remote_attachment_owns_only_new_page(endpoint, websocket_origin):
     service._ensure_chrome_running()
     service._ensure_chrome_running()
     interface = service.chrome_interface
-    assert interface.tabs == [{
-        **TARGET,
-        "webSocketDebuggerUrl": f"{websocket_origin}/devtools/page/agentcrew-page",
-    }]
+    assert interface.tabs == [
+        {
+            **TARGET,
+            "webSocketDebuggerUrl": f"{websocket_origin}/devtools/page/agentcrew-page",
+        }
+    ]
     interface.connect.assert_not_called()
     console.websocket.create_connection.assert_called_once_with(
         interface.tabs[0]["webSocketDebuggerUrl"], timeout=5.0, suppress_origin=True
     )
-    service._console_listener.start.assert_called_once_with(remote_tab=interface.tabs[0])
+    service._console_listener.start.assert_called_once_with(
+        remote_tab=interface.tabs[0]
+    )
     browser.requests.put.assert_called_once_with(
         f"{endpoint.rstrip('/')}/json/new?about:blank",
-        headers={"Host": "localhost"}, timeout=5, allow_redirects=False,
+        headers={"Host": "localhost"},
+        timeout=5,
+        allow_redirects=False,
     )
     browser.requests.get.assert_not_called()
     interface.get_tabs.assert_not_called()
@@ -202,16 +223,27 @@ def test_remote_attachment_owns_only_new_page(endpoint, websocket_origin):
     interface.Browser.close.assert_not_called()
     browser.requests.get.assert_called_once_with(
         f"{endpoint.rstrip('/')}/json/close/agentcrew-page",
-        headers={"Host": "localhost"}, timeout=5, allow_redirects=False,
+        headers={"Host": "localhost"},
+        timeout=5,
+        allow_redirects=False,
     )
     browser.time.sleep.assert_not_called()
 
 
-@pytest.mark.parametrize("endpoint", [
-    "", "not-a-url", "ws://browser:9222/devtools/browser/id", "file:///tmp/cdp",
-    "http://browser:9222/json/version", "http://browser:9222?secret=value",
-    "http://browser:9222/#fragment", "http://browser:invalid", "http://browser:0",
-])
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "",
+        "not-a-url",
+        "ws://browser:9222/devtools/browser/id",
+        "file:///tmp/cdp",
+        "http://browser:9222/json/version",
+        "http://browser:9222?secret=value",
+        "http://browser:9222/#fragment",
+        "http://browser:invalid",
+        "http://browser:0",
+    ],
+)
 def test_invalid_remote_endpoint_fails_only_at_operation(endpoint):
     service = browser.BrowserAutomationService(cdp_url=endpoint)
     assert not service._is_initialized
@@ -245,17 +277,23 @@ def test_connection_failure_is_redacted_and_never_launches(monkeypatch):
 def test_partial_attachment_failure_closes_only_owned_page(failure):
     interface = browser.PyChromeDevTools.ChromeInterface.return_value
     if failure == "connect":
-        console.websocket.create_connection.side_effect = RuntimeError("credential-bearing URL")
+        console.websocket.create_connection.side_effect = RuntimeError(
+            "credential-bearing URL"
+        )
     elif failure == "domain":
         interface.Network.enable.side_effect = RuntimeError("credential-bearing URL")
     else:
-        browser.requests.put.return_value.json.side_effect = lambda: {"id": TARGET["id"]}
+        browser.requests.put.return_value.json.side_effect = lambda: {
+            "id": TARGET["id"]
+        }
     service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
     with pytest.raises(RuntimeError, match="No local browser was launched"):
         service._ensure_chrome_running()
     assert not service._is_initialized
     assert service._remote_target_id is None
-    assert browser.requests.get.call_args.args == (f"{ENDPOINT}/json/close/agentcrew-page",)
+    assert browser.requests.get.call_args.args == (
+        f"{ENDPOINT}/json/close/agentcrew-page",
+    )
     browser.requests.get.assert_called_once()
     browser.ChromeManager.assert_not_called()
     service.cleanup()
@@ -265,7 +303,9 @@ def test_partial_attachment_failure_closes_only_owned_page(failure):
 def test_disconnect_error_still_closes_owned_page():
     service = browser.BrowserAutomationService(cdp_url=ENDPOINT)
     service._ensure_chrome_running()
-    service.chrome_interface.close.side_effect = RuntimeError("socket already disconnected")
+    service.chrome_interface.close.side_effect = RuntimeError(
+        "socket already disconnected"
+    )
     service.cleanup()
     browser.requests.get.assert_called_once()
     assert service.chrome_interface is None
@@ -286,7 +326,9 @@ def test_docker_without_endpoint_is_lazy_but_never_launches(monkeypatch):
     monkeypatch.setenv("AGENTCREW_DOCKER", "true")
     service = browser.BrowserAutomationService()
     browser.PyChromeDevTools.ChromeInterface.assert_not_called()
-    with pytest.raises(RuntimeError, match="Docker browser tools require --browser-cdp-url"):
+    with pytest.raises(
+        RuntimeError, match="Docker browser tools require --browser-cdp-url"
+    ):
         service._ensure_chrome_running()
     service.chrome_manager.start_chrome_thread.assert_not_called()
     browser.requests.put.assert_not_called()
@@ -306,9 +348,16 @@ def test_docker_with_endpoint_uses_remote(monkeypatch):
 def test_console_listener_stays_on_owned_page(monkeypatch):
     monkeypatch.setattr(console.threading, "Thread", Mock())
     console.threading.Thread.return_value.is_alive.return_value = False
-    monkeypatch.setattr(console, "_find_page_tab_index", Mock(side_effect=AssertionError("Must not discover user tabs")))
+    monkeypatch.setattr(
+        console,
+        "_find_page_tab_index",
+        Mock(side_effect=AssertionError("Must not discover user tabs")),
+    )
     listener = console.ConsoleListener()
-    remote_tab = {**TARGET, "webSocketDebuggerUrl": f"ws://browser:9222/devtools/page/{TARGET['id']}"}
+    remote_tab = {
+        **TARGET,
+        "webSocketDebuggerUrl": f"ws://browser:9222/devtools/page/{TARGET['id']}",
+    }
     listener.start(remote_tab=remote_tab)
     interface = listener._interface
     assert interface.tabs == [remote_tab]
@@ -340,7 +389,9 @@ def test_listener_initialization_error_redacts_endpoint(monkeypatch):
 
 def test_native_client_cached_tab_and_close_semantics(monkeypatch):
     transport = Mock()
-    monkeypatch.setattr(console.websocket, "create_connection", Mock(return_value=transport))
+    monkeypatch.setattr(
+        console.websocket, "create_connection", Mock(return_value=transport)
+    )
     interface = REAL_INTERFACE(auto_connect=False, suppress_origin=True)
     interface.tabs = [TARGET]
     interface.get_tabs = Mock(side_effect=AssertionError("No target discovery"))
@@ -373,7 +424,9 @@ def test_remote_adapter_bounds_handshake_and_closes_only_socket():
     interface.get_tabs.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["handshake", "configure", "stop-before", "stop-during"])
+@pytest.mark.parametrize(
+    "failure", ["handshake", "configure", "stop-before", "stop-during"]
+)
 def test_remote_adapter_disconnects_and_redacts_failure(failure):
     event = threading.Event()
     interface = REAL_INTERFACE(auto_connect=False)
@@ -386,13 +439,18 @@ def test_remote_adapter_disconnects_and_redacts_failure(failure):
     elif failure == "stop-before":
         event.set()
     else:
+
         def delayed_connect(*args, **kwargs):
             event.set()
             return transport
 
         console.websocket.create_connection.side_effect = delayed_connect
-    with pytest.raises(RuntimeError, match="Remote CDP connection failed or was stopped") as error:
-        console.connect_remote_tab(interface, {**TARGET, "webSocketDebuggerUrl": secret}, event)
+    with pytest.raises(
+        RuntimeError, match="Remote CDP connection failed or was stopped"
+    ) as error:
+        console.connect_remote_tab(
+            interface, {**TARGET, "webSocketDebuggerUrl": secret}, event
+        )
     assert "password" not in str(error.value)
     assert interface.ws is None
     if failure in {"configure", "stop-during"}:
@@ -411,7 +469,9 @@ def test_stop_during_initial_remote_handshake_closes_late_socket(monkeypatch):
         assert finish.wait(2), "Test did not release initial handshake"
         return transport
 
-    monkeypatch.setattr(console.websocket, "create_connection", Mock(side_effect=delayed_connect))
+    monkeypatch.setattr(
+        console.websocket, "create_connection", Mock(side_effect=delayed_connect)
+    )
     listener = console.ConsoleListener()
     starter = threading.Thread(target=listener.start, kwargs={"remote_tab": TARGET})
     stopper = threading.Thread(target=listener.stop)
@@ -481,11 +541,22 @@ def test_stop_defers_restart_until_delayed_reconnect_worker_exits(monkeypatch):
     for interface in (old_interface, new_interface):
         interface.Log = Mock()
         interface.Runtime = Mock()
-        interface.get_tabs = Mock(side_effect=AssertionError("Must not discover user tabs"))
-    browser.PyChromeDevTools.ChromeInterface.side_effect = [old_interface, new_interface]
-    monkeypatch.setattr(console.websocket, "create_connection", Mock(side_effect=create_connection))
+        interface.get_tabs = Mock(
+            side_effect=AssertionError("Must not discover user tabs")
+        )
+    browser.PyChromeDevTools.ChromeInterface.side_effect = [
+        old_interface,
+        new_interface,
+    ]
+    monkeypatch.setattr(
+        console.websocket, "create_connection", Mock(side_effect=create_connection)
+    )
     listener = console.ConsoleListener()
-    next_target = {**TARGET, "id": "next-page", "webSocketDebuggerUrl": "ws://browser:9222/devtools/page/next-page"}
+    next_target = {
+        **TARGET,
+        "id": "next-page",
+        "webSocketDebuggerUrl": "ws://browser:9222/devtools/page/next-page",
+    }
     old_thread = None
     join_old = None
     try:
@@ -495,7 +566,9 @@ def test_stop_defers_restart_until_delayed_reconnect_worker_exits(monkeypatch):
         assert reading_old.wait(2)
         disconnect_old.set()
         assert reconnect_entered.wait(2)
-        monkeypatch.setattr(old_thread, "join", Mock(side_effect=lambda timeout: join_old(0)))
+        monkeypatch.setattr(
+            old_thread, "join", Mock(side_effect=lambda timeout: join_old(0))
+        )
         listener.stop()
         assert old_thread.is_alive()
         assert listener._thread is old_thread
@@ -533,7 +606,10 @@ def test_stop_defers_restart_until_delayed_reconnect_worker_exits(monkeypatch):
     assert connections == [
         (TARGET["webSocketDebuggerUrl"], {"timeout": 5.0, "suppress_origin": True}),
         (TARGET["webSocketDebuggerUrl"], {"timeout": 5.0, "suppress_origin": True}),
-        (next_target["webSocketDebuggerUrl"], {"timeout": 5.0, "suppress_origin": True}),
+        (
+            next_target["webSocketDebuggerUrl"],
+            {"timeout": 5.0, "suppress_origin": True},
+        ),
     ]
 
 
@@ -542,7 +618,9 @@ def test_application_shutdown_cleans_browser_even_if_plugins_fail(plugin_failure
     setup = object.__new__(ApplicationSetup)
     setup.services = {"browser": Mock()}
     setup.agent_manager = None
-    setup.shutdown_plugins = AsyncMock(side_effect=RuntimeError("plugin") if plugin_failure else None)
+    setup.shutdown_plugins = AsyncMock(
+        side_effect=RuntimeError("plugin") if plugin_failure else None
+    )
     setup._close_memory_service = AsyncMock()
     setup._close_tool_result_summary_service = AsyncMock()
     setup._close_app_owned_standalone_llms = AsyncMock()
@@ -617,7 +695,12 @@ def test_list_omits_unrelated_pages(monkeypatch):
         service,
         "_discover_target_infos",
         lambda: [
-            {"targetId": TARGET["id"], "type": "page", "title": "Owned", "url": "about:blank"},
+            {
+                "targetId": TARGET["id"],
+                "type": "page",
+                "title": "Owned",
+                "url": "about:blank",
+            },
             {
                 "targetId": unrelated_id,
                 "type": "page",
@@ -651,13 +734,15 @@ def test_connect_refuses_unrelated_id_without_opening_its_websocket(monkeypatch)
     monkeypatch.setattr(
         service,
         "_discover_target_infos",
-        lambda: [{
-            "targetId": unrelated,
-            "type": "page",
-            "title": "User",
-            "url": secret_url,
-            "webSocketDebuggerUrl": "ws://user:password@browser:9222/devtools/page/user-tab",
-        }],
+        lambda: [
+            {
+                "targetId": unrelated,
+                "type": "page",
+                "title": "User",
+                "url": secret_url,
+                "webSocketDebuggerUrl": "ws://user:password@browser:9222/devtools/page/user-tab",
+            }
+        ],
     )
     before = list(console.websocket.create_connection.call_args_list)
     try:
@@ -681,7 +766,12 @@ def test_opener_chain_is_connectable_and_unlinked_page_is_not(monkeypatch):
         service,
         "_discover_target_infos",
         lambda: [
-            {"targetId": TARGET["id"], "type": "page", "title": "Owned", "url": "about:blank"},
+            {
+                "targetId": TARGET["id"],
+                "type": "page",
+                "title": "Owned",
+                "url": "about:blank",
+            },
             {
                 "targetId": child,
                 "type": "page",
@@ -711,7 +801,9 @@ def test_opener_chain_is_connectable_and_unlinked_page_is_not(monkeypatch):
         connected = service.connect_target(grandchild)
         assert connected["success"] is True
         assert service._remote_target_id == grandchild
-        opened = [item.args[0] for item in console.websocket.create_connection.call_args_list]
+        opened = [
+            item.args[0] for item in console.websocket.create_connection.call_args_list
+        ]
         assert any(grandchild in url for url in opened)
         assert all(unrelated not in url for url in opened)
         assert all("secret.example" not in url for url in opened)
@@ -809,7 +901,11 @@ def test_failed_explicit_target_does_not_clear_active_content():
         assert service._remote_target_id == "second-page"
 
         service.get_page_content = Mock(
-            return_value={"success": True, "content": "fresh-first", "url": "about:blank"}
+            return_value={
+                "success": True,
+                "content": "fresh-first",
+                "url": "about:blank",
+            }
         )
         service.capture_screenshot = Mock(return_value={"success": False})
         asyncio.run(handler(target_id=TARGET["id"]))
@@ -829,7 +925,9 @@ def test_element_uuid_from_another_target_is_not_used_implicitly():
     service._ensure_chrome_running()
     service.open_target("https://example.com", activate=True)
     try:
-        service._registry.get(TARGET["id"]).uuid_to_xpath_mapping["abc12345"] = "//owned"
+        service._registry.get(TARGET["id"]).uuid_to_xpath_mapping["abc12345"] = (
+            "//owned"
+        )
         result = service.click_element("abc12345")
         assert result["success"] is False
         assert "agentcrew-page" in result["error"]
@@ -953,8 +1051,17 @@ def test_multi_target_errors_redact_endpoint_secrets(monkeypatch):
 def test_docker_packaging_keeps_client_but_not_browser():
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text()
     for package in (
-        "chromium", "libnss3", "libatk-bridge2.0-0", "libdrm2", "libxkbcommon0",
-        "libxcomposite1", "libxdamage1", "libxrandr2", "libgbm1", "libxss1", "libasound2",
+        "chromium",
+        "libnss3",
+        "libatk-bridge2.0-0",
+        "libdrm2",
+        "libxkbcommon0",
+        "libxcomposite1",
+        "libxdamage1",
+        "libxrandr2",
+        "libgbm1",
+        "libxss1",
+        "libasound2",
     ):
         assert f"  {package} \\" not in dockerfile
     assert "CHROME_BIN" not in dockerfile
@@ -962,4 +1069,7 @@ def test_docker_packaging_keeps_client_but_not_browser():
     assert 'AGENTCREW_DOCKER="true"' in dockerfile
     for package in ("libgl1", "libglib2.0-0", "ca-certificates"):
         assert package in dockerfile
-    assert "pychromedevtools==1.0.4" in (ROOT / "docker" / "pyproject.docker.toml").read_text()
+    assert (
+        "pychromedevtools==1.0.4"
+        in (ROOT / "docker" / "pyproject.docker.toml").read_text()
+    )

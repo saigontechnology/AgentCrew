@@ -477,7 +477,10 @@ class MemoryWorker:
                     operation_data, built, memory_id, merged_document, ids_to_supersede
                 )
             if merged_document is not None:
-                context_key = (operation_data["agent_name"], operation_data["session_id"])
+                context_key = (
+                    operation_data["agent_name"],
+                    operation_data["session_id"],
+                )
                 self.current_conversation_context[context_key] = merged_document
         except Exception:
             logger.warning("Consolidation failed (non-fatal)")

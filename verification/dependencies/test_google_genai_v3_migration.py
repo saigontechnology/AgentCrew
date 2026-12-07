@@ -298,14 +298,14 @@ async def test_process_message_request_fields(monkeypatch, clients, model):
         else {"thinking_level": "LOW"}
     )
     assert body["generationConfig"]["thinkingConfig"] == expected
-    assert all(key not in body["generationConfig"] for key in ("temperature", "topP", "topK"))
+    assert all(
+        key not in body["generationConfig"] for key in ("temperature", "topP", "topK")
+    )
     assert f"/models/{model}:" in requests[0].url.path
     await service.client.aio.aclose()
 
 
-@pytest.mark.parametrize(
-    "model,dimension", [("gemini-embedding-001", 3072)]
-)
+@pytest.mark.parametrize("model,dimension", [("gemini-embedding-001", 3072)])
 def test_embedding_wire_dimensions_and_output(clients, model, dimension):
     requests, responses, _ = clients
     embedding = GoogleGenAiEmbeddingFunction(
@@ -324,7 +324,8 @@ def test_embedding_wire_dimensions_and_output(clients, model, dimension):
     )
     assert output[0][0] == np.float32(0.25)
     assert embedding.get_config() == {
-        "model_name": "gemini-embedding-001", "task_type": "RETRIEVAL_DOCUMENT",
+        "model_name": "gemini-embedding-001",
+        "task_type": "RETRIEVAL_DOCUMENT",
         "api_key_env_var": "CHROMA_GOOGLE_GENAI_API_KEY",
     }
     assert len(requests) == 2
@@ -368,9 +369,7 @@ def test_legacy_embedding_retirement_is_explicit(clients, model, task_type):
     embedding = GoogleGenAiEmbeddingFunction(
         api_key="offline-google-key", model_name=model, task_type=task_type
     )
-    with pytest.raises(
-        ValueError, match="retired on 2025-10-30.*re-embed"
-    ):
+    with pytest.raises(ValueError, match="retired on 2025-10-30.*re-embed"):
         embedding(["document"])
     assert requests == []
     assert embedding.model_name == model
@@ -426,28 +425,50 @@ async def test_stream_adapter_transport_failure_and_normal_exhaustion():
         await anext(native_service.GoogleStreamAdapter(broken()))
 
 
-
 @pytest.mark.parametrize(
     "source_format,mode,declared_mime",
-    [("PNG", "RGB", "image/png"), ("JPEG", "RGB", "image/jpeg"),
-     ("PNG", "RGBA", "image/png"), ("PNG", "RGBA", None),
-     ("WEBP", "RGBA", "image/webp")],
+    [
+        ("PNG", "RGB", "image/png"),
+        ("JPEG", "RGB", "image/jpeg"),
+        ("PNG", "RGBA", "image/png"),
+        ("PNG", "RGBA", None),
+        ("WEBP", "RGBA", "image/webp"),
+    ],
 )
 @pytest.mark.asyncio
-async def test_image_production_webp(clients, tmp_path, source_format, mode, declared_mime):
+async def test_image_production_webp(
+    clients, tmp_path, source_format, mode, declared_mime
+):
     requests, responses, _ = clients
     provider = GeminiImageProvider()
-    image = Image.new(mode, (9, 7), (10, 20, 30, 64) if mode == "RGBA" else (10, 20, 30))
+    image = Image.new(
+        mode, (9, 7), (10, 20, 30, 64) if mode == "RGBA" else (10, 20, 30)
+    )
     source = BytesIO()
-    image.save(source, format=source_format, **({"lossless": True} if source_format == "WEBP" else {}))
+    image.save(
+        source,
+        format=source_format,
+        **({"lossless": True} if source_format == "WEBP" else {}),
+    )
     reference = tmp_path / "reference.png"
     Image.new("RGB", (2, 2)).save(reference)
     inline = {"data": base64.b64encode(source.getvalue()).decode()}
     if declared_mime:
         inline["mimeType"] = declared_mime
-    responses.append(httpx2.Response(200, json={"candidates": [{"content": {
-        "parts": [{"text": "Generated"}, {"inlineData": inline}]
-    }}]}))
+    responses.append(
+        httpx2.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [{"text": "Generated"}, {"inlineData": inline}]
+                        }
+                    }
+                ]
+            },
+        )
+    )
     result = await provider.generate("Draw", reference_images=[str(reference)])
     assert result.mime_type == "image/webp"
     assert result.provider == "gemini"
@@ -472,11 +493,34 @@ async def test_image_rejects_mismatched_mime_or_invalid_bytes(clients, invalid):
     provider = GeminiImageProvider()
     source = BytesIO()
     Image.new("RGB", (2, 2)).save(source, format="PNG")
-    responses.append(httpx2.Response(200, json={"candidates": [{"content": {"parts": [{
-        "inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(
-            b"not an image" if invalid else source.getvalue()).decode()}
-    }]}}]}))
-    with pytest.raises(ValueError, match="invalid image bytes" if invalid else "MIME mismatch"):
+    responses.append(
+        httpx2.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "image/jpeg",
+                                        "data": base64.b64encode(
+                                            b"not an image"
+                                            if invalid
+                                            else source.getvalue()
+                                        ).decode(),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+    )
+    with pytest.raises(
+        ValueError, match="invalid image bytes" if invalid else "MIME mismatch"
+    ):
         await provider.generate("Draw")
     assert len(requests) == 1
     await provider._client.aio.aclose()
@@ -484,18 +528,36 @@ async def test_image_rejects_mismatched_mime_or_invalid_bytes(clients, invalid):
 
 @pytest.mark.parametrize("with_ids", [True, False])
 @pytest.mark.asyncio
-async def test_signed_parallel_tools_through_actual_message_builders(monkeypatch, clients, with_ids):
+async def test_signed_parallel_tools_through_actual_message_builders(
+    monkeypatch, clients, with_ids
+):
     requests, responses, _ = clients
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
     configure_native(monkeypatch, service)
     signature = base64.b64encode(b"original-signature\x00\xff").decode()
-    parts = [{"text": "Looking up"},
-             {"functionCall": {"name": "lookup", "args": {"key": "A"}}, "thoughtSignature": signature},
-             {"functionCall": {"name": "lookup", "args": {"key": "B"}}}]
+    parts = [
+        {"text": "Looking up"},
+        {
+            "functionCall": {"name": "lookup", "args": {"key": "A"}},
+            "thoughtSignature": signature,
+        },
+        {"functionCall": {"name": "lookup", "args": {"key": "B"}}},
+    ]
     if with_ids:
         parts[1]["functionCall"]["id"] = "call-A"
         parts[2]["functionCall"]["id"] = "call-B"
-    responses.append(sse({"candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}]}))
+    responses.append(
+        sse(
+            {
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": parts},
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        )
+    )
     agent = LocalAgent("Offline", "Offline checks", service, {}, [])
     agent.pre_process_message = AsyncMock(side_effect=lambda messages: messages)
     stream = agent.process_messages([{"role": "user", "content": "Look up both"}])
@@ -504,18 +566,46 @@ async def test_signed_parallel_tools_through_actual_message_builders(monkeypatch
     assert len(tool_uses) == 2
     assert tool_uses[0]["id"] != tool_uses[1]["id"]
     assistant = stream.format_assistant_message(received[-1][0], tool_uses=tool_uses)
-    history = [{"role": "user", "content": "Look up both"}, assistant,
-               agent.format_message(MessageType.ToolResult, {"tool_use": tool_uses[0], "tool_result": {"value": 42}}),
-               agent.format_message(MessageType.ToolResult, {"tool_use": tool_uses[1], "tool_result": "failed locally", "is_error": True})]
+    history = [
+        {"role": "user", "content": "Look up both"},
+        assistant,
+        agent.format_message(
+            MessageType.ToolResult,
+            {"tool_use": tool_uses[0], "tool_result": {"value": 42}},
+        ),
+        agent.format_message(
+            MessageType.ToolResult,
+            {
+                "tool_use": tool_uses[1],
+                "tool_result": "failed locally",
+                "is_error": True,
+            },
+        ),
+    ]
     history = json.loads(json.dumps(history))
-    responses.append(sse({"candidates": [{"content": {"parts": [{"text": "Done"}]}, "finishReason": "STOP"}]}))
+    responses.append(
+        sse(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "Done"}]}, "finishReason": "STOP"}
+                ]
+            }
+        )
+    )
     second = agent.process_messages(history)
     assert len([chunk async for chunk in second]) == 1
     body = json.loads(requests[1].content)
     assert body["contents"][1] == {"role": "model", "parts": parts}
     results = body["contents"][2]["parts"]
-    expected = [{"functionResponse": {"name": "lookup", "response": {"output": {"value": 42}}}},
-                {"functionResponse": {"name": "lookup", "response": {"error": "ERROR: failed locally"}}}]
+    expected = [
+        {"functionResponse": {"name": "lookup", "response": {"output": {"value": 42}}}},
+        {
+            "functionResponse": {
+                "name": "lookup",
+                "response": {"error": "ERROR: failed locally"},
+            }
+        },
+    ]
     if with_ids:
         expected[0]["functionResponse"]["id"] = "call-A"
         expected[1]["functionResponse"]["id"] = "call-B"
@@ -528,24 +618,41 @@ async def test_unsigned_current_tool_history_is_actionable(monkeypatch, clients)
     requests, _, _ = clients
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
     configure_native(monkeypatch, service)
-    with pytest.raises(ValueError, match="Start a new conversation or restore signed Google history"):
-        await service.stream_assistant_response([
-            {"role": "user", "content": "Resume"},
-            {"role": "assistant", "content": "", "tool_calls": [{"id": "old", "name": "lookup", "arguments": {}}]},
-            {"role": "tool", "tool_call_id": "old", "content": "old result"},
-        ])
+    with pytest.raises(
+        ValueError, match="Start a new conversation or restore signed Google history"
+    ):
+        await service.stream_assistant_response(
+            [
+                {"role": "user", "content": "Resume"},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"id": "old", "name": "lookup", "arguments": {}}],
+                },
+                {"role": "tool", "tool_call_id": "old", "content": "old result"},
+            ]
+        )
     assert requests == []
     await service.client.aio.aclose()
 
 
-@pytest.mark.parametrize("model,minimum", [
-    ("gemini-3.6-flash", "MINIMAL"), ("gemini-3.5-flash-lite", "MINIMAL"),
-    ("gemini-3.8-flash", "LOW"), ("gemini-4-carbon", "LOW"),
-    ("gemini-4-argon", "LOW"), ("gemini-4-hydrogen", "LOW"),
-    ("gemini-4-neon", "LOW"), ("gemma-4-31b-it", "MINIMAL"),
-])
+@pytest.mark.parametrize(
+    "model,minimum",
+    [
+        ("gemini-3.6-flash", "MINIMAL"),
+        ("gemini-3.5-flash-lite", "MINIMAL"),
+        ("gemini-3.8-flash", "LOW"),
+        ("gemini-4-carbon", "LOW"),
+        ("gemini-4-argon", "LOW"),
+        ("gemini-4-hydrogen", "LOW"),
+        ("gemini-4-neon", "LOW"),
+        ("gemma-4-31b-it", "MINIMAL"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_thinking_levels_and_sampling_overrides(monkeypatch, clients, model, minimum):
+async def test_thinking_levels_and_sampling_overrides(
+    monkeypatch, clients, model, minimum
+):
     requests, responses, _ = clients
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
     configure_native(monkeypatch, service)
@@ -553,16 +660,41 @@ async def test_thinking_levels_and_sampling_overrides(monkeypatch, clients, mode
     assert service.set_think("0") is False
     assert service.thinking_enabled is True
     assert service.reasoning_effort == minimum
-    if model in {"gemini-3.8-flash", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"}:
+    if model in {
+        "gemini-3.8-flash",
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+    }:
         with pytest.raises(ValueError, match="Unsupported thinking level"):
             service.set_think("minimal")
     if model.startswith("gemma"):
         with pytest.raises(ValueError, match="Unsupported thinking level"):
             service.set_think("low")
-    monkeypatch.setattr(native_service.ModelRegistry, "get_model_sample_params", lambda _: SimpleNamespace(
-        temperature=0.7, top_p=0.8, top_k=12, frequency_penalty=None, presence_penalty=None))
-    responses.append(sse({"candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}]}))
-    result = await service.stream_assistant_response([{"role": "user", "content": "Hi"}])
+    monkeypatch.setattr(
+        native_service.ModelRegistry,
+        "get_model_sample_params",
+        lambda _: SimpleNamespace(
+            temperature=0.7,
+            top_p=0.8,
+            top_k=12,
+            frequency_penalty=None,
+            presence_penalty=None,
+        ),
+    )
+    responses.append(
+        sse(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}
+                ]
+            }
+        )
+    )
+    result = await service.stream_assistant_response(
+        [{"role": "user", "content": "Hi"}]
+    )
     assert len([chunk async for chunk in result]) == 1
     config = json.loads(requests[0].content)["generationConfig"]
     assert config["thinkingConfig"]["thinking_level"] == minimum
@@ -571,13 +703,25 @@ async def test_thinking_levels_and_sampling_overrides(monkeypatch, clients, mode
     await service.client.aio.aclose()
 
 
-@pytest.mark.parametrize("model", ["gemini-2.5-flash", "custom-experimental", "gemma-4-31b-it"])
+@pytest.mark.parametrize(
+    "model", ["gemini-2.5-flash", "custom-experimental", "gemma-4-31b-it"]
+)
 @pytest.mark.asyncio
-async def test_process_message_preserves_other_model_sampling(monkeypatch, clients, model):
+async def test_process_message_preserves_other_model_sampling(
+    monkeypatch, clients, model
+):
     requests, responses, _ = clients
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
     monkeypatch.setattr(service, "calculate_cost", lambda *_: 0)
-    responses.append(sse({"candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}]}))
+    responses.append(
+        sse(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}
+                ]
+            }
+        )
+    )
     assert await service.process_message("Hi", temperature=0.2, model_id=model) == "OK"
     assert json.loads(requests[0].content)["generationConfig"]["temperature"] == 0.2
     await service.client.aio.aclose()
@@ -585,14 +729,18 @@ async def test_process_message_preserves_other_model_sampling(monkeypatch, clien
 
 def test_embedding_2_task_type_no_fallback(clients):
     requests, _, _ = clients
-    embedding = GoogleGenAiEmbeddingFunction(api_key="offline-google-key", model_name="gemini-embedding-2")
+    embedding = GoogleGenAiEmbeddingFunction(
+        api_key="offline-google-key", model_name="gemini-embedding-2"
+    )
     with pytest.raises(ValueError, match="does not support task_type.*No fallback"):
         embedding(["document"])
     assert requests == []
 
 
 @pytest.mark.asyncio
-async def test_sequential_signed_steps_empty_text_signature_and_state_isolation(monkeypatch, clients):
+async def test_sequential_signed_steps_empty_text_signature_and_state_isolation(
+    monkeypatch, clients
+):
     requests, responses, _ = clients
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
     configure_native(monkeypatch, service)
@@ -602,33 +750,81 @@ async def test_sequential_signed_steps_empty_text_signature_and_state_isolation(
     originals = []
     for step in (1, 2):
         signature = base64.b64encode(f"step-{step}".encode()).decode()
-        parts = [{"functionCall": {"name": "lookup", "id": f"call-{step}", "args": {"step": step}},
-                  "thoughtSignature": signature}]
+        parts = [
+            {
+                "functionCall": {
+                    "name": "lookup",
+                    "id": f"call-{step}",
+                    "args": {"step": step},
+                },
+                "thoughtSignature": signature,
+            }
+        ]
         originals.append(parts)
-        responses.append(sse({"candidates": [{"content": {"parts": parts}, "finishReason": "STOP"}]}))
+        responses.append(
+            sse({"candidates": [{"content": {"parts": parts}, "finishReason": "STOP"}]})
+        )
         stream = agent.process_messages(history)
         received = [item async for item in stream]
-        history.append(stream.format_assistant_message(received[-1][0], tool_uses=agent.tool_uses))
-        history.append(agent.format_message(MessageType.ToolResult, {
-            "tool_use": agent.tool_uses[0], "tool_result": f"result-{step}"}))
+        history.append(
+            stream.format_assistant_message(received[-1][0], tool_uses=agent.tool_uses)
+        )
+        history.append(
+            agent.format_message(
+                MessageType.ToolResult,
+                {"tool_use": agent.tool_uses[0], "tool_result": f"result-{step}"},
+            )
+        )
         history = json.loads(json.dumps(history))
-    final_parts = [{"text": "Done"}, {"text": "", "thoughtSignature": base64.b64encode(b"final").decode()}]
-    responses.append(sse(*[
-        {"candidates": [{"content": {"parts": [part]}, **({"finishReason": "STOP"} if i else {})}]}
-        for i, part in enumerate(final_parts)
-    ]))
+    final_parts = [
+        {"text": "Done"},
+        {"text": "", "thoughtSignature": base64.b64encode(b"final").decode()},
+    ]
+    responses.append(
+        sse(
+            *[
+                {
+                    "candidates": [
+                        {
+                            "content": {"parts": [part]},
+                            **({"finishReason": "STOP"} if i else {}),
+                        }
+                    ]
+                }
+                for i, part in enumerate(final_parts)
+            ]
+        )
+    )
     final = agent.process_messages(history)
     text = [item async for item in final][-1][0]
     history.append(final.format_assistant_message(text))
     third = json.loads(requests[2].content)["contents"]
     assert third[1]["parts"] == originals[0]
     assert third[3]["parts"] == originals[1]
-    responses.append(sse({"candidates": [{"content": {"parts": [{"text": "Continued"}]}, "finishReason": "STOP"}]}))
-    continuation = agent.process_messages(json.loads(json.dumps(history)) + [{"role": "user", "content": "Continue"}])
+    responses.append(
+        sse(
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": [{"text": "Continued"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            }
+        )
+    )
+    continuation = agent.process_messages(
+        json.loads(json.dumps(history)) + [{"role": "user", "content": "Continue"}]
+    )
     assert len([item async for item in continuation]) == 1
     assert json.loads(requests[3].content)["contents"][5]["parts"] == final_parts
-    first_state, second_state = service.create_stream_state(), service.create_stream_state()
-    chunk = types.GenerateContentResponse.model_validate({"candidates": [{"content": {"parts": originals[0]}}]})
+    first_state, second_state = (
+        service.create_stream_state(),
+        service.create_stream_state(),
+    )
+    chunk = types.GenerateContentResponse.model_validate(
+        {"candidates": [{"content": {"parts": originals[0]}}]}
+    )
     service.process_stream_chunk(chunk, "", [], first_state)
     assert second_state["google_genai"]["parts"] == []
     saved = {"role": "assistant", "content": ""}
@@ -643,15 +839,37 @@ def test_google_metadata_does_not_change_other_provider_state():
     attach_stream_metadata(message, None)
     attach_stream_metadata(message, {"unrelated": True})
     assert message == {"role": "assistant", "content": "unchanged"}
-    attach_stream_metadata(message, {"provider": "openai", "model": "existing", "reasoning_items": [{"type": "reasoning", "id": "existing"}]})
-    assert message["_metadata"]["provider_state"] == {"openai_responses": {
-        "provider": "openai", "model": "existing", "output_items": [{"type": "reasoning", "id": "existing"}]}}
+    attach_stream_metadata(
+        message,
+        {
+            "provider": "openai",
+            "model": "existing",
+            "reasoning_items": [{"type": "reasoning", "id": "existing"}],
+        },
+    )
+    assert message["_metadata"]["provider_state"] == {
+        "openai_responses": {
+            "provider": "openai",
+            "model": "existing",
+            "output_items": [{"type": "reasoning", "id": "existing"}],
+        }
+    }
 
 
-def test_older_unsigned_history_and_shrunk_metadata_are_not_resurrected(monkeypatch, clients):
+def test_older_unsigned_history_and_shrunk_metadata_are_not_resurrected(
+    monkeypatch, clients
+):
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
-    old = {"role": "assistant", "content": "Earlier", "tool_calls": [{"id": "old", "name": "lookup", "arguments": {}}]}
-    history = [old, {"role": "tool", "tool_call_id": "old", "content": "old output"}, {"role": "user", "content": "New turn"}]
+    old = {
+        "role": "assistant",
+        "content": "Earlier",
+        "tool_calls": [{"id": "old", "name": "lookup", "arguments": {}}],
+    }
+    history = [
+        old,
+        {"role": "tool", "tool_call_id": "old", "content": "old output"},
+        {"role": "user", "content": "New turn"},
+    ]
     warnings = []
     monkeypatch.setattr(native_service.logger, "warning", warnings.append)
     converted = service._convert_internal_format(history)
@@ -659,7 +877,17 @@ def test_older_unsigned_history_and_shrunk_metadata_are_not_resurrected(monkeypa
     assert converted[0].parts[-1].function_call.id == "old"
     assert converted[1].parts[0].function_response.id == "old"
     old.pop("tool_calls")
-    attach_stream_metadata(old, {"google_genai": {"model": service.model, "parts": [{"function_call": {"id": "old", "name": "lookup", "args": {}}}]}})
+    attach_stream_metadata(
+        old,
+        {
+            "google_genai": {
+                "model": service.model,
+                "parts": [
+                    {"function_call": {"id": "old", "name": "lookup", "args": {}}}
+                ],
+            }
+        },
+    )
     converted = service._convert_internal_format([old, history[-1]])
     assert all(not part.function_call for part in converted[0].parts)
 
@@ -672,10 +900,29 @@ async def test_stream_preserves_older_and_unknown_sampling(monkeypatch, clients,
     configure_native(monkeypatch, service)
     service.model = model
     service.thinking_enabled = False
-    monkeypatch.setattr(native_service.ModelRegistry, "get_model_sample_params", lambda _: SimpleNamespace(
-        temperature=0.7, top_p=0.8, top_k=12, frequency_penalty=None, presence_penalty=None))
-    responses.append(sse({"candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}]}))
-    stream = await service.stream_assistant_response([{"role": "user", "content": "Hi"}])
+    monkeypatch.setattr(
+        native_service.ModelRegistry,
+        "get_model_sample_params",
+        lambda _: SimpleNamespace(
+            temperature=0.7,
+            top_p=0.8,
+            top_k=12,
+            frequency_penalty=None,
+            presence_penalty=None,
+        ),
+    )
+    responses.append(
+        sse(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}
+                ]
+            }
+        )
+    )
+    stream = await service.stream_assistant_response(
+        [{"role": "user", "content": "Hi"}]
+    )
     assert len([chunk async for chunk in stream]) == 1
     config = json.loads(requests[0].content)["generationConfig"]
     assert (config["temperature"], config["topP"], config["topK"]) == (0.7, 0.8, 12)
@@ -703,20 +950,42 @@ async def test_hook_selected_models_remain_bound_during_interleaved_signed_strea
     service = native_service.GoogleAINativeService(api_key="offline-google-key")
     configure_native(monkeypatch, service)
     selected = {"A": "gemini-4-carbon", "B": "gemini-4-neon"}
-    request_hooks(lambda ctx: {**ctx, "model_id": selected[ctx["messages"][0]["content"]]})
+    request_hooks(
+        lambda ctx: {**ctx, "model_id": selected[ctx["messages"][0]["content"]]}
+    )
     agent = LocalAgent("Offline", "Offline", service, {}, [])
     agent.pre_process_message = AsyncMock(side_effect=lambda messages: messages)
     streams, calls, original_parts = {}, {}, {}
     for label, model in selected.items():
-        parts = [{"text": f"answer-{label}"}, {
-            "functionCall": {"name": "lookup", "id": f"call-{label}", "args": {"key": label}},
-            "thoughtSignature": base64.b64encode(f"signature-{label}".encode()).decode(),
-        }]
+        parts = [
+            {"text": f"answer-{label}"},
+            {
+                "functionCall": {
+                    "name": "lookup",
+                    "id": f"call-{label}",
+                    "args": {"key": label},
+                },
+                "thoughtSignature": base64.b64encode(
+                    f"signature-{label}".encode()
+                ).decode(),
+            },
+        ]
         original_parts[label] = parts
-        responses.append(sse(*[
-            {"candidates": [{"content": {"parts": [part]}, **({"finishReason": "STOP"} if i else {})}]}
-            for i, part in enumerate(parts)
-        ]))
+        responses.append(
+            sse(
+                *[
+                    {
+                        "candidates": [
+                            {
+                                "content": {"parts": [part]},
+                                **({"finishReason": "STOP"} if i else {}),
+                            }
+                        ]
+                    }
+                    for i, part in enumerate(parts)
+                ]
+            )
+        )
         streams[label] = agent.process_messages(
             [{"role": "user", "content": label}],
             callback=lambda tools, usage, label=label: calls.update({label: tools}),
@@ -730,19 +999,47 @@ async def test_hook_selected_models_remain_bound_during_interleaved_signed_strea
     histories = {}
     for label, model in selected.items():
         assert len([item async for item in streams[label]]) == 1
-        assistant = streams[label].format_assistant_message(f"answer-{label}", tool_uses=calls[label])
+        assistant = streams[label].format_assistant_message(
+            f"answer-{label}", tool_uses=calls[label]
+        )
         state = assistant["_metadata"]["provider_state"]["google_genai"]
         assert state["model"] == model
-        assert [part.get("text") for part in state["parts"] if "text" in part] == [f"answer-{label}"]
-        histories[label] = json.loads(json.dumps([
-            {"role": "user", "content": label}, assistant,
-            agent.format_message(MessageType.ToolResult, {"tool_use": calls[label][0], "tool_result": "OK"}),
-        ]))
+        assert [part.get("text") for part in state["parts"] if "text" in part] == [
+            f"answer-{label}"
+        ]
+        histories[label] = json.loads(
+            json.dumps(
+                [
+                    {"role": "user", "content": label},
+                    assistant,
+                    agent.format_message(
+                        MessageType.ToolResult,
+                        {"tool_use": calls[label][0], "tool_result": "OK"},
+                    ),
+                ]
+            )
+        )
     for label, model in selected.items():
-        responses.append(sse({"candidates": [{"content": {"parts": [{"text": "Done"}]}, "finishReason": "STOP"}]}))
-        assert len([item async for item in agent.process_messages(histories[label])]) == 1
+        responses.append(
+            sse(
+                {
+                    "candidates": [
+                        {
+                            "content": {"parts": [{"text": "Done"}]},
+                            "finishReason": "STOP",
+                        }
+                    ]
+                }
+            )
+        )
+        assert (
+            len([item async for item in agent.process_messages(histories[label])]) == 1
+        )
         assert f"/models/{model}:" in requests[-1].url.path
-        assert json.loads(requests[-1].content)["contents"][1]["parts"] == original_parts[label]
+        assert (
+            json.loads(requests[-1].content)["contents"][1]["parts"]
+            == original_parts[label]
+        )
     streams["A"]._stream_state["google_genai"]["parts"].clear()
     assert histories["A"][1]["_metadata"]["provider_state"]["google_genai"]["parts"]
     assert streams["B"]._stream_state["google_genai"]["parts"]
@@ -751,7 +1048,9 @@ async def test_hook_selected_models_remain_bound_during_interleaved_signed_strea
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["responses", "stateless"])
-async def test_shared_post_hook_state_binding_preserves_other_providers(request_hooks, provider):
+async def test_shared_post_hook_state_binding_preserves_other_providers(
+    request_hooks, provider
+):
     from AgentCrew.modules.llm.token_usage import TokenUsage
     from AgentCrew.modules.openai.response_service import OpenAIResponseService
 
@@ -759,14 +1058,23 @@ async def test_shared_post_hook_state_binding_preserves_other_providers(request_
     if provider == "responses":
         service = object.__new__(OpenAIResponseService)
         service._provider_name = "openai"
-        item = SimpleNamespace(type="reasoning", id="opaque-item", encrypted_content="opaque-test-payload", model_dump=lambda **_: {
-            "type": "reasoning", "id": "opaque-item", "encrypted_content": "opaque-test-payload",
-        })
+        item = SimpleNamespace(
+            type="reasoning",
+            id="opaque-item",
+            encrypted_content="opaque-test-payload",
+            model_dump=lambda **_: {
+                "type": "reasoning",
+                "id": "opaque-item",
+                "encrypted_content": "opaque-test-payload",
+            },
+        )
         event = SimpleNamespace(type="response.output_item.done", item=item)
     else:
         service = SimpleNamespace(_provider_name="stateless")
         event = "answer"
-        service.process_stream_chunk = Mock(return_value=("answer", [], TokenUsage(), "answer", None))
+        service.process_stream_chunk = Mock(
+            return_value=("answer", [], TokenUsage(), "answer", None)
+        )
     service.model = "original"
     request_models = []
 
@@ -798,7 +1106,15 @@ async def test_shared_post_hook_state_binding_preserves_other_providers(request_
         assert len(service.process_stream_chunk.call_args.args) == 3
 
 
-@pytest.mark.parametrize("namespaces", [("google_genai",), ("openai_responses",), ("google_genai", "openai_responses"), ()])
+@pytest.mark.parametrize(
+    "namespaces",
+    [
+        ("google_genai",),
+        ("openai_responses",),
+        ("google_genai", "openai_responses"),
+        (),
+    ],
+)
 def test_debug_copy_redacts_captured_parts_without_mutating_replay(namespaces):
     from AgentCrew.modules.agents.message_metadata import (
         redact_message_for_debug,
@@ -806,19 +1122,41 @@ def test_debug_copy_redacts_captured_parts_without_mutating_replay(namespaces):
     )
 
     google_parts = [
-        {"thought": True, "text": "private-thought", "thought_signature": "private-signature"},
-        {"function_call": {"name": "private-tool", "args": {"key": "private-argument"}}},
+        {
+            "thought": True,
+            "text": "private-thought",
+            "thought_signature": "private-signature",
+        },
+        {
+            "function_call": {
+                "name": "private-tool",
+                "args": {"key": "private-argument"},
+            }
+        },
         {"inline_data": {"mime_type": "image/png", "data": "private-inline-bytes"}},
     ]
     providers = {
         "google_genai": {"model": "gemini-4-carbon", "parts": google_parts},
-        "openai_responses": {"provider": "openai", "model": "model", "output_items": [
-            {"type": "reasoning", "id": "rs1", "encrypted_content": "private-encrypted"},
-        ]},
+        "openai_responses": {
+            "provider": "openai",
+            "model": "model",
+            "output_items": [
+                {
+                    "type": "reasoning",
+                    "id": "rs1",
+                    "encrypted_content": "private-encrypted",
+                },
+            ],
+        },
     }
-    message = {"role": "assistant", "content": "canonical visible content", "_metadata": {
-        "version": 1, "provider_state": {name: providers[name] for name in namespaces},
-    }}
+    message = {
+        "role": "assistant",
+        "content": "canonical visible content",
+        "_metadata": {
+            "version": 1,
+            "provider_state": {name: providers[name] for name in namespaces},
+        },
+    }
     before = json.dumps(message)
     redacted = redact_message_for_debug(message)
     diagnostics = safe_reasoning_diagnostics(message)
@@ -827,13 +1165,31 @@ def test_debug_copy_redacts_captured_parts_without_mutating_replay(namespaces):
     assert "private-" not in json.dumps(diagnostics)
     assert redacted["content"] == message["content"]
     if "google_genai" in namespaces:
-        assert redacted["_metadata"]["provider_state"]["google_genai"]["parts"] == "<redacted>"
-        assert message["_metadata"]["provider_state"]["google_genai"]["parts"] == google_parts
+        assert (
+            redacted["_metadata"]["provider_state"]["google_genai"]["parts"]
+            == "<redacted>"
+        )
+        assert (
+            message["_metadata"]["provider_state"]["google_genai"]["parts"]
+            == google_parts
+        )
     redacted["_metadata"]["provider_state"].clear()
     assert json.dumps(message) == before
 
 
-@pytest.mark.parametrize("size", [(0, 1), (1, 0), (-1, 1), (1, -1), (8193, 1), (1, 8193), (4096, 4097), (8192, 2049)])
+@pytest.mark.parametrize(
+    "size",
+    [
+        (0, 1),
+        (1, 0),
+        (-1, 1),
+        (1, -1),
+        (8193, 1),
+        (1, 8193),
+        (4096, 4097),
+        (8192, 2049),
+    ],
+)
 def test_image_budget_rejects_dimensions_before_load_or_encode(monkeypatch, size):
     from AgentCrew.modules.image_generation.providers import gemini_provider
 
@@ -875,7 +1231,9 @@ def test_image_compressed_budget_checked_before_open(monkeypatch, excess):
     monkeypatch.setattr(Image, "open", opened)
     assert gemini_provider.MAX_IMAGE_COMPRESSED_BYTES == 32 * 1024 * 1024
     data = b"x" * (gemini_provider.MAX_IMAGE_COMPRESSED_BYTES + excess)
-    with pytest.raises(ValueError, match="compressed byte budget" if excess else "open reached"):
+    with pytest.raises(
+        ValueError, match="compressed byte budget" if excess else "open reached"
+    ):
         gemini_provider._encode_webp(data, "image/png")
     assert opened.call_count == (0 if excess else 1)
 
@@ -893,8 +1251,12 @@ def test_image_rejects_unexpected_decoders_before_load(monkeypatch, source_forma
     load.assert_not_called()
 
 
-@pytest.mark.parametrize("data,mime", [(b"invalid", None), (b"", None), (None, "untrusted-mime\nsecret")])
-def test_image_validation_messages_do_not_include_untrusted_mime(monkeypatch, data, mime):
+@pytest.mark.parametrize(
+    "data,mime", [(b"invalid", None), (b"", None), (None, "untrusted-mime\nsecret")]
+)
+def test_image_validation_messages_do_not_include_untrusted_mime(
+    monkeypatch, data, mime
+):
     from AgentCrew.modules.image_generation.providers import gemini_provider
 
     if data is None:
@@ -905,7 +1267,10 @@ def test_image_validation_messages_do_not_include_untrusted_mime(monkeypatch, da
     monkeypatch.setattr(Image.Image, "load", load)
     with pytest.raises(ValueError) as error:
         gemini_provider._encode_webp(data, mime)
-    assert str(error.value) in ("Gemini returned invalid image bytes", "Gemini image MIME mismatch")
+    assert str(error.value) in (
+        "Gemini returned invalid image bytes",
+        "Gemini image MIME mismatch",
+    )
     assert "untrusted" not in str(error.value) and "secret" not in str(error.value)
     load.assert_not_called()
 
@@ -919,7 +1284,11 @@ def test_real_png_headers_exceeding_budget_never_load(monkeypatch, size):
 
     def chunk(kind, data):
         payload = kind + data
-        return struct.pack(">I", len(data)) + payload + struct.pack(">I", zlib.crc32(payload))
+        return (
+            struct.pack(">I", len(data))
+            + payload
+            + struct.pack(">I", zlib.crc32(payload))
+        )
 
     header = struct.pack(">IIBBBBB", *size, 8, 2, 0, 0, 0)
     data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", b"")
@@ -932,20 +1301,31 @@ def test_real_png_headers_exceeding_budget_never_load(monkeypatch, size):
 
 def webp_header(chunk, width, height):
     if chunk == b"VP8 ":
-        payload = b"\x10\x00\x00\x9d\x01\x2a" + width.to_bytes(2, "little") + height.to_bytes(2, "little")
+        payload = (
+            b"\x10\x00\x00\x9d\x01\x2a"
+            + width.to_bytes(2, "little")
+            + height.to_bytes(2, "little")
+        )
     elif chunk == b"VP8L":
         bits = (width - 1) | ((height - 1) << 14)
         payload = b"\x2f" + bits.to_bytes(4, "little")
     else:
         assert chunk == b"VP8X"
-        payload = b"\x00" * 4 + (width - 1).to_bytes(3, "little") + (height - 1).to_bytes(3, "little")
+        payload = (
+            b"\x00" * 4
+            + (width - 1).to_bytes(3, "little")
+            + (height - 1).to_bytes(3, "little")
+        )
     body = b"WEBP" + chunk + len(payload).to_bytes(4, "little") + payload
     body += b"\x00" * (len(payload) % 2)
     return b"RIFF" + len(body).to_bytes(4, "little") + body
 
 
 @pytest.mark.parametrize("chunk", [b"VP8 ", b"VP8L", b"VP8X"])
-@pytest.mark.parametrize("size", [(8193, 1), (1, 8193), (4096, 4097), (4097, 4096), (8192, 2049), (2049, 8192)])
+@pytest.mark.parametrize(
+    "size",
+    [(8193, 1), (1, 8193), (4096, 4097), (4097, 4096), (8192, 2049), (2049, 8192)],
+)
 def test_real_webp_headers_rejected_before_decoder_allocation(monkeypatch, chunk, size):
     from PIL import WebPImagePlugin
 
@@ -959,7 +1339,9 @@ def test_real_webp_headers_rejected_before_decoder_allocation(monkeypatch, chunk
 
 
 @pytest.mark.parametrize("chunk", [b"VP8 ", b"VP8L", b"VP8X"])
-@pytest.mark.parametrize("size", [(8192, 1), (1, 8192), (8192, 2048), (2048, 8192), (4096, 4096)])
+@pytest.mark.parametrize(
+    "size", [(8192, 1), (1, 8192), (8192, 2048), (2048, 8192), (4096, 4096)]
+)
 def test_real_webp_headers_allow_exact_budgets_before_open(monkeypatch, chunk, size):
     from AgentCrew.modules.image_generation.providers import gemini_provider
 
@@ -970,15 +1352,18 @@ def test_real_webp_headers_allow_exact_budgets_before_open(monkeypatch, chunk, s
     opened.assert_called_once()
 
 
-@pytest.mark.parametrize("data", [
-    webp_header(b"VP8 ", 1, 1)[:29],
-    webp_header(b"VP8L", 1, 1)[:24],
-    webp_header(b"VP8X", 1, 1)[:29],
-    b"RIFF\x04\x00\x00\x00WEBP",
-    webp_header(b"VP8 ", 1, 1)[:23] + b"bad" + b"\x01\x00\x01\x00",
-    webp_header(b"VP8L", 1, 1)[:20] + b"\x00" * 6,
-    b"RIFF\x16\x00\x00\x00WEBP????" + b"\x00" * 14,
-])
+@pytest.mark.parametrize(
+    "data",
+    [
+        webp_header(b"VP8 ", 1, 1)[:29],
+        webp_header(b"VP8L", 1, 1)[:24],
+        webp_header(b"VP8X", 1, 1)[:29],
+        b"RIFF\x04\x00\x00\x00WEBP",
+        webp_header(b"VP8 ", 1, 1)[:23] + b"bad" + b"\x01\x00\x01\x00",
+        webp_header(b"VP8L", 1, 1)[:20] + b"\x00" * 6,
+        b"RIFF\x16\x00\x00\x00WEBP????" + b"\x00" * 14,
+    ],
+)
 def test_real_webp_invalid_headers_fail_closed_before_open(monkeypatch, data):
     from AgentCrew.modules.image_generation.providers import gemini_provider
 
@@ -998,7 +1383,11 @@ def test_webp_header_helper_unavailable_or_parse_none_fails_closed(monkeypatch, 
     if helper == "missing":
         monkeypatch.delattr(WebPImagePlugin, "_get_size")
     else:
-        monkeypatch.setattr(WebPImagePlugin, "_get_size", None if helper == "none" else Mock(return_value=None))
+        monkeypatch.setattr(
+            WebPImagePlugin,
+            "_get_size",
+            None if helper == "none" else Mock(return_value=None),
+        )
     opened = Mock(side_effect=AssertionError("Image.open entered"))
     monkeypatch.setattr(Image, "open", opened)
     with pytest.raises(ValueError, match="^Gemini returned invalid image bytes$"):
@@ -1028,13 +1417,18 @@ async def test_request_failure_after_hook_restores_model_and_keeps_bound_state(
     configure_native(monkeypatch, service)
     request_hooks(lambda ctx: {**ctx, "model_id": "gemini-4-carbon"})
     original = service.model
-    service.stream_assistant_response = AsyncMock(side_effect=ValueError("offline failure"))
+    service.stream_assistant_response = AsyncMock(
+        side_effect=ValueError("offline failure")
+    )
     agent = LocalAgent("Offline", "Offline", service, {}, [])
     agent.pre_process_message = AsyncMock(side_effect=lambda messages: messages)
     stream = agent.process_messages([{"role": "user", "content": "Hi"}])
     with pytest.raises(ValueError, match="offline failure"):
         await anext(stream)
     assert service.model == original
-    assert stream._stream_state["google_genai"] == {"model": "gemini-4-carbon", "parts": []}
+    assert stream._stream_state["google_genai"] == {
+        "model": "gemini-4-carbon",
+        "parts": [],
+    }
     await stream.aclose()
     await service.client.aio.aclose()

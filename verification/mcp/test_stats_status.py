@@ -57,7 +57,9 @@ def runtime():
     service._config_manager = config_manager
     service._create_session = AsyncMock(side_effect=AssertionError("No connections"))
     service._close_session = AsyncMock()
-    service.discover_server_tools = AsyncMock(side_effect=AssertionError("No discovery"))
+    service.discover_server_tools = AsyncMock(
+        side_effect=AssertionError("No discovery")
+    )
     manager = SimpleNamespace(mcp_service=service, config_manager=config_manager)
     handler = SimpleNamespace(
         mcp_manager=manager,
@@ -98,7 +100,9 @@ def test_mixed_statuses_include_all_runtime_sources_without_mutation(runtime):
         }
     )
     service = runtime.service
-    service.tools_cache.update({"Filesystem": {"read": None}, "Empty": {}, "Disabled": {}})
+    service.tools_cache.update(
+        {"Filesystem": {"read": None}, "Empty": {}, "Disabled": {}}
+    )
     service._acp_server_configs["acp-id"] = server_config("ACP server")
     service.server_prompts["Cached prompts"] = []
     service.server_resources["Cached resources"] = []
@@ -166,7 +170,9 @@ def test_populated_conversation_stats_remain_unchanged(runtime, monkeypatch):
     runtime.handler.agent_manager.agents = {agent.name: agent}
     runtime.configs["example"] = server_config("Example")
     prefix = runtime.commands._format_llm_services({}, primary=agent.llm)
-    prefix += "\n\n" + runtime.commands._format_stats_message({agent.name: agent}, agent.name)
+    prefix += "\n\n" + runtime.commands._format_stats_message(
+        {agent.name: agent}, agent.name
+    )
 
     assert report(runtime) == prefix + "\n\nMCP servers:\n  Example: not discovered"
     assert "* Engineer (current)" in prefix
@@ -237,7 +243,9 @@ def test_real_discovery_cache_distinguishes_empty_success_from_failure(succeeds)
     service._close_session = AsyncMock()
     service._list_all_resources = AsyncMock(return_value=[])
     if not succeeds:
-        service._create_session.side_effect = RuntimeError("Synthetic discovery failure")
+        service._create_session.side_effect = RuntimeError(
+            "Synthetic discovery failure"
+        )
 
     assert asyncio.run(service.discover_server_tools(config, "Engineer")) == []
     assert ("Example" in service.tools_cache) is succeeds

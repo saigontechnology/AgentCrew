@@ -23,8 +23,10 @@ def _read_file_sync(path: str) -> bytes:
 
 def _check_image_dimensions(width: int, height: int) -> None:
     if (
-        width <= 0 or height <= 0
-        or width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION
+        width <= 0
+        or height <= 0
+        or width > MAX_IMAGE_DIMENSION
+        or height > MAX_IMAGE_DIMENSION
         or width * height > MAX_IMAGE_PIXELS
     ):
         raise ValueError("Gemini image exceeds decoded pixel budget")
@@ -62,7 +64,11 @@ def _encode_webp(data: bytes, declared_mime: str | None) -> bytes:
             _check_image_dimensions(*image.size)
             image.load()
             output = BytesIO()
-            mode = "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
+            mode = (
+                "RGBA"
+                if "A" in image.getbands() or "transparency" in image.info
+                else "RGB"
+            )
             image.convert(mode).save(output, format="WEBP", lossless=True)
             return output.getvalue()
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
@@ -133,7 +139,9 @@ class GeminiImageProvider(BaseImageProvider):
         )
 
         response = await self._client.aio.models.generate_content(
-            model=self.model_id, contents=contents, config=config,
+            model=self.model_id,
+            contents=contents,
+            config=config,
         )
 
         image_data = None
