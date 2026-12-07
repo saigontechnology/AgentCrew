@@ -287,12 +287,23 @@ class MemoryWorker:
         self._builder = MemoryRecordBuilder(llm_service)
         self._thread_name = thread_name
 
-        self.current_conversation_context: dict[str, Any] = {}
-        self._store_count_by_session: dict[str, int] = {}
+        self.current_conversation_context: dict[tuple[str, str], Any] = {}
+        self._store_count_by_session: dict[tuple[str, str], int] = {}
 
         self._conversation_queue: queue.Queue = queue.Queue(maxsize=MAX_QUEUE_SIZE)
         self._memory_thread: Thread | None = None
         self._memory_stop_event = Event()
+
+    def clear_context(
+        self, agent_name: str | None = None, session_id: str | None = None
+    ) -> None:
+        """Invalidate extraction state and counters within the requested scope."""
+        for state in (self.current_conversation_context, self._store_count_by_session):
+            for key in list(state):
+                if (agent_name is None or key[0] == agent_name) and (
+                    session_id is None or key[1] == session_id
+                ):
+                    state.pop(key, None)
 
     @property
     def context_embedding(self) -> list:
@@ -394,10 +405,10 @@ class MemoryWorker:
                 logger.error(readiness)
                 return
 
-            session_id = operation_data["session_id"]
+            context_key = (operation_data["agent_name"], operation_data["session_id"])
             built = await self._builder.build(
                 operation_data,
-                self.current_conversation_context.get(session_id, ""),
+                self.current_conversation_context.get(context_key, ""),
             )
             if built is None:
                 if receipt is not None:
@@ -411,16 +422,16 @@ class MemoryWorker:
             if receipt is not None:
                 receipt["status"] = "stored"
                 receipt["memory_id"] = memory_id
-            self.current_conversation_context[session_id] = built.document
+            self.current_conversation_context[context_key] = built.document
 
             logger.debug(f"Stored conversation: {operation_data['operation_id']}")
 
-            count = self._store_count_by_session.get(session_id, 0)
+            count = self._store_count_by_session.get(context_key, 0)
             if count % CONSOLIDATION_EVERY_N == 0:
                 await self._consolidate_related_memories(
                     operation_data, built, memory_id
                 )
-            self._store_count_by_session[session_id] = count + 1
+            self._store_count_by_session[context_key] = count + 1
 
         except Exception as e:
             if receipt is not None:
@@ -466,9 +477,8 @@ class MemoryWorker:
                     operation_data, built, memory_id, merged_document, ids_to_supersede
                 )
             if merged_document is not None:
-                session_id = operation_data.get("session_id", "")
-                if session_id:
-                    self.current_conversation_context[session_id] = merged_document
+                context_key = (operation_data["agent_name"], operation_data["session_id"])
+                self.current_conversation_context[context_key] = merged_document
         except Exception:
             logger.warning("Consolidation failed (non-fatal)")
 

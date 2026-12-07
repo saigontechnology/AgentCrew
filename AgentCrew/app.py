@@ -522,7 +522,7 @@ class AgentCrewApplication:
                 services = self.setup.setup_services(
                     runtime_model,
                     memory_llm=memory_llm,
-                    need_memory=False,
+                    need_memory=bool(memory_path),
                     application_owned_llms=True,
                     run_async=runner.run,
                     reason_effort=reason_effort,

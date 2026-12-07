@@ -162,12 +162,7 @@ class Harness:
             self.service._collection = self.collection
             self.service._initialize_collection = lambda: self.collection
             self.service.relevant_threshold = 1
-            self.service._worker = SimpleNamespace(
-                _persistence=self.adapter,
-                current_conversation_context={},
-                context_embedding=[],
-                stop=lambda: None,
-            )
+            self.service._worker = MemoryWorker(persistence=self.adapter)
         self.service.session_id = "current-unrelated"
 
     def store(
@@ -520,7 +515,7 @@ def checks_chains_deletion_and_retention():
                     p.source_ids(h.row(root)["metadata"]) == (middle,),
                     "Provenance flattened multi-level parents",
                 )
-                h.service._worker.current_conversation_context["root"] = (
+                h.service._worker.current_conversation_context[(AGENT, "root")] = (
                     "fictional stale context"
                 )
                 if selected == "topic":

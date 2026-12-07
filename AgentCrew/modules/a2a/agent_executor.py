@@ -114,7 +114,13 @@ class AgentCrewA2AExecutor(AgentExecutor):
         cancel_event.clear()
         from AgentCrew.modules.agents.tool_result_summary import bind_inference_scope
 
+        from AgentCrew.modules.memory.base_service import (
+            bind_memory_session,
+            reset_memory_session,
+        )
+
         scope_token = bind_inference_scope(f"a2a:{owner}:{context_id}")
+        memory_token = bind_memory_session(context_id)
 
         try:
             history, pending = await asyncio.gather(
@@ -191,6 +197,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 reset_inference_scope,
             )
 
+            reset_memory_session(memory_token)
             reset_inference_scope(scope_token)
             await self._cleanup_cancel(task_id)
 

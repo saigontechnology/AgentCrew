@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from contextvars import ContextVar, Token
 from datetime import datetime, time
 from typing import Any
 
@@ -12,13 +13,28 @@ from .types import (
 )
 
 
+_current_memory_session: ContextVar[str | None] = ContextVar(
+    "current_memory_session", default=None
+)
+
+
+def bind_memory_session(session_id: str) -> Token:
+    """Bind memory reads and writes to this task, including nested delegation."""
+    return _current_memory_session.set(session_id)
+
+
+def reset_memory_session(token: Token) -> None:
+    _current_memory_session.reset(token)
+
+
 class BaseMemoryService(ABC):
     """Service for storing and retrieving conversation memory."""
 
     @property
     def session_id(self) -> str:
-        """Get the provider name for this service."""
-        return getattr(self, "_session_id", "")
+        """Get the task-local memory session, or the interactive default."""
+        scoped = _current_memory_session.get()
+        return scoped if scoped is not None else getattr(self, "_session_id", "")
 
     @session_id.setter
     def session_id(self, value: str):

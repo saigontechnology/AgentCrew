@@ -196,7 +196,7 @@ class SQLiteMemoryService(BaseMemoryService):
             "user_message": user_message,
             "assistant_messages": assistant_messages,
             "agent_name": agent_name,
-            "session_id": session_id or self.session_id,
+            "session_id": self.session_id if session_id is None else session_id,
             "timestamp": datetime.now(UTC).isoformat(),
             "cwd": os.getcwd(),
         }
@@ -224,12 +224,14 @@ class SQLiteMemoryService(BaseMemoryService):
         return self._repository.memopad_stats(agent_name, project_key)
 
     def clear_conversation_context(self):
-        self._worker.current_conversation_context = {}
+        self._worker.clear_context()
 
     def load_conversation_context(self, session_id: str, agent_name: str = "None"):
         record = self._repository.active_session_record(session_id, agent_name)
         if record is not None:
-            self._worker.current_conversation_context[session_id] = record.document
+            self._worker.current_conversation_context[(agent_name, session_id)] = (
+                record.document
+            )
 
     def _memory_query(
         self,
@@ -360,7 +362,7 @@ class SQLiteMemoryService(BaseMemoryService):
                     "message": f"No memories found related to '{topic}'",
                     "count": 0,
                 }
-            self.clear_conversation_context()
+            self._worker.clear_context(agent_name=agent_name)
             return {
                 "success": True,
                 "message": f"Successfully removed {removed} memory chunks related to '{topic}'",
@@ -385,7 +387,7 @@ class SQLiteMemoryService(BaseMemoryService):
                 "count": 0,
             }
         if removed:
-            self.clear_conversation_context()
+            self._worker.clear_context(agent_name=agent_name)
         return {
             "success": True,
             "message": f"Successfully removed {removed} memory chunks from {agent_name}",

@@ -124,7 +124,7 @@ class ChromaMemoryService(BaseMemoryService):
             "user_message": user_message,
             "assistant_messages": assistant_messages,
             "agent_name": agent_name,
-            "session_id": session_id or self.session_id,
+            "session_id": self.session_id if session_id is None else session_id,
             "timestamp": datetime.now(UTC).isoformat(),
             "cwd": os.getcwd(),
         }
@@ -134,7 +134,7 @@ class ChromaMemoryService(BaseMemoryService):
         return []
 
     def clear_conversation_context(self):
-        self._worker.current_conversation_context = {}
+        self._worker.clear_context()
         self._worker.context_embedding = []
 
     def load_conversation_context(self, session_id: str, agent_name: str = "None"):
@@ -152,7 +152,7 @@ class ChromaMemoryService(BaseMemoryService):
         if len(active) > 1:
             raise provenance.MemoryFamilyError("Multiple active session contexts")
         if active:
-            self._worker.current_conversation_context[session_id] = active[0]
+            self._worker.current_conversation_context[(agent_name, session_id)] = active[0]
 
     def list_memory_headers(
         self,

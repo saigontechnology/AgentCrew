@@ -375,3 +375,87 @@ async def test_cancellation_during_parent_answer_closes_both_llms(delegate_setup
     with pytest.raises(asyncio.CancelledError):
         await task
     assert [llm.closed for llm in llms] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_native_delegate_inherits_target_memory_and_task_only_history(
+    delegate_setup, tmp_path, monkeypatch
+):
+    from AgentCrew.modules.memory.base_service import (
+        bind_memory_session,
+        reset_memory_session,
+    )
+    from tests.test_project_memory_runtime import memory_service, store
+
+    manager, _, source, target, _ = delegate_setup
+    with memory_service(tmp_path / "project-memory.db") as memory:
+        import json
+        from unittest.mock import AsyncMock
+
+        memory._worker._builder.llm_service = SimpleNamespace(
+            process_message=AsyncMock(
+                side_effect=[
+                    json.dumps(
+                        {
+                            "head": head,
+                            "notes": [],
+                            "flow": {"intent": "", "exploration": "", "outcome": ""},
+                        }
+                    )
+                    for head in ("Fictional source private", "Fictional target own")
+                ]
+            )
+        )
+        await store(memory, "Source", "prior-source", "Fictional source private")
+        await store(memory, "Target", "prior-target", "Fictional target own")
+        target.services["memory"] = memory
+        target.tools = ["memory"]
+        seen = []
+
+        def process(clone, history, callback, **kwargs):
+            seen.append(
+                (memory.session_id, memory.list_memory_headers(agent_name=clone.name))
+            )
+            clone.turn_histories.append(history.copy())
+            return FakeStream(0, [{}, {}], callback)
+
+        monkeypatch.setattr(Clone, "process_messages", process)
+        monkeypatch.setattr(
+            Clone, "store_memory_if_available", LocalAgent.store_memory_if_available
+        )
+        monkeypatch.setattr(
+            Clone,
+            "extract_last_user_message_for_memory",
+            LocalAgent.extract_last_user_message_for_memory,
+        )
+        token = bind_memory_session("parent-session")
+        try:
+            result = await get_delegate_tool_handler(manager)(
+                target_agent="Target",
+                task_description="Fictional child task",
+                context="Fictional child context",
+            )
+            assert memory.session_id == "parent-session"
+        finally:
+            reset_memory_session(token)
+        clone = Clone.instances[0]
+        assert result.endswith("done")
+        assert clone.services["memory"] is memory
+        assert clone.tools == ["memory"]
+        assert clone.excluded_tools == {"delegate", "transfer"}
+        assert {"search_memory", "forget_memory_topic"} <= set(clone.llm.handlers)
+        assert not {"delegate", "transfer"} & set(clone.llm.handlers)
+        assert len(clone.turn_histories[0]) == 1
+        content = clone.turn_histories[0][0]["content"][0]["text"]
+        assert (
+            "Fictional child task" in content and "Fictional child context" in content
+        )
+        assert "Please use JSON" not in content
+        assert seen[0][0] != "parent-session"
+        assert "target own" in str(seen[0][1]) and "source private" not in str(
+            seen[0][1]
+        )
+        operation = memory._worker._conversation_queue.get_nowait()
+        memory._worker._conversation_queue.task_done()
+        assert operation["agent_name"] == "Target"
+        assert operation["session_id"] == seen[0][0]

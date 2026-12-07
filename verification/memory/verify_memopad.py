@@ -438,8 +438,8 @@ class MemopadVerification(unittest.TestCase):
         self.assertIsNotNone(
             self.repository.get_record("fixture_FictionalAgent", "FictionalAgent")
         )
-        self.assertEqual(worker.current_conversation_context["fixture"], DOCUMENT)
-        self.assertEqual(worker._store_count_by_session["fixture"], 1)
+        self.assertEqual(worker.current_conversation_context[("FictionalAgent", "fixture")], DOCUMENT)
+        self.assertEqual(worker._store_count_by_session[("FictionalAgent", "fixture")], 1)
         operation["operation_id"] = "op-next"
         asyncio.run(worker._store_conversation_internal(operation))
         self.assertEqual(self.repository.memopad_stats()["total"], 1)

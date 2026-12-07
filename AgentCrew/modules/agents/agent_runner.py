@@ -318,7 +318,14 @@ async def run_agent_loop(
         reset_inference_scope,
     )
 
-    token = bind_inference_scope(scope_id or f"job:{uuid.uuid4()}")
+    from AgentCrew.modules.memory.base_service import (
+        bind_memory_session,
+        reset_memory_session,
+    )
+
+    run_scope = scope_id or f"job:{uuid.uuid4()}"
+    token = bind_inference_scope(run_scope)
+    memory_token = bind_memory_session(run_scope)
     try:
         return await _run_agent_loop(
             agent,
@@ -330,4 +337,5 @@ async def run_agent_loop(
             tool_loop_guard=ToolLoopGuard(),
         )
     finally:
+        reset_memory_session(memory_token)
         reset_inference_scope(token)
