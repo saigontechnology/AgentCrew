@@ -29,6 +29,11 @@ from loguru import logger
 
 from AgentCrew.modules.agents import LocalAgent
 from AgentCrew.modules.agents.base import MessageType
+from AgentCrew.modules.agents.delegation_usage import (
+    bind_delegated_usage,
+    drain_delegated_usage,
+    reset_delegated_usage,
+)
 from AgentCrew.modules.agents.tool_loop_guard import (
     ToolLoopError,
     ToolLoopGuard,
@@ -315,13 +320,16 @@ class AgentCrewA2AExecutor(AgentExecutor):
         history: list[dict[str, Any]],
         answer_state: AnswerArtifactState,
         tool_loop_guard: ToolLoopGuard | None = None,
+        token_usage: TokenUsage | None = None,
     ) -> tuple[str, TokenUsage] | None:
         tool_loop_guard = tool_loop_guard or ToolLoopGuard()
         agent = self.agent
         artifacts: list[Any] = []
-        token_usage = TokenUsage()
+        if token_usage is None:
+            token_usage = TokenUsage()
         retried_count = [0]
         cancel_event = await self._get_cancel_event(task_id)
+        delegation_binding = bind_delegated_usage()
 
         try:
             return await self._process_task(
@@ -366,6 +374,8 @@ class AgentCrewA2AExecutor(AgentExecutor):
                         ),
                     )
                 )
+        finally:
+            reset_delegated_usage(delegation_binding)
 
     async def _process_task(
         self,
@@ -551,18 +561,24 @@ class AgentCrewA2AExecutor(AgentExecutor):
                         )
                         history.append(assistant_message)
 
-                    result = await self._execute_tool_calls(
-                        agent,
-                        task_id,
-                        context_id,
-                        tool_uses,
-                        history,
-                        event_queue,
-                        owner,
-                        tool_round,
-                    )
+                    try:
+                        result = await self._execute_tool_calls(
+                            agent,
+                            task_id,
+                            context_id,
+                            tool_uses,
+                            history,
+                            event_queue,
+                            owner,
+                            tool_round,
+                        )
+                    finally:
+                        token_usage = drain_delegated_usage(token_usage)
 
                     if result == ToolCallResult.INPUT_REQUIRED:
+                        await self._persist_delegated_rollup(
+                            task_id, owner, token_usage
+                        )
                         return "", token_usage
                 # Recurse with a fresh state for the next turn so each LLM/tool
                 # round streams into its own per-turn artifact
@@ -571,6 +587,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                     artifact_id=f"answer_{task_id}_turn_{next_turn}",
                     turn=next_turn,
                 )
+                token_usage = drain_delegated_usage(token_usage)
                 return await self._process_task(
                     context,
                     event_queue,
@@ -586,6 +603,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 )
 
             # Finalize — mark last chunk
+            token_usage = drain_delegated_usage(token_usage)
             await self._finalize_task(
                 context,
                 event_queue,
@@ -632,6 +650,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                     # starts with a clean buffer and no overlapping timers.
                     await buffer.flush()
                     await stop_flush_task()
+                    token_usage = drain_delegated_usage(token_usage)
                     return await self._process_task(
                         context,
                         event_queue,
@@ -772,7 +791,44 @@ class AgentCrewA2AExecutor(AgentExecutor):
             owner,
         )
 
+    async def _persist_delegated_rollup(
+        self, task_id: str, owner: str, token_usage: TokenUsage
+    ) -> None:
+        """Rewrite the current pending record with only the delegated rollup."""
+        pending = await self.session_store.get_pending_tools(
+            task_id, owner, self._agent_namespace
+        )
+        if not pending:
+            return
+        await self.session_store.save_pending_tools(
+            task_id,
+            pending["ask_tool_use"],
+            pending.get("remaining_tools") or [],
+            owner,
+            self._agent_namespace,
+            resources=pending.get("resources") or (),
+            delegated_tokens=token_usage.delegated_tokens,
+            delegated_cost=token_usage.delegated_cost,
+        )
+
     async def _resume_from_input_required(
+        self,
+        context: RequestContext,
+        event_queue: EventQueue,
+        task_id: str,
+        context_id: str,
+        history: list[dict[str, Any]],
+        pending: dict,
+    ) -> None:
+        delegation_binding = bind_delegated_usage()
+        try:
+            await self._resume_input_required_bound(
+                context, event_queue, task_id, context_id, history, pending
+            )
+        finally:
+            reset_delegated_usage(delegation_binding)
+
+    async def _resume_input_required_bound(
         self,
         context: RequestContext,
         event_queue: EventQueue,
@@ -786,6 +842,10 @@ class AgentCrewA2AExecutor(AgentExecutor):
 
         ask_tool_use = pending["ask_tool_use"]
         remaining_tools = pending["remaining_tools"]
+        seeded = TokenUsage(
+            delegated_tokens=int(pending.get("delegated_tokens") or 0),
+            delegated_cost=float(pending.get("delegated_cost") or 0.0),
+        )
 
         tool_result_msg = self.agent.format_message(
             MessageType.ToolResult,
@@ -799,17 +859,21 @@ class AgentCrewA2AExecutor(AgentExecutor):
 
         tool_loop_guard = ToolLoopGuard()
         if remaining_tools:
-            result = await self._execute_tool_calls(
-                self.agent,
-                task_id,
-                context_id,
-                remaining_tools,
-                history,
-                event_queue,
-                owner,
-                tool_loop_guard.check_round(remaining_tools),
-            )
+            try:
+                result = await self._execute_tool_calls(
+                    self.agent,
+                    task_id,
+                    context_id,
+                    remaining_tools,
+                    history,
+                    event_queue,
+                    owner,
+                    tool_loop_guard.check_round(remaining_tools),
+                )
+            finally:
+                seeded = drain_delegated_usage(seeded)
             if result == ToolCallResult.INPUT_REQUIRED:
+                await self._persist_delegated_rollup(task_id, owner, seeded)
                 return
 
         result = await self._run_agent_loop(
@@ -820,6 +884,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
             history,
             answer_state,
             tool_loop_guard,
+            token_usage=seeded,
         )
         if result and result[0].strip():
             await self.session_store.clear_pending_tools(
@@ -843,10 +908,13 @@ class AgentCrewA2AExecutor(AgentExecutor):
         owner = _owner_key(context.call_context)
         if token_usage is None:
             token_usage = TokenUsage()
-        session_cost = agent.calculate_usage_cost(
-            token_usage.input_tokens,
-            token_usage.output_tokens,
-            token_usage.cached_tokens,
+        session_cost = (
+            agent.calculate_usage_cost(
+                token_usage.input_tokens,
+                token_usage.output_tokens,
+                token_usage.cached_tokens,
+            )
+            + token_usage.delegated_cost
         )
 
         if current_response.strip():

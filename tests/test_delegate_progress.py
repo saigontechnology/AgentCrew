@@ -102,34 +102,30 @@ def test_delegate_panel_previews_parallel_runs_and_retains_final_output():
     assert isinstance(panel.renderable, Group)
     first, *rows = panel.renderable.renderables
     assert all(isinstance(row, Text) for row in panel.renderable.renderables)
-    assert first.plain == "#1 ResearchAgent: find facts"
+    assert first.plain == "#1 ResearchAgent 0:00: find facts"
     assert first.style == "bold yellow"
-    assert [row.plain for row in rows[:2]] == ["a" * 36, "a" * 13]
-    assert all(row.spans[-1].style == RICH_STYLE_GRAY for row in rows[:2])
-    assert rows[2].plain == "#2 WriterAgent: draft answer"
-    assert [row.plain for row in rows[3:]] == ["b" * 36, "b" * 13]
-    assert all(row.spans[-1].style == RICH_STYLE_WHITE for row in rows[3:])
+    assert [row.plain for row in rows[:3]] == ["a" * 36, "a" * 36, "a" * 13]
+    assert all(row.spans[-1].style == RICH_STYLE_GRAY for row in rows[:3])
+    assert rows[3].plain == "#2 WriterAgent 0:00: draft answer"
+    assert [row.plain for row in rows[4:]] == ["b" * 36, "b" * 36, "b" * 13]
+    assert all(row.spans[-1].style == RICH_STYLE_WHITE for row in rows[4:])
 
+    before_tool = [
+        row.plain for row in effects._render_delegate_progress().renderable.renderables
+    ]
     effects.update_delegate_progress("one", "ResearchAgent", "tool", "read_file")
-    first, thinking, tool, second, *responses = (
-        effects._render_delegate_progress().renderable.renderables
-    )
-    assert first.plain == "#1 ResearchAgent: find facts"
-    assert thinking.plain == "a" * 13
-    assert thinking.spans[-1].style == RICH_STYLE_GRAY
-    assert tool.plain == "Tool: read_file"
-    assert tool.spans[-1].style == RICH_STYLE_GRAY
-    assert second.plain == "#2 WriterAgent: draft answer"
-    assert [row.plain for row in responses] == ["b" * 36, "b" * 13]
-    assert all(row.spans[-1].style == RICH_STYLE_WHITE for row in responses)
+    after_tool = [
+        row.plain for row in effects._render_delegate_progress().renderable.renderables
+    ]
+    assert before_tool == after_tool
 
     effects.update_delegate_progress("one", "ResearchAgent", "finish", "")
     assert list(effects._delegate_agents) == ["one", "two"]
     assert effects._delegate_agents["one"].completed
     assert effects._delegate_live is not None
     first, *others = effects._render_delegate_progress().renderable.renderables
-    assert first.plain == "#1 ResearchAgent: find facts ✅ Completed"
-    assert any(row.plain == "#2 WriterAgent: draft answer" for row in others)
+    assert first.plain == "#1 ResearchAgent 0:00: find facts ✅ Completed"
+    assert any(row.plain == "#2 WriterAgent 0:00: draft answer" for row in others)
     effects.update_delegate_progress("one", "ResearchAgent", "finish", "")
     effects.update_delegate_progress("one", "ResearchAgent", "response", "ignored")
     assert effects._delegate_live is not None
@@ -139,8 +135,8 @@ def test_delegate_panel_previews_parallel_runs_and_retains_final_output():
     assert effects._delegate_live is None
     final = output.getvalue()
     assert final.count("Delegating") == 1
-    assert "#1 ResearchAgent: find facts ✅" in final
-    assert "#2 WriterAgent: draft answer ✅" in final
+    assert "#1 ResearchAgent 0:00: find facts ✅" in final
+    assert "#2 WriterAgent 0:00: draft answer ✅" in final
     assert final.count("Completed") == 2
     assert "✅ ResearchAgent completed" not in final
 
@@ -148,7 +144,7 @@ def test_delegate_panel_previews_parallel_runs_and_retains_final_output():
     assert effects._delegate_live is None
     effects.update_delegate_progress("next", "NewAgent", "start", "new task")
     rows = effects._render_delegate_progress().renderable.renderables
-    assert [row.plain for row in rows] == ["#1 NewAgent: new task"]
+    assert [row.plain for row in rows] == ["#1 NewAgent 0:00: new task"]
     effects.cleanup()
     effects.cleanup()
 
@@ -388,8 +384,8 @@ def test_actual_delegate_completion_reconciles_missing_finish():
     effects.complete_delegate_call("b")
     assert not effects._delegate_agents
     assert effects._delegate_live is None
-    assert "#1 Agent: task a ✅ Completed" in output.getvalue()
-    assert "#2 Agent: task b ✅ Completed" in output.getvalue()
+    assert "#1 Agent 0:00: task a ✅ Completed" in output.getvalue()
+    assert "#2 Agent 0:00: task b ✅ Completed" in output.getvalue()
     assert not effects._delegate_calls
 
 

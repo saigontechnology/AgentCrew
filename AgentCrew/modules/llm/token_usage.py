@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass
@@ -13,6 +13,9 @@ class TokenUsage:
         cached_tokens: Input tokens served from an existing cache (billed at a discount).
         cache_creation_tokens: Input tokens written to cache on this request (billed at a
             premium). Only Anthropic reports this separately; other providers set this to 0.
+        delegated_tokens: Tokens from completed delegate runs, summed from each run's
+            input, cached, cache-creation, and output components.
+        delegated_cost: Cost of those runs, priced by the delegated agent's LLM.
     """
 
     input_tokens: int = 0
@@ -20,11 +23,13 @@ class TokenUsage:
     cached_tokens: int = 0
     cache_creation_tokens: int = 0
     total_input_tokens: int = 0
+    delegated_tokens: int = 0
+    delegated_cost: float = 0.0
 
     @property
     def total_tokens(self) -> int:
-        """All tokens consumed (input + cached + cache writes + output)."""
-        return self.total_input_tokens + self.output_tokens
+        """All tokens consumed, including rolled-up delegated runs."""
+        return self.total_input_tokens + self.output_tokens + self.delegated_tokens
 
     def merge(self, other: TokenUsage) -> TokenUsage:
         """Return a new TokenUsage with fields summed from self and other."""
@@ -38,6 +43,24 @@ class TokenUsage:
             + other.cache_creation_tokens,
             cache_creation_tokens=self.cache_creation_tokens
             + other.cache_creation_tokens,
+            delegated_tokens=self.delegated_tokens + other.delegated_tokens,
+            delegated_cost=self.delegated_cost + other.delegated_cost,
+        )
+
+    def add_delegated(self, usage: TokenUsage, cost: float) -> TokenUsage:
+        """Return a copy with one delegated run added to the rollup fields.
+
+        Snapshot and ``total_input_tokens`` fields are unchanged. Delegated tokens
+        are ``input + cached + cache_creation + output``, not a merged snapshot.
+        """
+        return replace(
+            self,
+            delegated_tokens=self.delegated_tokens
+            + usage.input_tokens
+            + usage.cached_tokens
+            + usage.cache_creation_tokens
+            + usage.output_tokens,
+            delegated_cost=self.delegated_cost + cost,
         )
 
     def __add__(self, other: TokenUsage) -> TokenUsage:
@@ -56,6 +79,8 @@ class TokenUsage:
             parts.append(f"cached={self.cached_tokens}")
         if self.cache_creation_tokens:
             parts.append(f"cache_write={self.cache_creation_tokens}")
+        if self.delegated_tokens:
+            parts.append(f"delegated={self.delegated_tokens}")
         return f"TokenUsage({', '.join(parts)})"
 
 

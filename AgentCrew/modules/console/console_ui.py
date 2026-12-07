@@ -132,6 +132,7 @@ class ConsoleUI:
 
     def _process_voice_activation(self, transcript: str):
         assistant_response = None
+        turn_delegated_cost = 0.0
 
         try:
             self._stream_cancel_pending = False
@@ -141,7 +142,7 @@ class ConsoleUI:
             )
             if should_exit or was_cleared:
                 return
-            self._token_usage = self._token_usage.merge(token_usage)
+            turn_delegated_cost = self._merge_turn_usage(token_usage)
         except Exception as e:
             self.message_handler.bus.emit_sync(
                 AppEvents.ERROR, message=f"Voice activation failed: {e!s}"
@@ -151,7 +152,7 @@ class ConsoleUI:
             self._clear_pending_input_queue()
             self._set_voice_processing_state(False)
 
-        self._calculate_token_usage(self._token_usage)
+        self._calculate_token_usage(self._token_usage, turn_delegated_cost)
 
         if assistant_response:
             self.display_token_usage(
@@ -843,13 +844,22 @@ class ConsoleUI:
         """Display token usage and cost information."""
         self.display_handlers.display_token_usage(token_usage, total_cost, session_cost)
 
-    def _calculate_token_usage(self, token_usage: TokenUsage):
+    def _merge_turn_usage(self, token_usage: TokenUsage) -> float:
+        """Merge one turn and return only that turn's delegated cost."""
+        delegated_cost = token_usage.delegated_cost
+        self._token_usage = self._token_usage.merge(token_usage)
+        return delegated_cost
+
+    def _calculate_token_usage(
+        self, token_usage: TokenUsage, delegated_cost: float = 0.0
+    ):
         """Calculate token usage and update session cost."""
         self._total_cost = self.message_handler.agent.calculate_usage_cost(
             token_usage.input_tokens,
             token_usage.output_tokens,
             token_usage.cached_tokens,
         )
+        self._total_cost += delegated_cost
         self.session_cost += self._total_cost
 
     def _set_terminal_title(self) -> None:
@@ -1150,14 +1160,16 @@ class ConsoleUI:
                         continue
 
                     self._is_resizing = False
-                    self._token_usage = self._token_usage.merge(token_usage)
+                    turn_delegated_cost = self._merge_turn_usage(token_usage)
 
                     # Ensure loading animation is stopped
                     self.stop_loading_animation()
 
                     if assistant_response:
                         # Calculate and display token usage
-                        self._calculate_token_usage(self._token_usage)
+                        self._calculate_token_usage(
+                            self._token_usage, turn_delegated_cost
+                        )
                         self.display_token_usage(
                             self._token_usage,
                             self._total_cost,

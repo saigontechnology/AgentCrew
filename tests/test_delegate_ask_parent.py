@@ -59,6 +59,9 @@ class FakeLLM:
     async def close(self):
         self.closed += 1
 
+    def calculate_cost(self, input_tokens, output_tokens, cached_tokens=0):
+        return 0.0
+
 
 class FakeStream:
     def __init__(self, turn, history, callback):

@@ -3,6 +3,7 @@ from importlib import import_module
 from types import SimpleNamespace
 
 import pytest
+from loguru import logger
 
 from AgentCrew.modules.agents.agent_runner import run_agent_loop
 from AgentCrew.modules.agents.tools.delegate import get_delegate_tool_handler
@@ -379,7 +380,7 @@ async def test_delegate_cancellation_closes_owned_resources_once(
 
 @pytest.mark.asyncio
 async def test_delegate_cleanup_timeout_preserves_original_error_and_finishes(
-    monkeypatch, caplog
+    monkeypatch,
 ):
     delegate = import_module("AgentCrew.modules.agents.tools.delegate")
     monkeypatch.setattr(delegate, "DELEGATE_CLEANUP_TIMEOUT", 0.01)
@@ -447,15 +448,20 @@ async def test_delegate_cleanup_timeout_preserves_original_error_and_finishes(
         current_agent=SimpleNamespace(name="Source"),
         get_local_agent=lambda name: target,
     )
-    with pytest.raises(RuntimeError, match="original failure"):
-        await asyncio.wait_for(
-            get_delegate_tool_handler(manager)(
-                target_agent="Target", task_description="task"
-            ),
-            1,
-        )
-    assert fresh.closed
-    await asyncio.wait_for(finished.wait(), 1)
-    assert [event["kind"] for event in events] == ["start", "finish"]
-    assert [event["kind"] for event in events].count("finish") == 1
-    assert "deactivation cleanup timed out" in caplog.text
+    warnings = []
+    sink = logger.add(warnings.append, format="{message}")
+    try:
+        with pytest.raises(RuntimeError, match="original failure"):
+            await asyncio.wait_for(
+                get_delegate_tool_handler(manager)(
+                    target_agent="Target", task_description="task"
+                ),
+                1,
+            )
+        assert fresh.closed
+        await asyncio.wait_for(finished.wait(), 1)
+        assert [event["kind"] for event in events] == ["start", "finish"]
+        assert [event["kind"] for event in events].count("finish") == 1
+        assert any("deactivation cleanup timed out" in message for message in warnings)
+    finally:
+        logger.remove(sink)

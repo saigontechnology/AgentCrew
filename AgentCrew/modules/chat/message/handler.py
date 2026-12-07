@@ -13,6 +13,11 @@ from loguru import logger
 
 from AgentCrew.modules.agents import AgentManager
 from AgentCrew.modules.agents.base import MessageType
+from AgentCrew.modules.agents.delegation_usage import (
+    bind_delegated_usage,
+    drain_delegated_usage,
+    reset_delegated_usage,
+)
 from AgentCrew.modules.agents.message_metadata import redact_message_for_debug
 from AgentCrew.modules.agents.tool_loop_guard import (
     ToolLoopError,
@@ -433,6 +438,7 @@ class MessageHandler:
         request_agent = self.agent
         assistant_message = None
         final_assistant_message = None
+        delegation_binding = None
 
         def process_result(_tool_uses, _token_usage):
             nonlocal tool_uses, token_usage
@@ -452,6 +458,7 @@ class MessageHandler:
                 )
 
         try:
+            delegation_binding = bind_delegated_usage()
             if session.cancel_requested:
                 raise asyncio.CancelledError
             session.begin_segment()
@@ -652,7 +659,12 @@ class MessageHandler:
                     self._yolo_mode_check()
 
                     # Process each tool use
-                    await self.tool_manager.execute_tools_batch(tool_uses, tool_round)
+                    try:
+                        await self.tool_manager.execute_tools_batch(
+                            tool_uses, tool_round
+                        )
+                    finally:
+                        token_usage = drain_delegated_usage(token_usage)
 
                 if token_usage:
                     await self.bus.emit(
@@ -912,6 +924,7 @@ class MessageHandler:
                 token_usage if not tool_loop_guard.tools_enabled else TokenUsage(),
             )
         finally:
+            reset_delegated_usage(delegation_binding)
             if response_stream is not None and not tool_loop_guard.tools_enabled:
                 await response_stream.aclose()
                 if self.stream_generator is response_stream:

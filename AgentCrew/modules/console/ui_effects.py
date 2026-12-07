@@ -33,12 +33,24 @@ if TYPE_CHECKING:
     from .console_ui import ConsoleUI
 
 
+def format_elapsed(seconds: float) -> str:
+    """Format a duration as M:SS, or H:MM:SS at or above one hour."""
+    total = max(0, int(seconds))
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
 @dataclass
 class DelegateRun:
     agent_name: str
     description: str
     entries: list[tuple[str, str]] = field(default_factory=list)
     completed: bool = False
+    started_at: float = field(default_factory=time.monotonic)
+    completed_at: float | None = None
 
 
 class UIEffects:
@@ -126,6 +138,8 @@ class UIEffects:
         self._delegate_calls: dict[str, tuple[str, str, str | None, bool]] = {}
         self._delegate_lock = threading.RLock()
         self._delegate_live: Live | None = None
+        self._delegate_clock_stop: threading.Event | None = None
+        self._delegate_clock_thread: threading.Thread | None = None
 
     # Hue oscillates between (h_start - h_range/2) and (h_start + h_range/2)
     # using a cosine wave, so both ends of the string share the same hue →
@@ -197,17 +211,19 @@ class UIEffects:
         tip_timer = 0.0
         tip_interval = 5.0
         gradient_offset = 0.0
+        start = time.monotonic()
 
         with Live(
             "", console=self.console, auto_refresh=True, refresh_per_second=30
         ) as live:
             while not stop_event.is_set():
                 spin = next(self.spinner)
+                elapsed = format_elapsed(time.monotonic() - start)
                 tip_line = self._gradient_text(
                     f"  💡 {tips[tip_index]}", gradient_offset
                 )
                 spinner_line = self._gradient_text(
-                    f"  {fun_word} {spin}", gradient_offset
+                    f"  {fun_word} {spin}  {elapsed}", gradient_offset
                 )
                 live.update(Group(spinner_line, tip_line))
                 time.sleep(0.1)
@@ -230,9 +246,11 @@ class UIEffects:
             description = " ".join(run.description.split())
             if len(description) > 80:
                 description = description[:77].rstrip() + "..."
-            label = Text(f"#{index} {run.agent_name}:", style="bold yellow").append(
-                f" {description}", style=RICH_STYLE_GRAY
-            )
+            end = run.completed_at if run.completed_at is not None else time.monotonic()
+            elapsed = format_elapsed(end - run.started_at)
+            label = Text(
+                f"#{index} {run.agent_name} {elapsed}:", style="bold yellow"
+            ).append(f" {description}", style=RICH_STYLE_GRAY)
             if run.completed:
                 label.append(" ✅ Completed", style=RICH_STYLE_GREEN)
             preview.append(label)
@@ -279,8 +297,9 @@ class UIEffects:
             if run_id is None:
                 self._delegate_calls[tool_id] = (agent_name, description, None, True)
                 return
-            self.update_delegate_progress(run_id, agent_name, "finish", "")
             self._delegate_calls.pop(tool_id, None)
+        if run_id is not None:
+            self.update_delegate_progress(run_id, agent_name, "finish", "")
 
     def update_delegate_progress(
         self, run_id: str, agent_name: str, kind: str, text: str
@@ -288,6 +307,7 @@ class UIEffects:
         """Update the shared live preview for a single delegate run."""
         if kind == "tool":
             return
+        clock_to_join = None
         with self._delegate_lock:
             if kind == "start":
                 if run_id in self._delegate_agents:
@@ -314,9 +334,12 @@ class UIEffects:
             elif run_id not in self._delegate_agents:
                 return
             elif kind == "finish":
-                if self._delegate_agents[run_id].completed:
+                run = self._delegate_agents[run_id]
+                if run.completed:
                     return
-                self._delegate_agents[run_id].completed = True
+                run.completed = True
+                if run.completed_at is None:
+                    run.completed_at = time.monotonic()
             elif not self._delegate_agents[run_id].completed:
                 entries = self._delegate_agents[run_id].entries
                 entries.append((kind, text))
@@ -337,6 +360,61 @@ class UIEffects:
                 self._delegate_live.stop()
                 self._delegate_live = None
                 self._delegate_agents.clear()
+                clock_to_join = self._stop_delegate_clock()
+            elif any(not run.completed for run in self._delegate_agents.values()):
+                self._ensure_delegate_clock()
+        self._join_delegate_clock(clock_to_join)
+
+    def _ensure_delegate_clock(self) -> None:
+        """Start one daemon clock while a delegate run is still going."""
+        thread = self._delegate_clock_thread
+        stop = self._delegate_clock_stop
+        if (
+            thread is not None
+            and thread.is_alive()
+            and stop is not None
+            and not stop.is_set()
+        ):
+            return
+        stop = threading.Event()
+        self._delegate_clock_stop = stop
+        self._delegate_clock_thread = threading.Thread(
+            target=self._delegate_clock_loop,
+            args=(stop,),
+            daemon=True,
+            name="delegate-timer",
+        )
+        self._delegate_clock_thread.start()
+
+    def _delegate_clock_loop(self, stop: threading.Event) -> None:
+        while not stop.wait(1):
+            with self._delegate_lock:
+                if (
+                    self._delegate_clock_stop is not stop
+                    or self._delegate_live is None
+                    or not self._delegate_agents
+                    or all(run.completed for run in self._delegate_agents.values())
+                ):
+                    return
+                self._delegate_live.update(
+                    self._render_delegate_progress(), refresh=True
+                )
+
+    def _stop_delegate_clock(self) -> threading.Thread | None:
+        if self._delegate_clock_stop is not None:
+            self._delegate_clock_stop.set()
+        thread = self._delegate_clock_thread
+        self._delegate_clock_thread = None
+        return thread
+
+    def _join_delegate_clock(self, thread: threading.Thread | None) -> None:
+        if (
+            thread is None
+            or thread is threading.current_thread()
+            or not thread.is_alive()
+        ):
+            return
+        thread.join(timeout=2)
 
     def start_loading_animation(self):
         """Start the loading animation."""
@@ -622,3 +700,5 @@ class UIEffects:
             if self._delegate_live is not None:
                 self._delegate_live.stop()
                 self._delegate_live = None
+            clock = self._stop_delegate_clock()
+        self._join_delegate_clock(clock)

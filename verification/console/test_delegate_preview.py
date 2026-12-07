@@ -99,7 +99,7 @@ class DelegatePreviewVerification(unittest.TestCase):
             self.assert_tool_ignored("one", payload)
         self.assertEqual(before, [row.plain for row in self.rows()])
         self.assertEqual(
-            before, ["#1 ResearchAgent: find facts", "considering", "answer"]
+            before, ["#1 ResearchAgent 0:00: find facts", "considering", "answer"]
         )
         rows = self.rows()
         self.assertEqual(rows[1].spans[-1].style, self.module.RICH_STYLE_GRAY)
@@ -134,9 +134,9 @@ class DelegatePreviewVerification(unittest.TestCase):
         self.assertEqual(
             [row.plain for row in self.rows()],
             [
-                "#1 ResearchAgent: facts",
+                "#1 ResearchAgent 0:00: facts",
                 "research thought",
-                "#2 WriterAgent: draft",
+                "#2 WriterAgent 0:00: draft",
                 "writer answer",
             ],
         )
@@ -159,7 +159,7 @@ class DelegatePreviewVerification(unittest.TestCase):
         self.assertFalse(self.effects._delegate_agents)
         self.assert_tool_ignored("two", "after completion")
         self.update("three", "start", "fresh")
-        self.assertEqual(self.rows()[0].plain, "#1 ResearchAgent: fresh")
+        self.assertEqual(self.rows()[0].plain, "#1 ResearchAgent 0:00: fresh")
         self.effects.cleanup()
         self.effects.cleanup()
         self.assertFalse(self.effects._delegate_agents)
