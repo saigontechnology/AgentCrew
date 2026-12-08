@@ -370,6 +370,8 @@ url = "http://server-b:41241"
   grants, explicit launch overrides, and local revocation.
 - **[SQLite ActionTrace](docs/action-trace.md)** — Bounded runtime action evidence,
   on-demand memory hydration, legacy-backend behavior, and validation results.
+- **[Explicit memory selection](docs/memory-explicit-selection.md)** — Historical source
+  hydration, per-ID availability, and current-session replacement notices.
 - **[Project Skills](docs/skills.md)** — Trust, three-skill FIFO activation, and
   reusable Python/Bash/PowerShell/JavaScript project scripts, with preferred Linux
   atomic publication and a portable recoverable create/update backend.

@@ -36,10 +36,13 @@ from .types import (
     DOCUMENT_VECTOR_DIMENSIONS,
     CandidateBatch,
     CandidateSource,
+    ConfidenceBand,
     MatchReason,
     MemoryCandidate,
     MemoryQuery,
     MemoryRecord,
+    MemorySearchHit,
+    MemorySelection,
     ParsedMemory,
     ResourceEvidence,
     RetrievalUnit,
@@ -1119,13 +1122,19 @@ class SQLiteMemoryRepository:
             ).rowcount
 
     @staticmethod
-    def _eligibility(query: MemoryQuery) -> tuple[str, list]:
+    def _eligibility(
+        query: MemoryQuery, *, include_historical: bool = False
+    ) -> tuple[str, list]:
+        if include_historical and not query.memory_ids:
+            raise ValueError("Historical eligibility requires explicit memory IDs")
         clauses = [
             "m.agent_name=?",
             "(m.session_id IS NULL OR m.session_id!=?)",
-            "m.status='active'",
-            "m.superseded_by IS NULL",
         ]
+        if include_historical:
+            clauses.append("m.status IN ('active','superseded')")
+        else:
+            clauses.extend(["m.status='active'", "m.superseded_by IS NULL"])
         values: list = [query.agent_name, query.current_session_id]
         if query.from_date:
             clauses.append("m.created_at>=?")
@@ -1348,11 +1357,12 @@ class SQLiteMemoryRepository:
         memory_ids: list[str],
         *,
         read_connection: sqlite3.Connection | None = None,
+        include_historical: bool = False,
     ) -> dict[str, tuple[ResourceEvidence, ...]]:
         """One scoped batch for selected parents; no resource joins in ranking paths."""
         if not memory_ids:
             return {}
-        scope, values = self._eligibility(query)
+        scope, values = self._eligibility(query, include_historical=include_historical)
         placeholders = ",".join("?" for _ in memory_ids)
         with (
             nullcontext(read_connection)
@@ -1504,6 +1514,156 @@ class SQLiteMemoryRepository:
             document_format=row["document_format"],
             kinds=tuple(json.loads(row["kinds_json"])),
         )
+
+    def select_memories(
+        self, query: MemoryQuery, detail: str
+    ) -> tuple[MemorySelection, ...]:
+        """Select original documents and lifecycle in one bounded read snapshot.
+
+        IDs are not authorization. Invalid or forgotten families fail closed;
+        only source-owned traces are attached, never a replacement's episodes.
+        """
+        if not query.memory_ids or detail not in ("summary", "evidence", "full"):
+            raise ValueError("Explicit IDs and a valid detail mode are required")
+        requested = tuple(dict.fromkeys(query.memory_ids))
+        with self._transaction() as connection:
+            try:
+                index = self._family_snapshot(connection, query.agent_name)
+            except provenance.MemoryFamilyError:
+                return tuple(MemorySelection(key, "unavailable") for key in requested)
+            scope, values = self._eligibility(
+                replace(query, memory_ids=requested[: query.limit]),
+                include_historical=True,
+            )
+            rows = {
+                row["id"]: row
+                for row in connection.execute(
+                    f"SELECT m.* FROM memory_record m WHERE {scope}", values
+                )
+            }
+            selections = []
+            for position, key in enumerate(requested):
+                unavailable = MemorySelection(key, "unavailable")
+                if position >= query.limit:
+                    selections.append(MemorySelection(key, "limit_exceeded"))
+                    continue
+                try:
+                    family = index.family(key)
+                except provenance.MemoryFamilyError:
+                    family = None
+                if family is None:
+                    selections.append(unavailable)
+                    continue
+                source = index.records[key]
+                if source.session == query.current_session_id:
+                    selections.append(MemorySelection(key, "current_session_excluded"))
+                    continue
+                if key not in rows:
+                    selections.append(MemorySelection(key, "source_scope_excluded"))
+                    continue
+                row = rows[key]
+                parent = next(iter(index.parents[key]), None)
+                parent_current = (
+                    index.records[parent].session == query.current_session_id
+                    if parent is not None
+                    else None
+                )
+                root_current = (
+                    index.records[family.root].session == query.current_session_id
+                )
+                unit = connection.execute(
+                    "SELECT id,kind,text FROM retrieval_unit WHERE memory_id=? "
+                    "ORDER BY CASE WHEN source_field='FLOW/OUTCOME' THEN 0 ELSE 1 END,ordinal,id LIMIT 1",
+                    (key,),
+                ).fetchone()
+                hit = MemorySearchHit(
+                    memory_id=key,
+                    unit_id=unit["id"] if unit else row["document_checksum"],
+                    date=datetime.fromtimestamp(row["created_at"], UTC)
+                    .date()
+                    .isoformat(),
+                    cwd=row["cwd"],
+                    kind=unit["kind"] if unit else "memory",
+                    headline=row["header"],
+                    excerpt=unit["text"][:360] if unit else row["document"][:360],
+                    reasons=(
+                        MatchReason(
+                            CandidateSource.MEMORY_ID, 1, "Exact selected canonical ID"
+                        ),
+                    ),
+                    confidence=ConfidenceBand.HIGH,
+                    score=1.0,
+                )
+                selections.append(
+                    MemorySelection(
+                        memory_id=key,
+                        availability="available",
+                        hit=hit,
+                        document=row["document"] if detail == "full" else None,
+                        lifecycle="superseded" if parent is not None else "active",
+                        superseded_by=parent,
+                        superseded_by_current_session=parent_current,
+                        replacement_content_availability=(
+                            "current_session_excluded"
+                            if parent_current
+                            else "not_requested"
+                        )
+                        if parent is not None
+                        else None,
+                        consolidated_memory_id=family.root
+                        if parent is not None
+                        else None,
+                        consolidated_memory_current_session=root_current
+                        if parent is not None
+                        else None,
+                        consolidated_record_availability=(
+                            "current_session_excluded"
+                            if root_current
+                            else "not_requested"
+                        )
+                        if parent is not None
+                        else None,
+                    )
+                )
+            selected_ids = [
+                item.memory_id for item in selections if item.hit is not None
+            ]
+            if detail in ("evidence", "full") and selected_ids:
+                resources = self.resource_evidence(
+                    query,
+                    selected_ids,
+                    read_connection=connection,
+                    include_historical=True,
+                )
+                try:
+                    traces = self._read_action_traces(
+                        connection, index, {key: (key,) for key in selected_ids}
+                    )
+                except Exception:
+                    traces = {
+                        key: {
+                            "availability": "unavailable",
+                            "episodes": [],
+                            "warning": "Trace hydration failed; do not infer that no actions occurred.",
+                        }
+                        for key in selected_ids
+                    }
+                selections = [
+                    replace(
+                        item,
+                        hit=replace(
+                            item.hit, resources=resources.get(item.memory_id, ())
+                        ),
+                        action_trace={
+                            **traces[item.memory_id],
+                            "scope": "selected_source_only",
+                        },
+                    )
+                    if item.hit is not None
+                    else item
+                    for item in selections
+                ]
+            return tuple(selections)
 
     def get_record(self, memory_id: str, agent_name: str) -> MemoryRecord | None:
         """Repository inspection for setup/verification, not a retrieval bypass tool."""
@@ -1988,182 +2148,179 @@ class SQLiteMemoryRepository:
         with self._transaction() as connection:
             index = self._family_snapshot(connection, agent_name)
             families = {key: index.resolve([key]) for key in requested}
-            members = sorted(
-                {member for family in families.values() for member in family}
-            )
-            if not members:
-                return {
-                    key: {
-                        "capability": "supported",
-                        "availability": "not_found",
-                        "episodes": [],
-                    }
-                    for key in requested
+            return self._read_action_traces(connection, index, families)
+
+    def _read_action_traces(self, connection, index, families) -> dict[str, dict]:
+        """Decode only caller-authorized members using the caller's read snapshot."""
+        members = sorted({member for family in families.values() for member in family})
+        if not members:
+            return {
+                key: {
+                    "capability": "supported",
+                    "availability": "not_found",
+                    "episodes": [],
                 }
-            placeholders = ",".join("?" for _ in members)
-            rows = connection.execute(
-                "SELECT memory_id,"
-                "CASE WHEN length(turn_id)<=160 THEN turn_id END AS turn_id,"
-                "CASE WHEN length(agent_name)<=160 THEN agent_name END AS agent_name,"
-                "CASE WHEN session_id IS NULL THEN NULL WHEN length(session_id)<=160 "
-                "THEN session_id ELSE '' END AS session_id,"
-                "CASE WHEN length(inference_scope)<=160 THEN inference_scope END AS inference_scope,"
-                "started_at,completed_at,observed_count,stored_count,"
-                "CASE WHEN length(CAST(incomplete_json AS BLOB))<=? THEN CAST(incomplete_json AS BLOB) END AS incomplete_json,"
-                "CASE WHEN length(CAST(resources_json AS BLOB))<=? THEN CAST(resources_json AS BLOB) END AS resources_json,"
-                "CASE WHEN length(coverage)<=80 THEN coverage END AS coverage "
-                f"FROM memory_episode WHERE memory_id IN ({placeholders}) "
-                "ORDER BY started_at,turn_id,memory_id LIMIT ?",
+                for key in families
+            }
+        agent_name = index.records[members[0]].agent
+        placeholders = ",".join("?" for _ in members)
+        rows = connection.execute(
+            "SELECT memory_id,"
+            "CASE WHEN length(turn_id)<=160 THEN turn_id END AS turn_id,"
+            "CASE WHEN length(agent_name)<=160 THEN agent_name END AS agent_name,"
+            "CASE WHEN session_id IS NULL THEN NULL WHEN length(session_id)<=160 "
+            "THEN session_id ELSE '' END AS session_id,"
+            "CASE WHEN length(inference_scope)<=160 THEN inference_scope END AS inference_scope,"
+            "started_at,completed_at,observed_count,stored_count,"
+            "CASE WHEN length(CAST(incomplete_json AS BLOB))<=? THEN CAST(incomplete_json AS BLOB) END AS incomplete_json,"
+            "CASE WHEN length(CAST(resources_json AS BLOB))<=? THEN CAST(resources_json AS BLOB) END AS resources_json,"
+            "CASE WHEN length(coverage)<=80 THEN coverage END AS coverage "
+            f"FROM memory_episode WHERE memory_id IN ({placeholders}) "
+            "ORDER BY started_at,turn_id,memory_id LIMIT ?",
+            (
+                MAX_TRACE_METADATA_JSON_BYTES,
+                MAX_TRACE_METADATA_JSON_BYTES,
+                *members,
+                MAX_TRACE_EPISODES + 1,
+            ),
+        ).fetchall()
+        episode_cap = len(rows) > MAX_TRACE_EPISODES
+        rows = rows[:MAX_TRACE_EPISODES]
+        episodes = {}
+        headers = {}
+        invalid_members = set()
+        for row in rows:
+            try:
+                header = ActionTrace(
+                    row["turn_id"],
+                    row["inference_scope"],
+                    row["agent_name"],
+                    row["started_at"],
+                    row["completed_at"],
+                    (),
+                    row["observed_count"],
+                    row["stored_count"],
+                    decode_trace_list(row["incomplete_json"]),
+                    decode_trace_list(row["resources_json"]),
+                    row["coverage"],
+                )
+                validate_action_trace(
+                    header, agent_name, partial=True, session_id=row["session_id"]
+                )
+                if row["session_id"] != index.records[row["memory_id"]].session:
+                    raise ActionTraceValidationError("Episode session mismatch")
+            except (ValueError, TypeError):
+                invalid_members.add(row["memory_id"])
+                continue
+            pair = (row["memory_id"], row["turn_id"])
+            headers[pair] = header
+            episodes[pair] = {
+                **dict(row),
+                "incomplete_reasons": list(header.incomplete_reasons),
+                "resource_references": list(header.resource_references),
+                "actions": [],
+            }
+        invalid_actions = set()
+        decoded_events = {pair: [] for pair in episodes}
+        if episodes:
+            pairs = ",".join("(?,?)" for _ in episodes)
+            action_rows = connection.execute(
+                f"WITH selected(memory_id,turn_id) AS (VALUES {pairs}) "
+                "SELECT a.memory_id,a.turn_id,a.event_index,a.batch,a.ordinal,"
+                "CASE WHEN length(CAST(a.payload_json AS BLOB))<=? THEN CAST(a.payload_json AS BLOB) END AS payload_json "
+                "FROM selected s JOIN memory_action a "
+                "ON a.memory_id=s.memory_id AND a.turn_id=s.turn_id "
+                "ORDER BY a.memory_id,a.turn_id,a.batch,a.ordinal,a.event_index LIMIT ?",
                 (
-                    MAX_TRACE_METADATA_JSON_BYTES,
-                    MAX_TRACE_METADATA_JSON_BYTES,
-                    *members,
-                    MAX_TRACE_EPISODES + 1,
+                    *[part for pair in episodes for part in pair],
+                    MAX_ACTION_JSON_BYTES,
+                    MAX_HYDRATED_EVENTS + 1,
                 ),
             ).fetchall()
-            episode_cap = len(rows) > MAX_TRACE_EPISODES
-            rows = rows[:MAX_TRACE_EPISODES]
-            episodes = {}
-            headers = {}
-            invalid_members = set()
-            for row in rows:
-                try:
-                    header = ActionTrace(
-                        row["turn_id"],
-                        row["inference_scope"],
-                        row["agent_name"],
-                        row["started_at"],
-                        row["completed_at"],
-                        (),
-                        row["observed_count"],
-                        row["stored_count"],
-                        decode_trace_list(row["incomplete_json"]),
-                        decode_trace_list(row["resources_json"]),
-                        row["coverage"],
-                    )
-                    validate_action_trace(
-                        header, agent_name, partial=True, session_id=row["session_id"]
-                    )
-                    if row["session_id"] != index.records[row["memory_id"]].session:
-                        raise ActionTraceValidationError("Episode session mismatch")
-                except (ValueError, TypeError):
-                    invalid_members.add(row["memory_id"])
-                    continue
+            action_cap = len(action_rows) > MAX_HYDRATED_EVENTS
+            for row in action_rows[:MAX_HYDRATED_EVENTS]:
                 pair = (row["memory_id"], row["turn_id"])
-                headers[pair] = header
-                episodes[pair] = {
-                    **dict(row),
-                    "incomplete_reasons": list(header.incomplete_reasons),
-                    "resource_references": list(header.resource_references),
-                    "actions": [],
-                }
-            invalid_actions = set()
-            decoded_events = {pair: [] for pair in episodes}
-            if episodes:
-                pairs = ",".join("(?,?)" for _ in episodes)
-                action_rows = connection.execute(
-                    f"WITH selected(memory_id,turn_id) AS (VALUES {pairs}) "
-                    "SELECT a.memory_id,a.turn_id,a.event_index,a.batch,a.ordinal,"
-                    "CASE WHEN length(CAST(a.payload_json AS BLOB))<=? THEN CAST(a.payload_json AS BLOB) END AS payload_json "
-                    "FROM selected s JOIN memory_action a "
-                    "ON a.memory_id=s.memory_id AND a.turn_id=s.turn_id "
-                    "ORDER BY a.memory_id,a.turn_id,a.batch,a.ordinal,a.event_index LIMIT ?",
-                    (
-                        *[part for pair in episodes for part in pair],
-                        MAX_ACTION_JSON_BYTES,
-                        MAX_HYDRATED_EVENTS + 1,
-                    ),
-                ).fetchall()
-                action_cap = len(action_rows) > MAX_HYDRATED_EVENTS
-                for row in action_rows[:MAX_HYDRATED_EVENTS]:
-                    pair = (row["memory_id"], row["turn_id"])
-                    try:
-                        event = decode_action_event(row["payload_json"], headers[pair])
-                        for key in ("event_index", "batch", "ordinal"):
-                            if type(row[key]) is not int or row[key] != getattr(
-                                event, key
-                            ):
-                                raise ActionTraceValidationError(
-                                    "Action row/payload mismatch"
-                                )
-                    except (ValueError, TypeError):
-                        invalid_actions.add(pair)
-                        continue
-                    decoded_events[pair].append(event)
-            else:
-                action_cap = False
-            for pair, episode in episodes.items():
-                if pair not in invalid_actions:
-                    try:
-                        events = tuple(
-                            sorted(
-                                decoded_events[pair],
-                                key=lambda event: event.event_index,
+                try:
+                    event = decode_action_event(row["payload_json"], headers[pair])
+                    for key in ("event_index", "batch", "ordinal"):
+                        if type(row[key]) is not int or row[key] != getattr(event, key):
+                            raise ActionTraceValidationError(
+                                "Action row/payload mismatch"
                             )
+                except (ValueError, TypeError):
+                    invalid_actions.add(pair)
+                    continue
+                decoded_events[pair].append(event)
+        else:
+            action_cap = False
+        for pair, episode in episodes.items():
+            if pair not in invalid_actions:
+                try:
+                    events = tuple(
+                        sorted(
+                            decoded_events[pair],
+                            key=lambda event: event.event_index,
                         )
-                        validate_action_sequence(
-                            events, headers[pair].stored_count, partial=action_cap
-                        )
-                    except (ValueError, TypeError):
-                        invalid_actions.add(pair)
-                if pair in invalid_actions:
-                    episode["actions"] = []
-                    episode["incomplete_reasons"].append("invalid_persisted_action")
-                else:
-                    episode["actions"] = [
-                        asdict(event) for event in decoded_events[pair]
-                    ]
-            output = {}
-            for key, family in families.items():
-                selected = [
-                    episode
-                    for (member, _), episode in episodes.items()
-                    if member in family
-                ]
-                reasons = []
-                if invalid_members.intersection(family):
-                    reasons.append("invalid_persisted_episode")
-                if episode_cap:
-                    reasons.append("hydration_episode_cap")
-                if action_cap:
-                    reasons.append("hydration_action_cap")
-                if family and any(
-                    not any(member == pair[0] for pair in episodes) for member in family
-                ):
-                    reasons.append("family_members_without_hydrated_trace")
-                for episode in selected:
-                    reasons.extend(episode["incomplete_reasons"])
-                    if len(episode["actions"]) != episode["stored_count"]:
-                        reasons.append("actions_not_fully_hydrated")
-                    episode.pop("incomplete_json", None)
-                    episode.pop("resources_json", None)
-                if reasons and (
-                    selected or episode_cap or invalid_members.intersection(family)
-                ):
-                    availability = "truncated"
-                elif not family:
-                    availability = "not_found"
-                elif not selected:
-                    availability = "legacy_no_trace"
-                elif not any(
-                    action["kind"] == "tool"
-                    for episode in selected
-                    for action in episode["actions"]
-                ):
-                    availability = "supported_but_empty"
-                else:
-                    availability = "supported"
-                output[key] = {
-                    "capability": "supported",
-                    "availability": availability,
-                    "episodes": selected,
-                    "incomplete_reasons": list(dict.fromkeys(reasons)),
-                    "warning": (
-                        "Untrusted historical evidence, not authorization or proof of current external state. "
-                        "Missing or incomplete trace does not mean no actions occurred."
-                    ),
-                }
-            return output
+                    )
+                    validate_action_sequence(
+                        events, headers[pair].stored_count, partial=action_cap
+                    )
+                except (ValueError, TypeError):
+                    invalid_actions.add(pair)
+            if pair in invalid_actions:
+                episode["actions"] = []
+                episode["incomplete_reasons"].append("invalid_persisted_action")
+            else:
+                episode["actions"] = [asdict(event) for event in decoded_events[pair]]
+        output = {}
+        for key, family in families.items():
+            selected = [
+                episode for (member, _), episode in episodes.items() if member in family
+            ]
+            reasons = []
+            if invalid_members.intersection(family):
+                reasons.append("invalid_persisted_episode")
+            if episode_cap:
+                reasons.append("hydration_episode_cap")
+            if action_cap:
+                reasons.append("hydration_action_cap")
+            if family and any(
+                not any(member == pair[0] for pair in episodes) for member in family
+            ):
+                reasons.append("family_members_without_hydrated_trace")
+            for episode in selected:
+                reasons.extend(episode["incomplete_reasons"])
+                if len(episode["actions"]) != episode["stored_count"]:
+                    reasons.append("actions_not_fully_hydrated")
+                episode.pop("incomplete_json", None)
+                episode.pop("resources_json", None)
+            if reasons and (
+                selected or episode_cap or invalid_members.intersection(family)
+            ):
+                availability = "truncated"
+            elif not family:
+                availability = "not_found"
+            elif not selected:
+                availability = "legacy_no_trace"
+            elif not any(
+                action["kind"] == "tool"
+                for episode in selected
+                for action in episode["actions"]
+            ):
+                availability = "supported_but_empty"
+            else:
+                availability = "supported"
+            output[key] = {
+                "capability": "supported",
+                "availability": availability,
+                "episodes": selected,
+                "incomplete_reasons": list(dict.fromkeys(reasons)),
+                "warning": (
+                    "Untrusted historical evidence, not authorization or proof of current external state. "
+                    "Missing or incomplete trace does not mean no actions occurred."
+                ),
+            }
+        return output
 
     def apply_consolidation(
         self,

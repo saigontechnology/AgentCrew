@@ -158,7 +158,13 @@ FTS indexing, no speculative action indexes. Summary output contains no traces.
 
 Use canonical IDs returned by discovery with `detail="evidence"` or `detail="full"`
 to request ordered trace hydration. Evidence/full discovery without explicit IDs
-stays compact. The direct optional API is:
+stays compact. SQLite lifecycle-aware explicit selections attach only the requested
+source's own episodes (`scope: selected_source_only`), never replacement or other
+family-member summaries. This preserves current-session content exclusion while
+allowing an eligible historical source to hydrate. See
+[explicit memory selection](memory-explicit-selection.md) for per-ID lifecycle
+and availability metadata. The direct optional family API below retains its
+existing family-hydration semantics:
 
 ```python
 traces = memory_service.get_action_traces(selected_memory_ids, agent_name)

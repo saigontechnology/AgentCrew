@@ -300,6 +300,12 @@ class FamilyIndex:
             finished.update(trail)
         return MemoryFamily(roots[0], tuple(sorted(members)))
 
+    def family(self, seed: str) -> MemoryFamily | None:
+        """Validate one found component without widening the caller's authority."""
+        if seed not in self.records:
+            return None
+        return self._family(self._members(seed))
+
     def resolve(self, seeds: list[str]) -> tuple[str, ...]:
         """Resolve every found component before returning any deletion IDs."""
         resolved: set[str] = set()

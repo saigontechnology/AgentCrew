@@ -232,3 +232,21 @@ class MemorySearchHit:
 class MemorySearchResult:
     hits: tuple[MemorySearchHit, ...] = ()
     warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MemorySelection:
+    """One requested canonical ID, with scoped lifecycle and content availability."""
+
+    memory_id: str
+    availability: str
+    hit: MemorySearchHit | None = None
+    document: str | None = None
+    lifecycle: str | None = None
+    superseded_by: str | None = None
+    superseded_by_current_session: bool | None = None
+    replacement_content_availability: str | None = None
+    consolidated_memory_id: str | None = None
+    consolidated_memory_current_session: bool | None = None
+    consolidated_record_availability: str | None = None
+    action_trace: dict[str, Any] | None = None

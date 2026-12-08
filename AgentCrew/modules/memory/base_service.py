@@ -10,6 +10,7 @@ from .types import (
     MemoryQuery,
     MemorySearchHit,
     MemorySearchResult,
+    MemorySelection,
 )
 
 _current_memory_session: ContextVar[str | None] = ContextVar(
@@ -255,6 +256,12 @@ class BaseMemoryService(ABC):
             score=0.0,
         )
         return MemorySearchResult((hit,))
+
+    def select_memories(
+        self, query: MemoryQuery, detail: str
+    ) -> tuple[MemorySelection, ...] | None:
+        """Optional atomic lifecycle-aware selection; None keeps the legacy path."""
+        return None
 
     supports_action_trace = False
 

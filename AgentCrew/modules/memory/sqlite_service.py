@@ -17,7 +17,7 @@ from .memory_record_builder import BuiltMemoryRecord, build_consolidation_query
 from .memory_worker import MemoryWorker
 from .retrieval import MemorySearchCoordinator, _words, format_search_result
 from .sqlite_repository import SQLiteMemoryRepository
-from .types import MemoryQuery, MemoryRecord, MemorySearchResult
+from .types import MemoryQuery, MemoryRecord, MemorySearchResult, MemorySelection
 
 if TYPE_CHECKING:
     from AgentCrew.modules.llm.base import BaseLLMService
@@ -268,6 +268,12 @@ class SQLiteMemoryService(BaseMemoryService):
 
     def search_structured(self, query: MemoryQuery) -> MemorySearchResult:
         return self._coordinator.search(query)
+
+    def select_memories(
+        self, query: MemoryQuery, detail: str
+    ) -> tuple[MemorySelection, ...]:
+        """Read explicitly selected historical sources without substituting roots."""
+        return self._repository.select_memories(query, detail)
 
     def get_memory_documents(
         self,

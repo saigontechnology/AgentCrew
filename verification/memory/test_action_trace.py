@@ -600,7 +600,9 @@ async def test_summary_discovery_vs_selected_evidence_and_full_hydration(service
     repository.persist_turn(record(), "op", trace(service.action_trace_collector))
     handler = get_memory_retrieve_tool_handler(MemoryToolContext("Engineer", service))
     with patch.object(
-        service, "get_action_traces", wraps=service.get_action_traces
+        service._repository,
+        "_read_action_traces",
+        wraps=service._repository._read_action_traces,
     ) as hydrate:
         summary = await handler(query="fictional widget", detail="summary")
         assert "ActionTrace:" not in summary
@@ -825,7 +827,9 @@ async def test_hydration_failure_preserves_full_memory_text(service):
     )
     handler = get_memory_retrieve_tool_handler(MemoryToolContext("Engineer", service))
     with patch.object(
-        service, "get_action_traces", side_effect=SQLiteMemoryError("fictional")
+        service._repository,
+        "_read_action_traces",
+        side_effect=SQLiteMemoryError("fictional"),
     ):
         result = await handler(
             query="fictional widget", detail="full", memory_ids=["memory"]
