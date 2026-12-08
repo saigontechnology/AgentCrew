@@ -38,6 +38,7 @@ from .constants import (
     RICH_STYLE_YELLOW_BOLD,
 )
 from .diff_display import DiffDisplay
+from .ui_effects import format_elapsed
 
 if TYPE_CHECKING:
     from .console_ui import ConsoleUI
@@ -142,7 +143,12 @@ class DisplayHandlers:
         title_length = len(title) + 1 if title else 0
         time = ""
         if with_time:
-            time = f" {datetime.now().strftime('%H:%M:%S')} ──"
+            time = f" {datetime.now().strftime('%H:%M:%S')}"
+            if title.strip() == "👤 YOU:":
+                elapsed = self._ui.ui_effects.last_turn_elapsed
+                if elapsed is not None:
+                    time += f" · Last run {format_elapsed(elapsed)}"
+            time += " ──"
         self.console.print(
             " ─"
             + title

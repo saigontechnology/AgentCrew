@@ -44,6 +44,19 @@ def format_elapsed(seconds: float) -> str:
 
 
 @dataclass
+class TurnTimer:
+    """Track one complete turn independently of animation lifetimes."""
+
+    started_at: float
+    completed_at: float | None = None
+
+    @property
+    def elapsed(self) -> float:
+        end = self.completed_at if self.completed_at is not None else time.monotonic()
+        return max(0.0, end - self.started_at)
+
+
+@dataclass
 class DelegateRun:
     agent_name: str
     description: str
@@ -128,6 +141,8 @@ class UIEffects:
         self.live = None
         self._loading_stop_event = None
         self._loading_thread = None
+        self._turn_timer: TurnTimer | None = None
+        self.last_turn_elapsed: float | None = None
         self._visible_buffer = -1
         self._tracking_buffer = 0
         self.message_handler = console_ui.message_handler
@@ -185,7 +200,21 @@ class UIEffects:
 
         return result
 
-    def _loading_animation(self, stop_event):
+    def begin_turn(self) -> TurnTimer:
+        """Start a new turn clock before processing the submitted message."""
+        timer = TurnTimer(started_at=time.monotonic())
+        self._turn_timer = timer
+        return timer
+
+    def finish_turn(self, timer: TurnTimer):
+        """Freeze the submitted turn duration without depending on UI events."""
+        if timer.completed_at is None:
+            timer.completed_at = time.monotonic()
+        if self._turn_timer is timer:
+            self.last_turn_elapsed = timer.elapsed
+            self._turn_timer = None
+
+    def _loading_animation(self, stop_event, timer: TurnTimer | None = None):
         """Display a loading animation in the terminal."""
         fun_words = [
             "Pondering",
@@ -211,14 +240,15 @@ class UIEffects:
         tip_timer = 0.0
         tip_interval = 5.0
         gradient_offset = 0.0
-        start = time.monotonic()
+        if timer is None:
+            timer = TurnTimer(started_at=time.monotonic())
 
         with Live(
             "", console=self.console, auto_refresh=True, refresh_per_second=30
         ) as live:
             while not stop_event.is_set():
                 spin = next(self.spinner)
-                elapsed = format_elapsed(time.monotonic() - start)
+                elapsed = format_elapsed(timer.elapsed)
                 tip_line = self._gradient_text(
                     f"  💡 {tips[tip_index]}", gradient_offset
                 )
@@ -423,7 +453,8 @@ class UIEffects:
 
         self._loading_stop_event = threading.Event()
         self._loading_thread = threading.Thread(
-            target=self._loading_animation, args=(self._loading_stop_event,)
+            target=self._loading_animation,
+            args=(self._loading_stop_event, self._turn_timer),
         )
         self._loading_thread.daemon = True
         self._loading_thread.start()

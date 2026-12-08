@@ -102,13 +102,24 @@ class ConsoleUI:
         return self.runtime.run(execute())
 
     async def _process_turn(self, user_input: str):
-        should_exit, was_cleared = await self.message_handler.process_user_input(
-            user_input
+        animate = not user_input.startswith("/") or user_input.startswith(
+            ("/file ", "/consolidate ", "/agent ", "/model ", "/learn", "/retry")
         )
-        if should_exit or was_cleared or not self.message_handler.agent.history:
-            return should_exit, True, None, TokenUsage()
-        response, usage = await self.message_handler.get_assistant_response()
-        return False, False, response, usage
+        timer = self.ui_effects.begin_turn() if animate else None
+        try:
+            if animate:
+                self.start_loading_animation()
+            should_exit, was_cleared = await self.message_handler.process_user_input(
+                user_input
+            )
+            if should_exit or was_cleared or not self.message_handler.agent.history:
+                return should_exit, True, None, TokenUsage()
+            response, usage = await self.message_handler.get_assistant_response()
+            return False, False, response, usage
+        finally:
+            if timer is not None:
+                self.ui_effects.finish_turn(timer)
+                self.stop_loading_animation()
 
     def load_conversation(self, conversation_id: str):
         """Load history and select its agent on the session's runtime."""
@@ -1131,19 +1142,6 @@ class ConsoleUI:
                                 )
                             )
                         continue
-
-                    # Start loading animation while waiting for response
-                    if not user_input.startswith("/") or user_input.startswith(
-                        (
-                            "/file ",
-                            "/consolidate ",
-                            "/agent ",
-                            "/model ",
-                            "/learn",
-                            "/retry",
-                        )
-                    ):
-                        self.start_loading_animation()
 
                     # Process user input and commands
                     should_exit, was_cleared, assistant_response, token_usage = (
