@@ -1,4 +1,4 @@
-"""Offline regressions for parent reasoning in delegated Codex clarification."""
+"""Offline regressions for Codex reasoning in clarification and agent actions."""
 
 import socket
 from types import SimpleNamespace
@@ -6,18 +6,20 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from AgentCrew.modules.agents.prompt_evolution_service import PromptEvolutionService
 from AgentCrew.modules.agents.tools.ask import get_ask_tool_handler
 from AgentCrew.modules.agents.tools.delegate import _ParentClarificationSession
+from AgentCrew.modules.chat.consolidation import ConversationConsolidator
 from AgentCrew.modules.llm.model_registry import ModelRegistry
 from AgentCrew.modules.llm.service_manager import ServiceManager
 from AgentCrew.modules.openai_codex.service import OpenAICodexService
 
 
 class FictionalStream:
-    def __init__(self):
+    def __init__(self, text="Clarified"):
         self.events = iter(
             [
-                SimpleNamespace(type="response.output_text.delta", delta="Clarified"),
+                SimpleNamespace(type="response.output_text.delta", delta=text),
                 SimpleNamespace(
                     type="response.completed", response=SimpleNamespace(usage=None)
                 ),
@@ -144,3 +146,73 @@ async def test_parent_clarification_inherits_and_refreshes_effort(
     assert source.history == []
     await session.close()
     codex.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effort", [None, "low", "high", "max"])
+@pytest.mark.parametrize("action", ["consolidate", "evolve_analysis", "evolve_revision"])
+async def test_codex_agent_actions_preserve_current_effort(codex, effort, action):
+    codex.reasoning_effort = effort
+    agent = SimpleNamespace(
+        name="Fictional agent",
+        description="Fictional validation specialist",
+        llm=codex,
+        get_system_prompt=lambda: "Fictional agent role: preserve {cwd} in revisions.",
+    )
+    evolution = PromptEvolutionService()
+    if action == "consolidate":
+        text = "Fictional conversation summary"
+    elif action == "evolve_analysis":
+        text = '{"summary": "Fictional improvement"}'
+    else:
+        text = "Fictional revised agent role: preserve {cwd} and validate inputs carefully."
+    codex.client.responses.create.side_effect = lambda **_: FictionalStream(text)
+
+    if action == "consolidate":
+        result = await ConversationConsolidator(codex).generate_summary(
+            [{"role": "user", "content": "Fictional conversation"}]
+        )
+        assert result == text
+    elif action == "evolve_analysis":
+        result = await evolution._run_analysis(
+            agent,
+            [{"id": "fictional", "document": "<MEMORY><NOTE>Validate inputs</NOTE></MEMORY>"}],
+        )
+        assert result == {"summary": "Fictional improvement"}
+    else:
+        result = await evolution.build_revised_prompt(agent, "Validate inputs")
+        assert result == text
+
+    request = codex.client.responses.create.call_args.kwargs
+    assert request.get("reasoning") == (
+        {"effort": effort} if effort is not None else None
+    )
+    assert codex.reasoning_effort == effort
+    codex.client.responses.create.assert_awaited_once()
+    codex.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parent_effort", [None, "low", "high", "max"])
+async def test_codex_auxiliary_request_uses_selected_model_default(
+    codex, monkeypatch, parent_effort
+):
+    from AgentCrew.modules.llm.model_definitions.openai_codex import OPENAI_CODEX_MODELS
+
+    model = next(model for model in OPENAI_CODEX_MODELS if model.id == "gpt-6-luna")
+    registry = SimpleNamespace(
+        get_model=lambda key: model if key == "openai_codex/gpt-6-luna" else None,
+        get_models_by_provider=lambda provider: [model] if provider == "openai_codex" else [],
+    )
+    monkeypatch.setattr(ModelRegistry, "get_instance", lambda: registry)
+    manager = ServiceManager.__new__(ServiceManager)
+    manager.initialize_standalone_service_for_model = Mock(return_value=codex)
+    parent = SimpleNamespace(provider_name="openai_codex", reasoning_effort=parent_effort)
+
+    auxiliary = manager.initialize_auxiliary_service(parent)
+    assert await auxiliary.process_message("Fictional background task") == "Clarified"
+
+    request = codex.client.responses.create.call_args.kwargs
+    assert request["model"] == "gpt-6-luna"
+    assert request["reasoning"] == {"effort": model.default_reasoning}
+    assert parent.reasoning_effort == parent_effort

@@ -400,7 +400,7 @@ class ServiceManager:
     def initialize_auxiliary_service(
         self, primary: BaseLLMService, provider_override: str | None = None
     ) -> BaseLLMService:
-        """Create a fresh lightweight background client without interactive defaults."""
+        """Create a fresh background client with model-appropriate reasoning."""
         from AgentCrew.modules.llm.auxiliary_model_selection import (
             resolve_auxiliary_model,
         )
@@ -417,13 +417,19 @@ class ServiceManager:
                 service = self.initialize_standalone_service_for_model(model)
                 service.provider_name = model.provider
                 service.model = model.id
+                if model.default_reasoning is not None:
+                    apply_reasoning_to_service(
+                        service, model.default_reasoning, explicit=False
+                    )
             else:
                 service = self.initialize_standalone_service(
                     getattr(primary, "_service_family", None) or primary.provider_name
                 )
                 service.provider_name = primary.provider_name
                 service.model = primary.model
-            apply_reasoning_to_service(service, "none", explicit=False)
+                for attribute in ("reasoning_effort", "thinking_enabled", "thinking_budget"):
+                    if hasattr(primary, attribute):
+                        setattr(service, attribute, getattr(primary, attribute))
         except Exception:
             self.close_service(service)
             raise

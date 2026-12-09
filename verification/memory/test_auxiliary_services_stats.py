@@ -21,6 +21,7 @@ from AgentCrew.modules.llm.auxiliary_model_selection import (
 )
 from AgentCrew.modules.llm.model_registry import PROVIDER_MODEL_MODULES, ModelRegistry
 from AgentCrew.modules.llm.model_selection import RuntimeModelInput
+from AgentCrew.modules.llm.reasoning_selection import adapt_reason_effort
 from AgentCrew.modules.llm.service_manager import ServiceManager
 from AgentCrew.modules.llm.types import Model
 
@@ -135,8 +136,11 @@ def test_model_service_matrix_preserves_auth_selection_and_isolation(
     assert identity["service_family"] == expected.resolved_service_name()
     assert auxiliary.auth_marker == main.auth_marker
     assert main.reasoning_effort == "high"
-    assert auxiliary.thinking[-1] in ("none", "0")
-    assert "high" not in auxiliary.thinking
+    assert auxiliary.thinking == (
+        [adapt_reason_effort(auxiliary, expected.default_reasoning)]
+        if expected.default_reasoning is not None
+        else []
+    )
 
 
 @pytest.mark.parametrize(
@@ -215,7 +219,7 @@ def test_stats_snapshot_codex_primary_and_memory(routing):
     assert report == (
         "LLM-backed service roles (instantiated local services):\n"
         "  Primary/current chat: provider=openai_codex | service=openai_codex (FakeService) | model=openai_codex/gpt-6.1-sol\n"
-        "  Memory extraction: provider=openai_codex | service=openai_codex (FakeService) | model=openai_codex/gpt-5.4-mini\n"
+        "  Memory extraction: provider=openai_codex | service=openai_codex (FakeService) | model=openai_codex/gpt-6-luna\n"
         "  Tool-result summary: not configured"
     )
     assert "same as primary" not in report
@@ -312,6 +316,9 @@ def configured_setup(monkeypatch, tmp_path, routing):
         def __init__(self, *args, **kwargs):
             self.llm_service = kwargs.get("llm_service")
 
+        def enable_action_trace(self, registry):
+            self.action_trace_registry = registry
+
         @staticmethod
         def get_instance():
             return Empty()
@@ -358,6 +365,9 @@ def configured_setup(monkeypatch, tmp_path, routing):
     monkeypatch.setattr(AgentManager, "get_instance", lambda: SimpleNamespace())
     instance = setup.ApplicationSetup.__new__(setup.ApplicationSetup)
     instance._standalone_llm_services = []
+    instance._memory_service = None
+    instance._memory_llm_service = None
+    instance._memory_shutdown_task = None
     return instance, manager, resolve, settings
 
 

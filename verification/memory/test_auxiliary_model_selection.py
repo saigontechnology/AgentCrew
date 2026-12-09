@@ -13,6 +13,7 @@ from AgentCrew.modules.llm.auxiliary_model_selection import (
     resolve_auxiliary_model,
 )
 from AgentCrew.modules.llm.model_registry import PROVIDER_MODEL_MODULES, ModelRegistry
+from AgentCrew.modules.llm.reasoning_selection import adapt_reason_effort
 from AgentCrew.modules.llm.service_manager import ServiceManager
 from AgentCrew.modules.llm.types import Model
 
@@ -99,13 +100,17 @@ def test_all_preferences_bind_to_the_selected_model_family(manager, registry, pr
     model = registry.get_model(AUXILIARY_MODEL_PREFERENCES[provider])
     assert service._service_family == model.resolved_service_name()
     assert (service.provider_name, service.model) == (model.provider, model.id)
-    assert service.thinking == (["0"] if model.provider == "claude" else ["none"])
+    assert service.thinking == (
+        [adapt_reason_effort(service, model.default_reasoning)]
+        if model.default_reasoning is not None
+        else []
+    )
     assert main.model == "gpt-5"
     assert not manager.services
 
 
 @pytest.mark.parametrize("override", [None, "openai", "google", "xai", "refuseless"])
-def test_lightweight_selection_does_not_inherit_primary_or_catalog_default(
+def test_lightweight_model_selection_does_not_inherit_primary_or_catalog_default(
     manager, registry, override
 ):
     service = manager.initialize_auxiliary_service(primary(), override)
@@ -188,7 +193,7 @@ def test_each_role_gets_a_fresh_client_without_mutating_the_primary(manager):
 
 @pytest.mark.parametrize("stage", ["creation", "model", "reasoning"])
 def test_failed_configuration_closes_new_client(manager, monkeypatch, stage):
-    service = Client("openai_response")
+    service = Client("openai_codex")
     if stage == "creation":
         factory = Mock(side_effect=RuntimeError("creation failed"))
     else:
@@ -197,17 +202,19 @@ def test_failed_configuration_closes_new_client(manager, monkeypatch, stage):
 
             class BrokenClient(Client):
                 def __setattr__(self, name, value):
-                    if name == "model" and value == "gpt-4.1-mini":
+                    if name == "model" and value == "gpt-6-luna":
                         raise RuntimeError("model failed")
                     super().__setattr__(name, value)
 
-            service = BrokenClient("openai_response")
+            service = BrokenClient("openai_codex")
             factory.return_value = service
         else:
             service.set_think = Mock(side_effect=RuntimeError("reasoning failed"))
     monkeypatch.setattr(manager, "initialize_standalone_service_for_model", factory)
     with pytest.raises(RuntimeError, match=f"{stage} failed"):
-        manager.initialize_auxiliary_service(primary())
+        manager.initialize_auxiliary_service(
+            primary("openai_codex", "gpt-6.1-sol", "openai_codex")
+        )
     assert service.closed is (stage != "creation")
     assert not manager.services
 
@@ -218,9 +225,46 @@ def test_lenient_reasoning_rejection_is_preserved(manager, monkeypatch):
     monkeypatch.setattr(
         manager, "initialize_standalone_service_for_model", lambda _model: service
     )
-    assert manager.initialize_auxiliary_service(primary()) is service
-    service.set_think.assert_called_once_with("none")
+    assert manager.initialize_auxiliary_service(
+        primary("openai_codex", "gpt-6.1-sol", "openai_codex")
+    ) is service
+    service.set_think.assert_called_once_with("high")
     assert not service.closed
+
+
+@pytest.mark.parametrize("effort", [None, "low", "medium", "max"])
+def test_registered_auxiliary_uses_own_default_not_parent_effort(manager, effort):
+    main = primary("openai_codex", "gpt-6.1-sol", "openai_codex")
+    main.reasoning_effort = effort
+
+    service = manager.initialize_auxiliary_service(main)
+
+    assert service.model == "gpt-6-luna"
+    assert service.thinking == ["high"]
+    assert main.reasoning_effort == effort
+
+
+@pytest.mark.parametrize("effort", [None, "low", "high", "max"])
+@pytest.mark.parametrize("budget", [0, 8192])
+def test_raw_fallback_inherits_effective_reasoning_without_mutating_parent(
+    manager, effort, budget
+):
+    main = primary("custom", "raw/model", "custom_response")
+    main.reasoning_effort = effort
+    main.thinking_enabled = bool(budget)
+    main.thinking_budget = budget
+
+    service = manager.initialize_auxiliary_service(main)
+
+    assert service is not main
+    assert service.reasoning_effort == effort
+    assert service.thinking_enabled is bool(budget)
+    assert service.thinking_budget == budget
+    assert service.thinking == []
+    service.reasoning_effort = "medium"
+    service.thinking_budget = 1024
+    assert main.reasoning_effort == effort
+    assert main.thinking_budget == budget
 
 
 @pytest.mark.parametrize("provider", AUXILIARY_MODEL_PREFERENCES)
@@ -244,7 +288,9 @@ async def test_configuration_failure_drains_close_on_running_loop(manager, monke
         manager, "initialize_standalone_service_for_model", lambda _model: client
     )
     with pytest.raises(RuntimeError, match="failed"):
-        manager.initialize_auxiliary_service(primary())
+        manager.initialize_auxiliary_service(
+            primary("openai_codex", "gpt-6.1-sol", "openai_codex")
+        )
     assert len(manager._pending_closes) == 1
     await manager.drain_pending_closes()
     assert client.closed

@@ -233,9 +233,12 @@ analysis. Model preferences live only in
 - `--memory-llm` remains the provider-only CLI option for all three background
   roles. Its built-in choices now also include Fireworks. The central API also
   accepts configured custom provider names and explicit endpoint-family aliases.
-- Each role gets a fresh standalone client and requests reasoning disabled via
-  the existing lenient adapter. Constructors consume that selection unchanged;
-  neither primary chat selection nor the registry's current model is mutated.
+- Each role gets a fresh standalone client and applies its selected model's
+  default reasoning through the existing adapter, rather than forcing reasoning
+  off. Models without a reasoning default keep their constructor settings. A raw
+  same-model custom fallback inherits the primary client's current reasoning
+  state. Neither primary chat selection nor the registry's current model is
+  mutated.
 - Memory and summary worker loops retain ownership of their separate clients.
   Only code analysis is application-owned when standalone ownership is enabled.
   Clients that fail configuration or role construction are closed before the
