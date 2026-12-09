@@ -199,6 +199,8 @@ class _ParentClarificationSession:
                 "say so explicitly; do not ask the user."
             )
             message = {"role": "user", "content": [{"type": "text", "text": request}]}
+            if hasattr(self.source_agent.llm, "reasoning_effort"):
+                self.llm.reasoning_effort = self.source_agent.llm.reasoning_effort
             response = await self.llm.process_message([*self.messages, message])
             if not isinstance(response, str) or not response.strip():
                 raise ValueError("Source agent returned no clarification")
