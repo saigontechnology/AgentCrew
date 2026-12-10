@@ -37,7 +37,7 @@ class ChromaMemoryService(BaseMemoryService):
         llm_service: BaseLLMService | None = None,
     ):
         self.db_path = os.getenv("MEMORYDB_PATH", MEMORY_DB_PATH)
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        os.makedirs(self.db_path, exist_ok=True)
 
         self.llm_service = llm_service
         self._collection = None

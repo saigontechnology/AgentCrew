@@ -37,3 +37,4 @@
 !test_action_trace.py
 !benchmark_action_trace.py
 !test_auxiliary_model_selection.py
+!verify_memory_paths.py
