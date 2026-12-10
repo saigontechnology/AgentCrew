@@ -125,8 +125,21 @@ class AgentCrewA2AExecutor(AgentExecutor):
 
         scope_token = bind_inference_scope(f"a2a:{owner}:{context_id}")
         memory_token = bind_memory_session(context_id)
+        task_established = context.current_task is not None
 
         try:
+            if not task_established:
+                initial_task = Task(
+                    id=task_id,
+                    context_id=context_id,
+                    status=TaskStatus(
+                        state=TaskState.TASK_STATE_SUBMITTED,
+                        timestamp=self._now_timestamp(),
+                    ),
+                )
+                await event_queue.enqueue_event(initial_task)
+                task_established = True
+
             history, pending = await asyncio.gather(
                 self.session_store.get_history(context_id, owner),
                 self.session_store.get_pending_tools(
@@ -150,17 +163,6 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 history.append(user_message)
                 await self.session_store.append_history(context_id, user_message, owner)
 
-            # Enqueue initial Task (required by v1 streaming spec)
-            initial_task = Task(
-                id=task_id,
-                context_id=context_id,
-                status=TaskStatus(
-                    state=TaskState.TASK_STATE_SUBMITTED,
-                    timestamp=self._now_timestamp(),
-                ),
-            )
-            await event_queue.enqueue_event(initial_task)
-
             # Create answer artifact state — passed through recursion
             answer_state = AnswerArtifactState(artifact_id=f"answer_{task_id}")
 
@@ -173,6 +175,8 @@ class AgentCrewA2AExecutor(AgentExecutor):
             logger.info(f"Task {task_id} asyncio task cancelled externally")
             raise
         except Exception as e:
+            if not task_established:
+                raise
             if isinstance(e, ToolLoopError):
                 logger.error("Task {} failed: {}", task_id, e)
                 await self.session_store.clear_pending_tools(

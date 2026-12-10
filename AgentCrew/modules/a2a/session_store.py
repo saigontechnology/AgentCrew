@@ -16,6 +16,8 @@ Identity rules:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
 from abc import ABC, abstractmethod
@@ -78,6 +80,102 @@ def atomic_write(path: str, data: Any) -> None:
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
+
+
+def _encode_history(history: list[dict[str, Any]]) -> list | dict:
+    """Encode only bytes-valued file attachments, without mutating messages.
+
+    Binary histories use a versioned envelope with explicit message/content
+    coordinates. Text-only histories retain the legacy list representation.
+    """
+    encoded = []
+    binary_attachments = []
+    for message_index, message in enumerate(history):
+        content = message.get("content")
+        if not isinstance(content, list):
+            encoded.append(message)
+            continue
+        encoded_content = list(content)
+        for item_index, item in enumerate(content):
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "file"
+                and isinstance(item.get("file_data"), bytes)
+            ):
+                encoded_content[item_index] = {
+                    **item,
+                    "file_data": base64.b64encode(item["file_data"]).decode("ascii"),
+                }
+                binary_attachments.append([message_index, item_index])
+        encoded.append({**message, "content": encoded_content})
+    if not binary_attachments:
+        return history
+    return {
+        "agentcrew_history_version": 1,
+        "history": encoded,
+        "binary_attachments": binary_attachments,
+    }
+
+
+def _decode_history(data: Any) -> list[dict[str, Any]]:
+    """Restore tracked binary fields; never interpret markers inside user data."""
+    if isinstance(data, list):
+        return data
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"agentcrew_history_version", "history", "binary_attachments"}
+        or type(data["agentcrew_history_version"]) is not int
+        or data["agentcrew_history_version"] != 1
+        or not isinstance(data["history"], list)
+        or not isinstance(data["binary_attachments"], list)
+        or not data["binary_attachments"]
+    ):
+        raise ValueError("Unsupported or malformed A2A history envelope")
+    history = list(data["history"])
+    seen = set()
+    for reference in data["binary_attachments"]:
+        if (
+            not isinstance(reference, list)
+            or len(reference) != 2
+            or any(type(index) is not int or index < 0 for index in reference)
+        ):
+            raise ValueError("Invalid A2A history binary attachment reference")
+        message_index, item_index = reference
+        location = (message_index, item_index)
+        if location in seen or message_index >= len(history):
+            raise ValueError("Invalid A2A history binary attachment reference")
+        seen.add(location)
+        message = history[message_index]
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list) or item_index >= len(content):
+            raise ValueError("Invalid A2A history binary attachment reference")
+        item = content[item_index]
+        if (
+            not isinstance(item, dict)
+            or item.get("type") != "file"
+            or not isinstance(item.get("file_data"), str)
+        ):
+            raise ValueError("Invalid A2A history binary attachment field")
+        try:
+            file_data = base64.b64decode(item["file_data"], validate=True)
+        except (ValueError, binascii.Error) as error:
+            raise ValueError("Invalid A2A history attachment base64") from error
+        if base64.b64encode(file_data).decode("ascii") != item["file_data"]:
+            raise ValueError("Invalid A2A history attachment base64")
+        decoded_content = list(content)
+        decoded_content[item_index] = {**item, "file_data": file_data}
+        history[message_index] = {**message, "content": decoded_content}
+    return history
+
+
+def _read_history(path: str) -> list[dict[str, Any]]:
+    """Read history through the history-only codec in the storage thread."""
+    return _decode_history(_read_json(path))
+
+
+def _write_history(path: str, history: list[dict[str, Any]]) -> None:
+    """Encode history before the existing atomic write in the storage thread."""
+    atomic_write(path, _encode_history(history))
 
 
 _TERMINAL_TASK_STATES = {
@@ -368,7 +466,7 @@ class FileSessionStore(AgentCrewSessionStore):
         async with self._lock_for(path):
             if not os.path.exists(path):
                 return []
-            return await asyncio.to_thread(_read_json, path)
+            return await asyncio.to_thread(_read_history, path)
 
     async def append_history(
         self, context_id: str, message: dict[str, Any], owner: str = "default"
@@ -377,9 +475,9 @@ class FileSessionStore(AgentCrewSessionStore):
         async with self._lock_for(path):
             history = []
             if os.path.exists(path):
-                history = await asyncio.to_thread(_read_json, path)
+                history = await asyncio.to_thread(_read_history, path)
             history.append(message)
-            await asyncio.to_thread(atomic_write, path, history)
+            await asyncio.to_thread(_write_history, path, history)
 
     async def save_pending_tools(
         self,
@@ -473,7 +571,7 @@ class RedisSessionStore(AgentCrewSessionStore):
     ) -> list[dict[str, Any]]:
         r = await self._get_redis()
         raw = await r.get(self._hk(context_id, owner))
-        return json.loads(raw) if raw else []
+        return _decode_history(json.loads(raw)) if raw else []
 
     async def append_history(
         self, context_id: str, message: dict[str, Any], owner: str = "default"
@@ -481,9 +579,9 @@ class RedisSessionStore(AgentCrewSessionStore):
         r = await self._get_redis()
         k = self._hk(context_id, owner)
         raw = await r.get(k)
-        history = json.loads(raw) if raw else []
+        history = _decode_history(json.loads(raw)) if raw else []
         history.append(message)
-        await r.setex(k, self._ttl, json.dumps(history))
+        await r.setex(k, self._ttl, json.dumps(_encode_history(history)))
 
     async def save_pending_tools(
         self,
