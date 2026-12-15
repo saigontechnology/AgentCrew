@@ -200,7 +200,7 @@ They can also be set directly as environment variables.
 | `ELEVENLABS_API_KEY` | ElevenLabs voice-synthesis credential. |
 | `CURSOR_API_KEY` | Cursor Agent SDK credential. It can also be set directly in the environment. |
 
-Refuseless uses `https://api.refuseless.com/v1` and `refuseless/<model-id>` selections. The [official SDK guide](https://docs.refuseless.com/sdks.md) documents the two GLM 5.3 models with 1,048,576-token context; AgentCrew caps each at 128,000 tokens because Refuseless pricing is not published and the cost tier is unknown. Zero-valued token prices mean **unknown**, not free. Only the two GLM models in the [published model catalog](https://docs.refuseless.com/models.md) are built in. Advanced users can supply an explicit raw `--model-id` for other IDs, but Refuseless may return `404 model_not_found` for unrecognized models. Confirm live availability and limits with Refuseless before use.
+Refuseless selections use `https://api.refuseless.com/v1` and `refuseless/<model-id>`. The built-in catalog follows the [pricing page](https://refuseless.com/pricing). AgentCrew caps effective context by input price (400,000 / 256,000 / 128,000 tokens) instead of the provider 1,048,576-token window. A raw `--model-id` can still be supplied. `kimi-3.1-pro-fast` is published on the site but is not built in because the public model retrieve endpoint did not return it.
 
 For OpenAI Codex subscription authentication, use `agentcrew chatgpt-auth`.
 That flow stores OAuth state and does not introduce another `*_API_KEY` setting.

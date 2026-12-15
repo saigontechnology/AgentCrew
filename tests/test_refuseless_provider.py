@@ -26,6 +26,59 @@ from AgentCrew.setup import PROVIDER_LIST, ApplicationSetup, common_options
 MODEL_IDS = {
     "glm-5.3-abliterated",
     "glm-5.3-flash-abliterated",
+    "deepseek-v4.1-flash-abliterated",
+    "deepseek-v4.1-flash-abliterated-fast",
+    "kimi-k3.1-pro-abliterated",
+    "qwen4-35b-abliterated",
+    "deepseek-v4.1-flash-fast",
+    "minimax-m3.1-flash",
+    "kimi-k3.1-pro",
+    "ergo-1.0",
+    "qwen4-35b",
+}
+
+EXPECTED = {
+    "glm-5.3-abliterated": ("GLM 5.3 Abliterated", 1.00, 2.00, 0.15, 256_000),
+    "glm-5.3-flash-abliterated": (
+        "GLM 5.3 Flash Abliterated",
+        0.12,
+        0.50,
+        0.025,
+        400_000,
+    ),
+    "deepseek-v4.1-flash-abliterated": (
+        "DeepSeek V4.1 Flash 1214 Abliterated",
+        0.11,
+        0.38,
+        0.019,
+        400_000,
+    ),
+    "deepseek-v4.1-flash-abliterated-fast": (
+        "DeepSeek V4.1 Flash 1017 Fast Abliterated",
+        0.12,
+        0.45,
+        0.025,
+        400_000,
+    ),
+    "kimi-k3.1-pro-abliterated": (
+        "Kimi K3.1 Pro Abliterated",
+        1.40,
+        2.80,
+        0.14,
+        256_000,
+    ),
+    "qwen4-35b-abliterated": ("Qwen4 35B Abliterated", 0.05, 0.16, 0.0075, 400_000),
+    "deepseek-v4.1-flash-fast": (
+        "DeepSeek V4.1 Flash 1017",
+        0.014,
+        0.09,
+        0.002,
+        400_000,
+    ),
+    "minimax-m3.1-flash": ("Minimax M3.1 Flash", 0.02, 0.08, 0.002, 400_000),
+    "kimi-k3.1-pro": ("Kimi K3.1 Pro", 0.25, 2.50, 0.15, 400_000),
+    "ergo-1.0": ("Ergo 1.0", 1.00, 3.00, 0.04, 256_000),
+    "qwen4-35b": ("Qwen4 35B", 0.04, 0.14, 0.007, 400_000),
 }
 
 
@@ -50,14 +103,22 @@ def test_catalog_and_qualified_ids(monkeypatch):
     assert all(
         model.resolved_service_name() == "refuseless" for model in REFUSELESS_MODELS
     )
-    assert all(model.input_token_price_1m == 0 for model in REFUSELESS_MODELS)
-    assert all(model.output_token_price_1m == 0 for model in REFUSELESS_MODELS)
-    assert all(model.cached_token_price_1m == 0 for model in REFUSELESS_MODELS)
-    assert all(model.max_context_token == 128_000 for model in REFUSELESS_MODELS)
-    assert all(
-        set(model.capabilities) == {"tool_use", "thinking", "vision", "stream"}
-        for model in REFUSELESS_MODELS
-    )
+    assert set(EXPECTED) == MODEL_IDS
+    assert REFUSELESS_MODELS[0].id == "glm-5.3-abliterated"
+    for model in REFUSELESS_MODELS:
+        assert (
+            model.name,
+            model.input_token_price_1m,
+            model.output_token_price_1m,
+            model.cached_token_price_1m,
+            model.max_context_token,
+        ) == EXPECTED[model.id]
+        assert set(model.capabilities) == (
+            {"tool_use", "thinking", "stream"}
+            if model.id == "glm-5.3-abliterated"
+            else {"tool_use", "thinking", "vision", "stream"}
+        )
+        assert model.service_name is None
 
 
 def test_key_load_detection_and_cli(monkeypatch, tmp_path):
@@ -213,10 +274,17 @@ def test_process_message_uses_off_not_none(monkeypatch):
     service = RefuselessService(api_key="dummy-offline-key")
     service.model = REFUSELESS_MODELS[0].id
 
-    async def chunks():
-        yield SimpleNamespace(choices=[], usage=None)
+    class ClosableChunks:
+        def __aiter__(self):
+            return self._iterate()
 
-    create = AsyncMock(return_value=chunks())
+        async def _iterate(self):
+            yield SimpleNamespace(choices=[], usage=None)
+
+        async def close(self):
+            return None
+
+    create = AsyncMock(return_value=ClosableChunks())
     original_client = service.client
     service.client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))

@@ -257,9 +257,9 @@ REFUSELESS_EXPECTED = {
         400_000,
     ),
     "deepseek-v4.1-flash-abliterated": (
-        "DeepSeek V4.1 Flash 1017 Abliterated",
-        0.12,
-        0.45,
+        "DeepSeek V4.1 Flash 1214 Abliterated",
+        0.11,
+        0.38,
         0.019,
         400_000,
     ),
@@ -272,11 +272,23 @@ REFUSELESS_EXPECTED = {
     ),
     "kimi-k3.1-pro-abliterated": (
         "Kimi K3.1 Pro Abliterated",
-        1.50,
-        3.00,
-        0.15,
+        1.40,
+        2.80,
+        0.14,
         256_000,
     ),
+    "qwen4-35b-abliterated": ("Qwen4 35B Abliterated", 0.05, 0.16, 0.0075, 400_000),
+    "deepseek-v4.1-flash-fast": (
+        "DeepSeek V4.1 Flash 1017",
+        0.014,
+        0.09,
+        0.002,
+        400_000,
+    ),
+    "minimax-m3.1-flash": ("Minimax M3.1 Flash", 0.02, 0.08, 0.002, 400_000),
+    "kimi-k3.1-pro": ("Kimi K3.1 Pro", 0.25, 2.50, 0.15, 400_000),
+    "ergo-1.0": ("Ergo 1.0", 1.00, 3.00, 0.04, 256_000),
+    "qwen4-35b": ("Qwen4 35B", 0.04, 0.14, 0.007, 400_000),
 }
 
 
@@ -311,8 +323,7 @@ def test_refuseless_metadata_and_lazy_registry_selection(registry, model_id, exp
     assert model.default == (model_id == DEFAULTS["refuseless"])
     assert set(model.capabilities) == (
         {"tool_use", "thinking", "stream"}
-        if model_id
-        in {"deepseek-v4.1-flash-abliterated-fast", "kimi-k3.1-pro-abliterated"}
+        if model_id == "glm-5.3-abliterated"
         else {"tool_use", "thinking", "vision", "stream"}
     )
     assert registry.set_current_model(qualified_id)
