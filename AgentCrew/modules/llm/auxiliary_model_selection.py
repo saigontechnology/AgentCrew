@@ -24,7 +24,7 @@ AUXILIARY_MODEL_PREFERENCES: dict[str, str] = {
     "together": "together/MiniMaxAI/MiniMax-M3.1-Flash",
     "opencode_go": "opencode_go/glm-5.3-flash",
     "fireworks": "fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1017",
-    "refuseless": "refuseless/glm-5.3-flash-abliterated",
+    "refuseless": "refuseless/deepseek-v4.1-flash-abliterated",
     "github_copilot": "github_copilot/claude-haiku-4.5",
     "commandcode": "commandcode/google/gemini-3.5-flash-lite",
     "openai_response": "openai/gpt-4.1-mini",
