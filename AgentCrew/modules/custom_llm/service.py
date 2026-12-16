@@ -14,7 +14,8 @@ from AgentCrew.modules.tools.input_validation import extract_tool_input_schema
 class CustomLLMService(OpenAIService):
     """Custom LLM service that can connect to any OpenAI-compatible API."""
 
-    _non_stream_reasoning_effort = "none"
+    # Omission lets the provider apply its own default, because "none" is not universally accepted.
+    _non_stream_reasoning_effort = None
 
     def __init__(
         self,
@@ -258,8 +259,12 @@ class CustomLLMService(OpenAIService):
             "extra_headers": self.extra_headers,
         }
 
-        if "thinking" in ModelRegistry.get_model_capabilities(
-            f"{self._provider_name}/{self.model}"
+        if (
+            "thinking"
+            in ModelRegistry.get_model_capabilities(
+                f"{self._provider_name}/{self.model}"
+            )
+            and self._non_stream_reasoning_effort is not None
         ):
             request_params["reasoning_effort"] = self._non_stream_reasoning_effort
         stream = await self.client.chat.completions.create(**request_params)

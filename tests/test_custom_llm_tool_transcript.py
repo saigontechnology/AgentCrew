@@ -1,6 +1,9 @@
 """Custom-provider transcript conversion without network requests."""
 
+import asyncio
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -129,3 +132,28 @@ def test_empty_assistant_wire_content_is_non_null(service, content):
 
     assert converted["content"] == " "
     assert converted["reasoning_content"] == " "
+
+
+def test_process_message_omits_reasoning_effort_for_thinking_models(service):
+    class ClosableChunks:
+        def __aiter__(self):
+            return self._iterate()
+
+        async def _iterate(self):
+            yield SimpleNamespace(choices=[], usage=None)
+
+        async def close(self):
+            return None
+
+    assert "thinking" in ModelRegistry.get_model_capabilities(
+        f"{service._provider_name}/{service.model}"
+    )
+    create = AsyncMock(return_value=ClosableChunks())
+    service.system_prompt = ""
+    service.extra_headers = None
+    service.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+
+    assert asyncio.run(service.process_message("test")) == ""
+    assert "reasoning_effort" not in create.await_args.kwargs

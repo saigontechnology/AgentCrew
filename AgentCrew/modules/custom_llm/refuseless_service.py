@@ -11,7 +11,8 @@ class RefuselessService(CustomLLMService):
     """Use Refuseless's documented reasoning vocabulary and sampling defaults."""
 
     allow_unconfigured_reasoning = True
-    _non_stream_reasoning_effort = "off"
+    # Omission uses the model reasoning_default; GLM 5.3 models reject off.
+    _non_stream_reasoning_effort = None
 
     def __init__(self, api_key: str):
         super().__init__(

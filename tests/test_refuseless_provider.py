@@ -269,7 +269,7 @@ def test_non_opt_in_unconfigured_reasoning_uses_existing_path():
     assert calls == ["none"]
 
 
-def test_process_message_uses_off_not_none(monkeypatch):
+def test_process_message_omits_reasoning_effort(monkeypatch):
     monkeypatch.setenv("REFUSELESS_API_KEY", "dummy-offline-key")
     service = RefuselessService(api_key="dummy-offline-key")
     service.model = REFUSELESS_MODELS[0].id
@@ -290,5 +290,5 @@ def test_process_message_uses_off_not_none(monkeypatch):
         chat=SimpleNamespace(completions=SimpleNamespace(create=create))
     )
     assert asyncio.run(service.process_message("test")) == ""
-    assert create.await_args.kwargs["reasoning_effort"] == "off"
+    assert "reasoning_effort" not in create.await_args.kwargs
     asyncio.run(original_client.close())
