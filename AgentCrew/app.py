@@ -635,10 +635,25 @@ class AgentCrewApplication:
                             }
                         )
 
+                        from AgentCrew.modules.llm.token_usage import (
+                            TokenUsage,
+                            record_priced_request,
+                        )
+
                         max_attempts = 4
                         attempt = 0
                         response = ""
                         token_usage = None
+                        job_requests = []
+
+                        def record_request_usage(request_usage: TokenUsage) -> None:
+                            llm = current_agent.llm
+                            record_priced_request(
+                                job_requests,
+                                request_usage,
+                                llm.provider_name if llm else "",
+                                llm.model if llm else "",
+                            )
 
                         while attempt < max_attempts:
                             attempt += 1
@@ -646,6 +661,7 @@ class AgentCrewApplication:
                                 agent=current_agent,
                                 history=history,
                                 scope_id=job_scope,
+                                request_usage_callback=record_request_usage,
                             )
                             if not output_schema or not schema_dict:
                                 break
@@ -683,7 +699,9 @@ class AgentCrewApplication:
                                     )
 
                         if token_usage_file and token_usage:
-                            from dataclasses import asdict
+                            from AgentCrew.modules.llm.token_usage import (
+                                build_token_usage_file_payload,
+                            )
 
                             def write_token_usage():
                                 if token_usage_file:
@@ -695,7 +713,13 @@ class AgentCrewApplication:
                                         exist_ok=True,
                                     )
                                     with open(token_usage_path, "w") as f:
-                                        json.dump(asdict(token_usage), f, indent=2)
+                                        json.dump(
+                                            build_token_usage_file_payload(
+                                                token_usage, job_requests
+                                            ),
+                                            f,
+                                            indent=2,
+                                        )
 
                             await asyncio.to_thread(write_token_usage)
 

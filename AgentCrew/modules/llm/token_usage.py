@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+import math
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
+from typing import Any
+
+from .types import Model
 
 
 @dataclass
@@ -125,3 +130,154 @@ class ConversationUsage:
         self.cache_creation_tokens = cache_creation_tokens
         self.total_input_tokens += total_input_tokens
         self.cost += cost
+
+
+def price_request_usage(usage: TokenUsage, model: Model) -> float:
+    """Price one completed request with the catalog formula used by LLM services.
+
+    ``cache_creation_tokens`` are not priced. There is no catalog rate, and
+    ``BaseLLMService.calculate_cost`` ignores them.
+    """
+    input_cost = (usage.input_tokens / 1_000_000) * model.input_token_price_1m
+    output_cost = (usage.output_tokens / 1_000_000) * model.output_token_price_1m
+    cached_cost = (usage.cached_tokens / 1_000_000) * model.cached_token_price_1m
+    return input_cost + output_cost + cached_cost
+
+
+def _prices_billable(model: Model) -> bool:
+    return all(
+        math.isfinite(price) and price >= 0
+        for price in (
+            model.input_token_price_1m,
+            model.output_token_price_1m,
+            model.cached_token_price_1m,
+        )
+    )
+
+
+def _finite_non_negative(value: float) -> bool:
+    return math.isfinite(value) and value >= 0
+
+
+@dataclass(frozen=True)
+class PricedJobRequests:
+    """Sum of completed requests that were all priced against catalog models."""
+
+    cost: float
+    model: str
+    models: tuple[str, ...]
+    billed_input_tokens: int
+    billed_output_tokens: int
+    billed_cached_tokens: int
+    billed_cache_creation_tokens: int
+
+
+def sum_request_usages(
+    requests: Sequence[tuple[TokenUsage, Model | None]],
+) -> PricedJobRequests | None:
+    """Sum raw per-request usage.
+
+    Returns ``None`` when any request has no catalog model, a catalog price is
+    non-finite or negative, or the summed cost is non-finite or negative.
+    ``model`` is the last request's catalog id. ``models`` is the distinct ids
+    in first-seen order, which can differ from ``model`` if an earlier model is
+    reused after a switch.
+    """
+    if not requests:
+        return None
+
+    cost = 0.0
+    billed_input_tokens = 0
+    billed_output_tokens = 0
+    billed_cached_tokens = 0
+    billed_cache_creation_tokens = 0
+    model_ids: list[str] = []
+    seen: set[str] = set()
+    last_model = ""
+    for usage, model in requests:
+        if model is None or not _prices_billable(model):
+            return None
+        cost += price_request_usage(usage, model)
+        billed_input_tokens += usage.input_tokens
+        billed_output_tokens += usage.output_tokens
+        billed_cached_tokens += usage.cached_tokens
+        billed_cache_creation_tokens += usage.cache_creation_tokens
+        model_id = f"{model.provider}/{model.id}"
+        last_model = model_id
+        if model_id not in seen:
+            seen.add(model_id)
+            model_ids.append(model_id)
+    if not _finite_non_negative(cost):
+        return None
+    return PricedJobRequests(
+        cost=cost,
+        model=last_model,
+        models=tuple(model_ids),
+        billed_input_tokens=billed_input_tokens,
+        billed_output_tokens=billed_output_tokens,
+        billed_cached_tokens=billed_cached_tokens,
+        billed_cache_creation_tokens=billed_cache_creation_tokens,
+    )
+
+
+def build_token_usage_file_payload(
+    usage: TokenUsage,
+    requests: Sequence[tuple[TokenUsage, Model | None]],
+) -> dict[str, Any]:
+    """Build the job token-usage file payload.
+
+    Existing ``TokenUsage`` fields stay exactly as ``asdict`` writes them. Cost
+    fields are added only when every completed request was priced and both
+    ``cost`` and ``total_cost`` are finite and non-negative. ``total_cost`` is
+    ``cost + usage.delegated_cost``. ``delegated_cost`` is not folded into
+    ``cost``. A catalog model with zero prices writes ``cost: 0.0``.
+    """
+    payload = asdict(usage)
+    priced = sum_request_usages(requests)
+    if priced is None:
+        return payload
+    total_cost = priced.cost + usage.delegated_cost
+    if not _finite_non_negative(total_cost):
+        return payload
+    payload["cost"] = priced.cost
+    payload["currency"] = "USD"
+    payload["model"] = priced.model
+    if len(priced.models) > 1:
+        payload["models"] = list(priced.models)
+    payload["billed_input_tokens"] = priced.billed_input_tokens
+    payload["billed_output_tokens"] = priced.billed_output_tokens
+    payload["billed_cached_tokens"] = priced.billed_cached_tokens
+    payload["billed_cache_creation_tokens"] = priced.billed_cache_creation_tokens
+    payload["total_cost"] = total_cost
+    return payload
+
+
+def lookup_catalog_model(
+    provider: str,
+    model_id: str,
+    registry: Any | None = None,
+) -> Model | None:
+    """Resolve ``provider/model_id`` after loading that provider's catalog.
+
+    ``ModelRegistry.get_model`` does not lazy-load providers skipped at startup,
+    so the provider catalog is loaded first. Custom models are already
+    registered at init as ``{provider}/{id}``.
+    """
+    if not provider or not model_id:
+        return None
+    if registry is None:
+        from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+        registry = ModelRegistry.get_instance()
+    registry.get_models_by_provider(provider)
+    return registry.get_model(f"{provider}/{model_id}")
+
+
+def record_priced_request(
+    records: list[tuple[TokenUsage, Model | None]],
+    usage: TokenUsage,
+    provider: str,
+    model_id: str,
+) -> None:
+    """Append one completed request priced against the catalog model it ran."""
+    records.append((replace(usage), lookup_catalog_model(provider, model_id)))

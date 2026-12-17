@@ -107,7 +107,7 @@ class JobAgent:
     def set_custom_system_prompt(self, prompt):
         self.system_prompts.append(prompt)
 
-    def process_messages(self, history, callback=None):
+    def process_messages(self, history, callback=None, *, tools_enabled=True):
         async def stream(_state):
             self.case.active_streams += 1
             try:
@@ -244,7 +244,7 @@ class Case:
 
     def setup_services(self, runtime, **kwargs):
         assert runtime.provider == "local"
-        assert kwargs["need_memory"] is False
+        assert kwargs["need_memory"] is True
         assert kwargs["application_owned_llms"] is True
         assert kwargs["memory_llm"] == "memory-option"
         assert kwargs["reason_effort"] == "high"
