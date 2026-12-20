@@ -565,6 +565,38 @@ class TestSetupAgentsReasoning:
         assert coder.reasoning_selection.source is ReasoningSource.RUNTIME_ARGS
         assert coder.reasoning_selection.level == "low"
         assert coder.llm.reasoning_effort == "low"
+        assert coder.configured_reason_effort is None
+
+    def test_configured_effort_kept_when_cli_overrides_live_selection(
+        self, agents_env, monkeypatch
+    ):
+        setup, _, _ = agents_env
+        monkeypatch.setattr(
+            AgentManager,
+            "load_agents_from_config",
+            lambda uri: [
+                {
+                    "name": "coder",
+                    "description": "Coder",
+                    "system_prompt": "s",
+                    "tools": [],
+                    "reason_effort": "high",
+                }
+            ],
+        )
+        runtime = RuntimeModelInput(
+            provider="openai",
+            explicit_provider=True,
+            explicit_model_id=None,
+            detected_model_id=None,
+        )
+        services = setup.setup_services(runtime, reason_effort="low", need_memory=False)
+        setup.setup_agents(
+            services, "agents.toml", runtime_model=runtime, reason_effort="low"
+        )
+        coder = AgentManager.get_instance().agents["coder"]
+        assert coder.reasoning_selection.level == "low"
+        assert coder.configured_reason_effort == "high"
 
     def test_config_beats_default(self, agents_env, monkeypatch):
         setup, _, _ = agents_env

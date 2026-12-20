@@ -1056,9 +1056,12 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                         selection, standalone=True
                     )
 
+                configured_effort = validate_reason_effort(
+                    agent_def.get("reason_effort")
+                )
                 reasoning = resolve_reasoning_selection(
                     validate_reason_effort(reason_effort),
-                    validate_reason_effort(agent_def.get("reason_effort")),
+                    configured_effort,
                     default_reasoning_for_service(agent_llm),
                 )
                 reasoning = apply_startup_reasoning(agent_llm, reasoning)
@@ -1081,6 +1084,7 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                 agent.set_system_prompt(agent_def["system_prompt"])
                 agent.model_selection = selection
                 agent.reasoning_selection = reasoning
+                agent.configured_reason_effort = configured_effort
                 if use_standalone_provider:
                     agent.set_custom_system_prompt(
                         self.agent_manager.get_remote_system_prompt()

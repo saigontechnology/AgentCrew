@@ -127,6 +127,84 @@ class UtilityCommands:
             )
         return CommandResult(handled=True, clear_flag=True)
 
+    def handle_think_delegated(self, user_input: str) -> CommandResult:
+        """Set or show session-only reasoning for local delegated clones."""
+        from AgentCrew.modules.agents.local_agent import LocalAgent
+        from AgentCrew.modules.llm.reasoning_selection import (
+            DELEGATED_COMMAND_LEVELS,
+            format_delegated_reasoning_status,
+            split_think_delegated_command,
+        )
+
+        parsed = split_think_delegated_command(user_input)
+        if parsed is None:
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=(
+                    "Usage: /think_delegated [none|low|medium|high|xhigh] [agent]"
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        level, agent_name = parsed
+        manager = self.message_handler.agent_manager
+        if level is None:
+            message = format_delegated_reasoning_status(
+                manager, getattr(self.message_handler, "agent", None)
+            )
+            self.message_handler.bus.emit_sync(
+                AppEvents.SYSTEM_MESSAGE, message=message
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        if level not in DELEGATED_COMMAND_LEVELS:
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=(
+                    f"Invalid delegated reasoning level '{level}'. "
+                    "Use one of: none, low, medium, high, xhigh."
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        if not agent_name:
+            manager.set_delegated_reasoning_global(level)
+            self.message_handler.bus.emit_sync(
+                AppEvents.SYSTEM_MESSAGE,
+                message=(
+                    f"Delegated reasoning set to {level} for all local agents. "
+                    "Per-agent overrides cleared."
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        agent = manager.get_agent(agent_name)
+        if agent is None:
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=f"Unknown agent '{agent_name}'.",
+            )
+            return CommandResult(handled=True, clear_flag=True)
+        if not isinstance(agent, LocalAgent):
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=(
+                    "This setting applies only to local agents. "
+                    f"'{agent_name}' is not a local agent."
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        manager.set_delegated_reasoning_agent(agent_name, level)
+        self.message_handler.bus.emit_sync(
+            AppEvents.SYSTEM_MESSAGE,
+            message=(
+                f"Delegated reasoning for '{agent_name}' set to {level}. "
+                "This override wins over the global delegated level."
+            ),
+        )
+        return CommandResult(handled=True, clear_flag=True)
+
     @staticmethod
     def _format_usage_percent(value: Any) -> str:
         if value is None:

@@ -381,6 +381,16 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
         )
         fresh_llm = llm_manager.initialize_standalone_service(service_name)
         fresh_llm.model = target_agent.llm.model
+        from AgentCrew.modules.llm.reasoning_selection import (
+            apply_delegated_clone_reasoning,
+        )
+
+        delegated_reasoning = apply_delegated_clone_reasoning(
+            fresh_llm,
+            agent_manager=agent_manager,
+            target_agent=target_agent,
+            source_agent=agent_manager.current_agent,
+        )
 
         clone = None
         summed_usage = TokenUsage()
@@ -463,6 +473,7 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
                 excluded_tools={"delegate", "transfer"},
                 ask_responder=parent_session.answer,
             )
+            clone.reasoning_selection = delegated_reasoning
             clone.set_system_prompt(target_agent.system_prompt or "")
             if target_agent.custom_system_prompt:
                 clone.set_custom_system_prompt(target_agent.custom_system_prompt)

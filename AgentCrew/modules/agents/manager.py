@@ -174,6 +174,8 @@ class AgentManager:
             self.context_shrink_enabled: bool = True
             self.shrink_excluded_list: list[str] = []
             self._defered_transfer: str = ""
+            self.delegated_reasoning_override: str | None = None
+            self.delegated_reasoning_agent_overrides: dict[str, str] = {}
             self._initialized = True
 
     @property
@@ -214,7 +216,21 @@ class AgentManager:
         agent = self.agents[agent_name]
         if isinstance(agent, LocalAgent):
             agent.release_llm()
+        self.clear_delegated_reasoning_agent(agent_name)
         del self.agents[agent_name]
+
+    def set_delegated_reasoning_global(self, level: str) -> None:
+        """Set the session-only level for every local delegation target."""
+        self.delegated_reasoning_override = level
+        self.delegated_reasoning_agent_overrides.clear()
+
+    def set_delegated_reasoning_agent(self, agent_name: str, level: str) -> None:
+        """Set a session-only per-agent delegated reasoning override."""
+        self.delegated_reasoning_agent_overrides[agent_name] = level
+
+    def clear_delegated_reasoning_agent(self, agent_name: str) -> None:
+        """Drop a per-agent delegated reasoning override, if present."""
+        self.delegated_reasoning_agent_overrides.pop(agent_name, None)
 
     def select_agent(self, agent_name: str) -> bool:
         """

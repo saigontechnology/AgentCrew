@@ -80,6 +80,7 @@ class LocalAgent(BaseAgent):
         self.is_remoting_mode: bool = is_remoting_mode
         self.model_selection: ModelSelection | None = None
         self.reasoning_selection: ReasoningSelection | None = None
+        self.configured_reason_effort: str | None = None
         self.token_usage = TokenUsage()
         self.conversation_usage = ConversationUsage()
         self.voice_enabled: Literal["enabled", "disabled"] = normalize_voice_enabled(

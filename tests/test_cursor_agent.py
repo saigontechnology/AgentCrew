@@ -117,9 +117,15 @@ def _isolated_manager():
     saved_agents = dict(manager.agents)
     saved_current = manager.current_agent
     saved_cursor_services = manager.cursor_services
+    saved_override = getattr(manager, "delegated_reasoning_override", None)
+    saved_agent_overrides = dict(
+        getattr(manager, "delegated_reasoning_agent_overrides", {}) or {}
+    )
     manager.agents = {}
     manager.current_agent = None
     manager.cursor_services = None
+    manager.delegated_reasoning_override = None
+    manager.delegated_reasoning_agent_overrides = {}
     try:
         yield manager
     finally:
@@ -130,6 +136,8 @@ def _isolated_manager():
         manager.agents = saved_agents
         manager.current_agent = saved_current
         manager.cursor_services = saved_cursor_services
+        manager.delegated_reasoning_override = saved_override
+        manager.delegated_reasoning_agent_overrides = saved_agent_overrides
 
 
 def _user(text: str) -> dict:

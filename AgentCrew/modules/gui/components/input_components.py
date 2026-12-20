@@ -294,6 +294,15 @@ class InputComponents:
             cursor.setPosition(len("/agent "), QTextCursor.MoveMode.KeepAnchor)
             cursor.insertText(completion)
             return
+        from AgentCrew.modules.llm.reasoning_selection import (
+            think_completion_replacement_start,
+        )
+
+        replacement_start = think_completion_replacement_start(text_to_cursor)
+        if replacement_start is not None:
+            cursor.setPosition(replacement_start, QTextCursor.MoveMode.KeepAnchor)
+            cursor.insertText(completion)
+            return
         if text_to_cursor.startswith("/"):
             # Replace the current command with the completion
             for word in text_to_cursor.split():

@@ -351,6 +351,8 @@ class ChatCompleter(Completer):
         elif text.startswith("/import_agent "):
             # Use file completer for /import_agent command (supports both file paths and URLs)
             yield from self.file_completer.get_completions(document, complete_event)
+        elif self._think_argument_completions(text) is not None:
+            yield from self.get_think_completions(document)
         elif text.startswith("/"):
             yield from self.get_command_completions(document)
 
@@ -366,6 +368,8 @@ class ChatCompleter(Completer):
                 "/debug",
                 "Show debug info (usage: /debug [agent|chat|system])",
             ),
+            ("/think_delegated", "Set session-only delegated reasoning"),
+            ("/think_delegate", "Alias for /think_delegated"),
             ("/think", "Show or set thinking budget (usage: /think [budget])"),
             ("/usage", "Show current provider usage limits"),
             (
@@ -476,6 +480,28 @@ class ChatCompleter(Completer):
                     start_position=-len(document.text),
                     display=f"{command} - {description}",
                 )
+
+    def _think_argument_completions(self, text: str) -> list[str] | None:
+        from AgentCrew.modules.agents.manager import AgentManager
+        from AgentCrew.modules.llm.reasoning_selection import (
+            local_delegation_target_names,
+            think_argument_completions,
+        )
+
+        return think_argument_completions(
+            text, local_delegation_target_names(AgentManager.get_instance())
+        )
+
+    def get_think_completions(self, document: Document):
+        from AgentCrew.modules.llm.reasoning_selection import (
+            think_completion_replacement_start,
+        )
+
+        completions = self._think_argument_completions(document.text) or []
+        start = think_completion_replacement_start(document.text)
+        partial_len = 0 if start is None else len(document.text) - start
+        for item in completions:
+            yield Completion(item, start_position=-partial_len, display=item)
 
     def get_agent_mode_completions(self, document):
         """Yield completions for /agent_mode sub-arguments."""

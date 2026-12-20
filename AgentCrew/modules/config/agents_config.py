@@ -227,6 +227,16 @@ def _reload_model_selection(agent, agent_cfg):
     return new_llm_svc, model_selection, reasoning_selection
 
 
+def _store_configured_reason_effort(agent, agent_cfg) -> None:
+    """Keep the raw config effort even when live reasoning is forced."""
+    value = agent_cfg.get("reason_effort")
+    if value is None:
+        agent.configured_reason_effort = None
+        return
+    text = str(value).strip()
+    agent.configured_reason_effort = text or None
+
+
 class AgentsConfig:
     """Manages agents.toml — CRUD, hot-reload, export, and import."""
 
@@ -331,6 +341,7 @@ class AgentsConfig:
                     else "disabled"
                 )
                 existing_agent.voice_id = agent_cfg.get("voice_id", None)
+                _store_configured_reason_effort(existing_agent, agent_cfg)
                 new_llm_svc, model_selection, reasoning_selection = (
                     _reload_model_selection(existing_agent, agent_cfg)
                 )
@@ -377,6 +388,7 @@ class AgentsConfig:
                 new_agent.set_system_prompt(system_prompt)
                 new_agent.model_selection = model_selection
                 new_agent.reasoning_selection = reasoning_selection
+                _store_configured_reason_effort(new_agent, agent_cfg)
                 new_agent.reapply_reasoning()
                 agent_manager.register_agent(new_agent)
 
@@ -442,6 +454,7 @@ class AgentsConfig:
                     else "disabled"
                 )
                 existing_agent.voice_id = agent_cfg.get("voice_id", None)
+                _store_configured_reason_effort(existing_agent, agent_cfg)
                 new_llm_svc, model_selection, reasoning_selection = (
                     _reload_model_selection(existing_agent, agent_cfg)
                 )
@@ -488,6 +501,7 @@ class AgentsConfig:
                 new_agent.set_system_prompt(system_prompt)
                 new_agent.model_selection = model_selection
                 new_agent.reasoning_selection = reasoning_selection
+                _store_configured_reason_effort(new_agent, agent_cfg)
                 new_agent.reapply_reasoning()
                 agent_manager.register_agent(new_agent)
 

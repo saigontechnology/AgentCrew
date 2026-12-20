@@ -725,7 +725,9 @@ class CursorAgent(BaseAgent):
         try:
             if _is_local_agent(target):
                 result = _run_coroutine(
-                    lambda: _delegate_to_local(self.name, target, task, context)
+                    lambda: _delegate_to_local(
+                        self.name, target, task, context, self
+                    )
                 )
             elif _is_remote_agent(target):
                 result = _run_coroutine(
@@ -968,7 +970,13 @@ async def _refuse_parent_clarification(_questions: list[dict[str, Any]]) -> str:
     return "Continue from the given task. Do not ask the parent for clarification."
 
 
-async def _delegate_to_local(source: str, target: Any, task: str, context: str) -> str:
+async def _delegate_to_local(
+    source: str,
+    target: Any,
+    task: str,
+    context: str,
+    source_agent: Any = None,
+) -> str:
     from AgentCrew.modules.agents.agent_runner import run_agent_loop
     from AgentCrew.modules.agents.local_agent import LocalAgent
     from AgentCrew.modules.llm.model_registry import ModelRegistry
@@ -983,6 +991,20 @@ async def _delegate_to_local(source: str, target: Any, task: str, context: str) 
         service_name
     )
     fresh_llm.model = target.llm.model
+    from AgentCrew.modules.agents.manager import AgentManager
+    from AgentCrew.modules.llm.reasoning_selection import (
+        apply_delegated_clone_reasoning,
+    )
+
+    manager = AgentManager.get_instance()
+    if source_agent is None:
+        source_agent = manager.get_agent(source)
+    delegated_reasoning = apply_delegated_clone_reasoning(
+        fresh_llm,
+        agent_manager=manager,
+        target_agent=target,
+        source_agent=source_agent,
+    )
     clone = LocalAgent(
         name=target.name,
         description=target.description,
@@ -993,6 +1015,7 @@ async def _delegate_to_local(source: str, target: Any, task: str, context: str) 
         excluded_tools={"delegate", "transfer"},
         ask_responder=_refuse_parent_clarification,
     )
+    clone.reasoning_selection = delegated_reasoning
     clone.set_system_prompt(target.system_prompt or "")
     if target.custom_system_prompt:
         clone.set_custom_system_prompt(target.custom_system_prompt)

@@ -27,6 +27,7 @@ COMMAND_HELP_MESSAGES = [
     "Use '/clear' to clear the conversation history.",
     "Use '/think <budget|level>' to enable extended reasoning mode.",
     "Use '/think 0' or '/think none' to disable thinking mode.",
+    "Use '/think_delegated [level] [agent]' (alias '/think_delegate') to set session-only delegated reasoning: none, low, medium, high, or xhigh. Omit the agent to set every local target.",
     "Use '/model [model_id]' to switch models or list available models.",
     "Use '/usage' to show current provider usage limits.",
     "Use '/stats' to show LLM service models and conversation token/cost statistics.",
