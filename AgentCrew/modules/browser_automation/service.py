@@ -5,20 +5,24 @@ This service provides functionality to navigate web pages, click elements,
 scroll content, and extract page information using Chrome DevTools Protocol.
 """
 
+import base64
+import os
 import time
 import urllib.parse
 import uuid
 from typing import Any
 
 import PyChromeDevTools
+import requests
 from html_to_markdown import ConversionOptions, PreprocessingOptions, convert
 from loguru import logger
 
 from AgentCrew.modules.utils.file_handler import optimize_image_data_uri
 
 from .chrome_manager import ChromeManager
-from .console_listener import ConsoleListener
+from .console_listener import ConsoleListener, connect_remote_tab
 from .element_extractor import (
+    _evaluate_elements,
     clean_markdown_images,
     extract_clickable_elements,
     extract_elements_by_text,
@@ -28,43 +32,405 @@ from .element_extractor import (
     remove_duplicate_lines,
 )
 from .js_loader import JavaScriptExecutor, js_loader
+from .targets import (
+    MAX_CREATED_PAGES,
+    BrowserPageSession,
+    DiscoveredTarget,
+    TargetRegistry,
+    assert_local_websocket,
+    connectable_target_ids,
+    parse_discovered_target,
+    rewrite_websocket,
+)
+from .visual import (
+    VisualCoordinateError,
+    VisualFrame,
+    annotate_grid,
+    assert_inside_frame,
+    clamp_to_viewport,
+    draw_crosshair,
+    image_size,
+    norm_to_css,
+    resolve_optional_point,
+    visual_image_part,
+    zoom_clip,
+)
+
+REMOTE_CONNECTION_ERROR = (
+    "Could not connect to the external CDP browser. Check --browser-cdp-url "
+    "(an HTTP(S) discovery origin), network access, and Chromium CDP support. "
+    "No local browser was launched."
+)
+UNKNOWN_TARGET_ERROR = "Browser target is unknown or not owned by AgentCrew."
+_ACTION_TEXT_LIMIT = 50
+_NO_INPUT_DESCRIPTION = "_no description_"
+
+
+def _collapsed(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _visible_action_text(text: str) -> str:
+    collapsed = _collapsed(text)
+    if _is_extractor_truncation(collapsed):
+        collapsed = collapsed[:-3].rstrip()
+    return collapsed.casefold()
+
+
+def _is_extractor_truncation(collapsed: str) -> bool:
+    return collapsed.endswith("...") and len(collapsed) - 3 == _ACTION_TEXT_LIMIT
+
+
+def _action_labels(kind: str, element: dict[str, Any]) -> list[str]:
+    if kind == "clickable":
+        text = element.get("text")
+        return [text] if isinstance(text, str) and text.strip() else []
+    labels: list[str] = []
+    description = element.get("description")
+    name = element.get("name")
+    if (
+        isinstance(description, str)
+        and description.strip()
+        and description != _NO_INPUT_DESCRIPTION
+    ):
+        labels.append(description)
+    if isinstance(name, str) and name.strip():
+        labels.append(name)
+    return labels
+
+
+def _label_matches(query: str, label: str, *, exact: bool) -> bool:
+    query_text = _visible_action_text(query)
+    label_text = _visible_action_text(label)
+    if not query_text or not label_text:
+        return False
+    if exact:
+        return query_text == label_text
+    if query_text in label_text:
+        return True
+    collapsed = _collapsed(label)
+    return _is_extractor_truncation(collapsed) and query_text.startswith(label_text)
+
+
+def _select_action_target(
+    kind: str, text: str, elements: list[dict[str, Any]]
+) -> dict[str, Any]:
+    exact: list[tuple[dict[str, Any], str]] = []
+    partial: list[tuple[dict[str, Any], str]] = []
+    for element in elements:
+        if not isinstance(element, dict):
+            continue
+        xpath = element.get("xpath")
+        if not isinstance(xpath, str) or not xpath:
+            continue
+        labels = _action_labels(kind, element)
+        exact_label = next(
+            (label for label in labels if _label_matches(text, label, exact=True)),
+            None,
+        )
+        if exact_label is not None:
+            exact.append((element, exact_label))
+            continue
+        partial_label = next(
+            (label for label in labels if _label_matches(text, label, exact=False)),
+            None,
+        )
+        if partial_label is not None:
+            partial.append((element, partial_label))
+    chosen = exact or partial
+    if len(chosen) == 1:
+        element, label = chosen[0]
+        return {"success": True, "element": element, "text": label}
+    if not chosen:
+        return {
+            "success": False,
+            "error": f"No visible {kind} element matches {text!r}.",
+        }
+    candidates = [label for _, label in chosen[:5]]
+    joined = "; ".join(candidates)
+    return {
+        "success": False,
+        "error": (
+            f"Multiple {kind} elements match {text!r}. Do not guess. "
+            f"Candidates: {joined}"
+        ),
+        "candidates": candidates,
+    }
+
+
+def _runtime_evaluate_value(result: Any) -> Any:
+    payload: Any = None
+    if isinstance(result, tuple) and len(result) >= 2:
+        payload = result[1]
+    elif isinstance(result, dict):
+        payload = result
+    if isinstance(payload, list):
+        payload = payload[0] if payload else None
+    if not isinstance(payload, dict):
+        return None
+    inner = payload.get("result", {})
+    if isinstance(inner, dict) and "result" in inner:
+        inner = inner.get("result", {})
+    if isinstance(inner, dict):
+        return inner.get("value")
+    return None
 
 
 class BrowserAutomationService:
     """Service for browser automation using Chrome DevTools Protocol."""
 
-    def __init__(self, debug_port: int = 9222):
+    def __init__(self, debug_port: int = 9222, cdp_url: str | None = None):
         """
         Initialize browser automation service.
 
         Args:
-            debug_port: Port for Chrome DevTools Protocol
+            debug_port: Port for locally launched Chrome DevTools Protocol
+            cdp_url: External HTTP(S) CDP discovery origin; overrides the environment
         """
 
         self.debug_port = debug_port
-        self.chrome_manager = ChromeManager(debug_port=debug_port)
-        self.chrome_interface: PyChromeDevTools.ChromeInterface | None = None
+        self._cdp_url = (
+            cdp_url
+            if cdp_url is not None
+            else os.getenv("AGENTCREW_BROWSER_CDP_URL") or None
+        )
+        self._remote_target_id: str | None = None
+        self._remote_base_url: str | None = None
+        self.chrome_manager = (
+            None if self._cdp_url is not None else ChromeManager(debug_port=debug_port)
+        )
+        self._registry = TargetRegistry()
+        self._active_session: BrowserPageSession | None = None
+        self._operation_session: BrowserPageSession | None = None
+        self._discovery_cache: dict[str, DiscoveredTarget] = {}
+        self._primary_listener_used = False
+        self._chrome_interface: PyChromeDevTools.ChromeInterface | None = None
+        self._uuid_to_xpath_mapping: dict[str, str] = {}
+        self._xpath_to_uuid_mapping: dict[str, str] = {}
         self._is_initialized = False
-        self.uuid_to_xpath_mapping: dict[str, str] = {}
-        self.xpath_to_uuid_mapping: dict[str, str] = {}
         self._last_page_content: str = ""
-        self._console_listener = ConsoleListener(debug_port=debug_port)
+        self._visual_frames: dict[str, VisualFrame] = {}
+        self._console_listener_impl = ConsoleListener(debug_port=debug_port)
+
+    @property
+    def chrome_interface(self) -> PyChromeDevTools.ChromeInterface | None:
+        session = getattr(self, "_operation_session", None)
+        if session is not None:
+            return session.chrome_interface
+        return getattr(self, "_chrome_interface", None)
+
+    @chrome_interface.setter
+    def chrome_interface(self, value: PyChromeDevTools.ChromeInterface | None) -> None:
+        session = getattr(self, "_operation_session", None)
+        if session is not None:
+            session.chrome_interface = value
+            return
+        self._chrome_interface = value
+        active = getattr(self, "_active_session", None)
+        if active is not None:
+            active.chrome_interface = value
+
+    @property
+    def uuid_to_xpath_mapping(self) -> dict[str, str]:
+        session = getattr(self, "_operation_session", None)
+        if session is not None:
+            return session.uuid_to_xpath_mapping
+        return getattr(self, "_uuid_to_xpath_mapping", {})
+
+    @uuid_to_xpath_mapping.setter
+    def uuid_to_xpath_mapping(self, value: dict[str, str]) -> None:
+        session = getattr(self, "_operation_session", None)
+        if session is not None:
+            session.uuid_to_xpath_mapping = value
+            return
+        self._uuid_to_xpath_mapping = value
+        active = getattr(self, "_active_session", None)
+        if active is not None:
+            active.uuid_to_xpath_mapping = value
+
+    @property
+    def xpath_to_uuid_mapping(self) -> dict[str, str]:
+        session = getattr(self, "_operation_session", None)
+        if session is not None:
+            return session.xpath_to_uuid_mapping
+        return getattr(self, "_xpath_to_uuid_mapping", {})
+
+    @xpath_to_uuid_mapping.setter
+    def xpath_to_uuid_mapping(self, value: dict[str, str]) -> None:
+        session = getattr(self, "_operation_session", None)
+        if session is not None:
+            session.xpath_to_uuid_mapping = value
+            return
+        self._xpath_to_uuid_mapping = value
+        active = getattr(self, "_active_session", None)
+        if active is not None:
+            active.xpath_to_uuid_mapping = value
+
+    @property
+    def _console_listener(self) -> ConsoleListener:
+        session = getattr(self, "_operation_session", None)
+        if session is not None and session.console_listener is not None:
+            return session.console_listener
+        return self._console_listener_impl
+
+    @_console_listener.setter
+    def _console_listener(self, value: ConsoleListener) -> None:
+        self._console_listener_impl = value
 
     def _reset_browser_state(self, cleanup_chrome: bool = True):
+        self._operation_session = None
+        sessions = list(self._registry.sessions.values())
+        listeners = [self._console_listener_impl]
+        listeners.extend(
+            session.console_listener
+            for session in sessions
+            if session.console_listener is not None
+        )
         try:
-            self._console_listener.stop()
+            for listener in listeners:
+                try:
+                    listener.stop()
+                except Exception:
+                    logger.debug("Failed to stop browser console listener")
         finally:
+            interfaces = []
+            if self._chrome_interface is not None:
+                interfaces.append(self._chrome_interface)
+            interfaces.extend(
+                session.chrome_interface
+                for session in sessions
+                if session.chrome_interface is not None
+            )
+            seen: set[int] = set()
+            for interface in interfaces:
+                identity = id(interface)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                try:
+                    interface.close()
+                except Exception:
+                    logger.debug("Failed to disconnect browser CDP socket")
+            self._close_tracked_pages()
+            self._registry.clear()
+            self._discovery_cache.clear()
+            self._active_session = None
+            self._chrome_interface = None
+            self._uuid_to_xpath_mapping = {}
+            self._xpath_to_uuid_mapping = {}
+            self._last_page_content = ""
+            self._visual_frames = {}
+            self._remote_target_id = None
+            self._is_initialized = False
             if cleanup_chrome and self.chrome_manager:
                 self.chrome_manager.cleanup()
-            self._is_initialized = False
-            self.chrome_interface = None
-            self._clear_uuid_mappings()
+
+    def _close_tracked_pages(self) -> None:
+        target_ids = self._registry.tracked_close_ids()
+        base_url = self._http_base_url()
+        self._remote_target_id = None
+        if base_url is None:
+            return
+        for target_id in target_ids:
+            self._request_close(base_url, target_id)
+
+    def _request_close(self, base_url: str, target_id: str) -> None:
+        try:
+            response = requests.get(
+                f"{base_url}/json/close/{urllib.parse.quote(target_id, safe='')}",
+                headers={"Host": "localhost"},
+                timeout=5,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+        except Exception:
+            logger.warning("Could not close the AgentCrew-owned remote browser page")
+
+    def _http_base_url(self) -> str | None:
+        if self._cdp_url is not None:
+            return self._remote_base_url
+        return f"http://localhost:{self.debug_port}"
+
+    def _validate_remote_endpoint(self) -> None:
+        endpoint = urllib.parse.urlsplit((self._cdp_url or "").strip())
+        if (
+            endpoint.scheme not in {"http", "https"}
+            or not endpoint.hostname
+            or endpoint.port == 0
+            or endpoint.path not in {"", "/"}
+            or endpoint.query
+            or endpoint.fragment
+        ):
+            raise ValueError("Expected an HTTP(S) CDP discovery origin")
+        self._remote_base_url = urllib.parse.urlunsplit(
+            (endpoint.scheme, endpoint.netloc, "", "", "")
+        )
+
+    def _public_browser_error(self) -> str:
+        if self._cdp_url is not None:
+            return REMOTE_CONNECTION_ERROR
+        return "Browser target operation failed."
+
+    def _initialize_remote_chrome(self) -> None:
+        """Create one owned page, without launching or discovering existing tabs."""
+        try:
+            self._validate_remote_endpoint()
+            tab = self._put_new_page("about:blank", encode=False)
+            self._attach_created_page(tab, activate=True)
+        except Exception:
+            self._reset_browser_state(cleanup_chrome=False)
+            raise RuntimeError(REMOTE_CONNECTION_ERROR) from None
+
+    def _enable_chrome_domains(self, interface: Any | None = None) -> None:
+        target = interface if interface is not None else self.chrome_interface
+        target.Network.enable()
+        target.Page.enable()
+        target.Runtime.enable()
+        target.Emulation.enable()
+        target.DOM.enable()
 
     def _generate_element_uuid(self) -> str:
         while True:
             element_uuid = str(uuid.uuid4())[:8]
-            if element_uuid not in self.uuid_to_xpath_mapping:
+            if element_uuid in self.uuid_to_xpath_mapping:
+                continue
+            if self._foreign_uuid_target(element_uuid) is None:
                 return element_uuid
+
+    def _foreign_uuid_target(self, element_uuid: str) -> str | None:
+        registry = getattr(self, "_registry", None)
+        if registry is None:
+            return None
+        current = getattr(self, "_operation_session", None) or getattr(
+            self, "_active_session", None
+        )
+        for session in registry.sessions.values():
+            if session is current:
+                continue
+            if element_uuid in session.uuid_to_xpath_mapping:
+                return session.target_id
+        return None
+
+    def _missing_uuid_error(self, element_uuid: str) -> dict[str, Any]:
+        owner = self._foreign_uuid_target(element_uuid)
+        if owner:
+            return {
+                "success": False,
+                "error": (
+                    f"Element UUID '{element_uuid}' belongs to target_id '{owner}'. "
+                    "Pass that target_id explicitly. It was not used."
+                ),
+                "uuid": element_uuid,
+                "target_id": owner,
+            }
+        return {
+            "success": False,
+            "error": (
+                f"Element UUID '{element_uuid}' not found or is no longer valid. "
+                "Refresh the current page state and inspect current element mappings."
+            ),
+            "uuid": element_uuid,
+        }
 
     def _get_or_create_uuid_for_xpath(self, xpath: str) -> str:
         element_uuid = self.xpath_to_uuid_mapping.get(xpath)
@@ -93,27 +459,25 @@ class BrowserAutomationService:
         self.uuid_to_xpath_mapping = active_uuid_to_xpath
         self.xpath_to_uuid_mapping = active_xpath_to_uuid
 
-    def _find_page_tab(self) -> int:
-        """Find the first tab with type 'page' from Chrome's tab list."""
-        if self.chrome_interface is None:
-            return 0
-        self.chrome_interface.get_tabs()
-        if self.chrome_interface.tabs:
-            for i, tab in enumerate(self.chrome_interface.tabs):
-                if tab.get("type") == "page":
-                    return i
-        return 0
-
     def _ensure_chrome_running(self, profile: str = "Default"):
-        """Ensure Chrome browser is running and connected."""
+        """Ensure the active AgentCrew page is connected. Do not hop tab indexes."""
+        operation = getattr(self, "_operation_session", None)
+        if operation is not None:
+            self._ensure_session_connected(operation)
+            return
         if not self._is_initialized:
             self._initialize_chrome(profile)
-        if self.chrome_interface:
-            tab_index = self._find_page_tab()
-            self.chrome_interface.connect(tab=tab_index)
 
     def _initialize_chrome(self, profile: str = "Default"):
         """Initialize Chrome browser and DevTools connection."""
+        if self._cdp_url is not None:
+            self._initialize_remote_chrome()
+            return
+        if os.getenv("AGENTCREW_DOCKER") == "true":
+            raise RuntimeError(
+                "Docker browser tools require --browser-cdp-url or "
+                "AGENTCREW_BROWSER_CDP_URL; this image does not bundle Chromium."
+            )
         try:
             if not self.chrome_manager.is_chrome_running():
                 self.chrome_manager.start_chrome_thread(profile)
@@ -122,45 +486,563 @@ class BrowserAutomationService:
                     raise RuntimeError("Failed to start Chrome browser")
 
             time.sleep(2)
-
-            self.chrome_interface = PyChromeDevTools.ChromeInterface(
+            interface = PyChromeDevTools.ChromeInterface(
                 host="localhost",
                 port=self.debug_port,
                 auto_connect=False,
                 suppress_origin=True,
             )
-
-            tab_index = self._find_page_tab()
-            self.chrome_interface.connect(tab=tab_index)
-
-            self.chrome_interface.Network.enable()
-            self.chrome_interface.Page.enable()
-            self.chrome_interface.Runtime.enable()
-            self.chrome_interface.Emulation.enable()
-
-            self.chrome_interface.DOM.enable()
-
-            self._is_initialized = True
-
-            self._console_listener.start()
-
+            interface.get_tabs()
+            tab = self._first_local_page(interface.tabs)
+            self._attach_page(
+                tab,
+                created=False,
+                adopted=True,
+                activate=True,
+                interface=interface,
+            )
         except Exception as e:
             logger.error(f"Failed to initialize Chrome: {e}")
             self._reset_browser_state(cleanup_chrome=False)
             raise
 
-    def navigate(self, url: str, profile: str = "Default") -> dict[str, Any]:
+    def _first_local_page(self, tabs: Any) -> dict[str, Any]:
+        if isinstance(tabs, list):
+            for tab in tabs:
+                if isinstance(tab, dict) and tab.get("type") == "page":
+                    return tab
+        raise RuntimeError("Chrome did not expose an initial page")
+
+    def _begin_operation(self, target_id: str | None = None) -> None:
+        if not hasattr(self, "_registry") or not target_id:
+            return
+        if self._operation_session is not None:
+            raise RuntimeError("Nested browser target operation is not supported")
+        self._operation_session = self._session_for_call(target_id)
+
+    def _end_operation(self) -> None:
+        if hasattr(self, "_operation_session"):
+            self._operation_session = None
+
+    def _session_for_call(self, target_id: str) -> BrowserPageSession:
+        session = self._registry.get(target_id)
+        if session is None:
+            if not self._is_connectable_untracked(target_id):
+                raise RuntimeError(UNKNOWN_TARGET_ERROR)
+            session = self._connect_descendant(target_id)
+        else:
+            self._ensure_session_connected(session)
+        return session
+
+    def _put_new_page(self, url: str, *, encode: bool) -> dict[str, Any]:
+        base_url = self._http_base_url()
+        if base_url is None:
+            raise RuntimeError(self._public_browser_error())
+        query = urllib.parse.quote(url, safe="") if encode else url
+        response = requests.put(
+            f"{base_url}/json/new?{query}",
+            headers={"Host": "localhost"},
+            timeout=5,
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        tab = response.json()
+        if not isinstance(tab, dict):
+            raise TypeError("CDP did not return a target ID")
+        return tab
+
+    def _normalize_websocket(self, websocket_url: str) -> str:
+        if self._remote_base_url:
+            return rewrite_websocket(websocket_url, self._remote_base_url)
+        return assert_local_websocket(websocket_url, self.debug_port)
+
+    def _page_websocket_for(self, target_id: str) -> str:
+        path = f"/devtools/page/{urllib.parse.quote(target_id, safe='')}"
+        if self._remote_base_url:
+            endpoint = urllib.parse.urlsplit(self._remote_base_url)
+            scheme = "wss" if endpoint.scheme == "https" else "ws"
+            return urllib.parse.urlunsplit((scheme, endpoint.netloc, path, "", ""))
+        return f"ws://localhost:{self.debug_port}{path}"
+
+    def _new_interface(self) -> Any:
+        if self._cdp_url is not None:
+            return PyChromeDevTools.ChromeInterface(
+                auto_connect=False, suppress_origin=True, timeout=5
+            )
+        return PyChromeDevTools.ChromeInterface(
+            host="localhost",
+            port=self.debug_port,
+            auto_connect=False,
+            suppress_origin=True,
+        )
+
+    def _make_listener(self) -> ConsoleListener:
+        if not self._primary_listener_used:
+            self._primary_listener_used = True
+            return self._console_listener_impl
+        return ConsoleListener(debug_port=self.debug_port)
+
+    def _remember_created_id(self, tab: dict[str, Any]) -> str:
+        target_id = tab.get("id")
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError("CDP did not return a target ID")
+        if self._registry.get(target_id) is None:
+            self._registry.add(
+                BrowserPageSession(
+                    target_id=target_id,
+                    tab=tab,
+                    websocket_url="",
+                    created_by_agentcrew=True,
+                    title=tab.get("title") if isinstance(tab.get("title"), str) else "",
+                    url=tab.get("url") if isinstance(tab.get("url"), str) else "",
+                )
+            )
+        return target_id
+
+    def _attach_created_page(
+        self, tab: dict[str, Any], *, activate: bool
+    ) -> BrowserPageSession:
+        self._remember_created_id(tab)
+        return self._attach_page(tab, created=True, adopted=False, activate=activate)
+
+    def _attach_page(
+        self,
+        tab: dict[str, Any],
+        *,
+        created: bool,
+        adopted: bool,
+        activate: bool,
+        interface: Any | None = None,
+        discovered: bool = False,
+        opener_id: str | None = None,
+    ) -> BrowserPageSession:
+        target_id = self._remember_created_id(tab) if created else tab.get("id")
+        if not isinstance(target_id, str) or not target_id:
+            raise ValueError("CDP did not return a target ID")
+        raw_websocket = tab.get("webSocketDebuggerUrl")
+        if tab.get("type") not in {None, "page"} or not isinstance(raw_websocket, str):
+            raise ValueError("CDP did not return a page WebSocket")
+        websocket_url = self._normalize_websocket(raw_websocket)
+        page_tab = dict(tab)
+        page_tab["id"] = target_id
+        page_tab["type"] = "page"
+        page_tab["webSocketDebuggerUrl"] = websocket_url
+        if interface is None:
+            interface = self._new_interface()
+        listener = self._make_listener()
+        session = self._registry.get(target_id) or BrowserPageSession(
+            target_id=target_id,
+            tab=page_tab,
+            websocket_url=websocket_url,
+            created_by_agentcrew=created,
+        )
+        session.tab = page_tab
+        session.websocket_url = websocket_url
+        session.created_by_agentcrew = created or session.created_by_agentcrew
+        session.adopted = adopted or session.adopted
+        session.discovered_descendant = discovered or session.discovered_descendant
+        session.opener_id = opener_id or session.opener_id
+        session.chrome_interface = interface
+        session.console_listener = listener
+        session.title = (
+            page_tab.get("title")
+            if isinstance(page_tab.get("title"), str)
+            else session.title
+        )
+        session.url = (
+            page_tab.get("url") if isinstance(page_tab.get("url"), str) else session.url
+        )
+        self._registry.add(session)
+        connect_remote_tab(interface, page_tab)
+        self._enable_chrome_domains(interface)
+        listener.start(remote_tab=page_tab)
+        session.connected = True
+        if activate:
+            self._activate(session)
+        return session
+
+    def _activate(self, session: BrowserPageSession | None) -> None:
+        self._operation_session = None
+        self._active_session = session
+        if session is None:
+            self._chrome_interface = None
+            self._uuid_to_xpath_mapping = {}
+            self._xpath_to_uuid_mapping = {}
+            self._last_page_content = ""
+            self._remote_target_id = None
+            self._is_initialized = False
+            return
+        self._chrome_interface = session.chrome_interface
+        self._uuid_to_xpath_mapping = session.uuid_to_xpath_mapping
+        self._xpath_to_uuid_mapping = session.xpath_to_uuid_mapping
+        if session.console_listener is not None:
+            self._console_listener_impl = session.console_listener
+        self._last_page_content = session.last_page_content
+        self._remote_target_id = (
+            session.target_id if self._cdp_url is not None else None
+        )
+        self._is_initialized = session.connected
+
+    def _ensure_session_connected(self, session: BrowserPageSession) -> None:
+        if session.connected and session.chrome_interface is not None:
+            return
+        websocket_url = session.websocket_url or self._page_websocket_for(
+            session.target_id
+        )
+        websocket_url = self._normalize_websocket(websocket_url)
+        tab = dict(session.tab)
+        tab["id"] = session.target_id
+        tab["type"] = "page"
+        tab["webSocketDebuggerUrl"] = websocket_url
+        interface = session.chrome_interface or self._new_interface()
+        listener = session.console_listener or self._make_listener()
+        connect_remote_tab(interface, tab)
+        self._enable_chrome_domains(interface)
+        listener.start(remote_tab=tab)
+        session.chrome_interface = interface
+        session.console_listener = listener
+        session.websocket_url = websocket_url
+        session.tab = tab
+        session.connected = True
+
+    def _disconnect_session(self, session: BrowserPageSession) -> None:
+        if session.console_listener is not None:
+            try:
+                session.console_listener.stop()
+            except Exception:
+                logger.debug("Failed to stop browser console listener")
+        if session.chrome_interface is not None:
+            try:
+                session.chrome_interface.close()
+            except Exception:
+                logger.debug("Failed to disconnect browser CDP socket")
+        session.connected = False
+        session.chrome_interface = None
+
+    def _discover_target_infos(self) -> list[dict[str, Any]] | None:
+        if not self._registry.sessions:
+            return None
+        base_url = self._http_base_url()
+        if base_url is None:
+            return None
+        interface = None
+        try:
+            response = requests.get(
+                f"{base_url}/json/version",
+                headers={"Host": "localhost"},
+                timeout=5,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            websocket_url = (
+                payload.get("webSocketDebuggerUrl")
+                if isinstance(payload, dict)
+                else None
+            )
+            if not isinstance(websocket_url, str) or not websocket_url:
+                return None
+            websocket_url = self._normalize_websocket(websocket_url)
+            interface = self._new_interface()
+            connect_remote_tab(
+                interface,
+                {
+                    "id": "browser",
+                    "type": "browser",
+                    "webSocketDebuggerUrl": websocket_url,
+                },
+            )
+            raw = interface.Target.getTargets()
+            return self._target_infos_from_cdp(raw)
+        except Exception:
+            logger.warning("Popup discovery unavailable")
+            return None
+        finally:
+            if interface is not None:
+                try:
+                    interface.close()
+                except Exception:
+                    logger.debug("Failed to disconnect browser CDP socket")
+
+    def _target_infos_from_cdp(self, raw: Any) -> list[dict[str, Any]]:
+        payload = raw[0] if isinstance(raw, tuple) and raw else raw
+        if not isinstance(payload, dict):
+            return []
+        infos = payload.get("result", {}).get("targetInfos", [])
+        if not isinstance(infos, list):
+            return []
+        return [info for info in infos if isinstance(info, dict)]
+
+    def _parsed_discovery(self) -> tuple[list[DiscoveredTarget], str]:
+        raw = self._discover_target_infos()
+        if raw is None:
+            self._discovery_cache = {}
+            return [], "unavailable"
+        parsed = []
+        cache: dict[str, DiscoveredTarget] = {}
+        for info in raw:
+            item = parse_discovered_target(info)
+            if item is None:
+                continue
+            parsed.append(item)
+            cache[item.target_id] = item
+        self._discovery_cache = cache
+        return parsed, "available"
+
+    def _is_connectable_untracked(self, target_id: str) -> bool:
+        parsed, _status = self._parsed_discovery()
+        if not parsed:
+            return False
+        allowed = connectable_target_ids(self._registry.owned_ids(), parsed)
+        item = self._discovery_cache.get(target_id)
+        return item is not None and item.type == "page" and target_id in allowed
+
+    def _connect_descendant(self, target_id: str) -> BrowserPageSession:
+        item = self._discovery_cache.get(target_id)
+        tab = {
+            "id": target_id,
+            "type": "page",
+            "title": item.title if item else "",
+            "url": item.url if item else "",
+            "webSocketDebuggerUrl": self._page_websocket_for(target_id),
+        }
+        return self._attach_page(
+            tab,
+            created=False,
+            adopted=False,
+            activate=False,
+            discovered=True,
+            opener_id=(item.opener_id or item.parent_id) if item else None,
+        )
+
+    def _record_discovered_descendants(
+        self, parsed: list[DiscoveredTarget], allowed: set[str]
+    ) -> None:
+        owned = self._registry.owned_ids()
+        for target_id in allowed:
+            if target_id in self._registry.sessions or target_id in owned:
+                continue
+            item = self._discovery_cache.get(target_id)
+            if item is None or item.type != "page":
+                continue
+            self._registry.add(
+                BrowserPageSession(
+                    target_id=target_id,
+                    tab={"id": target_id, "type": "page"},
+                    websocket_url="",
+                    created_by_agentcrew=False,
+                    opener_id=item.opener_id or item.parent_id,
+                    title=item.title,
+                    url=item.url,
+                    discovered_descendant=True,
+                    connected=False,
+                )
+            )
+
+    def list_targets(self) -> dict[str, Any]:
+        """List connectable pages without launching Chrome or creating a page."""
+        if not self._registry.sessions:
+            return {
+                "success": True,
+                "targets": [],
+                "popup_discovery": "unavailable",
+            }
+        parsed, popup_discovery = self._parsed_discovery()
+        allowed = set(self._registry.owned_ids())
+        if parsed:
+            allowed |= connectable_target_ids(self._registry.owned_ids(), parsed)
+        self._record_discovered_descendants(parsed, allowed)
+        rows = []
+        for target_id in sorted(allowed):
+            session = self._registry.get(target_id)
+            item = self._discovery_cache.get(target_id)
+            if session is None and (item is None or item.type != "page"):
+                continue
+            if item is not None and item.type != "page" and session is None:
+                continue
+            opener_id = None
+            if session is not None and session.opener_id:
+                opener_id = session.opener_id
+            elif item is not None:
+                opener_id = item.opener_id
+            rows.append(
+                {
+                    "target_id": target_id,
+                    "title": session.title
+                    if session and session.title
+                    else (item.title if item else ""),
+                    "url": session.url
+                    if session and session.url
+                    else (item.url if item else ""),
+                    "active": session is not None and session is self._active_session,
+                    "connected": bool(session and session.connected),
+                    "opener_id": opener_id,
+                }
+            )
+        return {
+            "success": True,
+            "targets": rows,
+            "popup_discovery": popup_discovery,
+        }
+
+    def open_target(
+        self, url: str | None = None, activate: bool = True
+    ) -> dict[str, Any]:
+        """Create an AgentCrew-owned page. profile is intentionally unsupported."""
+        page_url = url or "about:blank"
+        created_id = None
+        try:
+            if self._registry.created_count() >= MAX_CREATED_PAGES:
+                return {
+                    "success": False,
+                    "error": (
+                        f"AgentCrew can open at most {MAX_CREATED_PAGES} pages. "
+                        "Close a target before opening another."
+                    ),
+                }
+            self._ensure_browser_for_open()
+            tab = self._put_new_page(page_url, encode=True)
+            created_id = tab.get("id") if isinstance(tab, dict) else None
+            session = self._attach_created_page(tab, activate=activate)
+            return {
+                "success": True,
+                "target_id": session.target_id,
+                "url": page_url,
+                "active": session is self._active_session,
+            }
+        except Exception as exc:
+            logger.error("Browser target open failed")
+            if isinstance(created_id, str):
+                self._discard_unconnected(created_id)
+            if self._cdp_url is None and "Docker browser tools require" in str(exc):
+                return {"success": False, "error": str(exc)}
+            return {"success": False, "error": self._public_browser_error()}
+
+    def _ensure_browser_for_open(self) -> None:
+        if self._cdp_url is not None:
+            self._validate_remote_endpoint()
+            return
+        if not self._is_initialized:
+            self._initialize_chrome("Default")
+
+    def _discard_unconnected(self, target_id: str) -> None:
+        session = self._registry.get(target_id)
+        if session is not None and session.connected:
+            return
+        if session is not None:
+            self._disconnect_session(session)
+            self._registry.remove(target_id)
+        base_url = self._http_base_url()
+        if base_url is not None:
+            self._request_close(base_url, target_id)
+        if self._remote_target_id == target_id:
+            self._remote_target_id = (
+                self._active_session.target_id
+                if self._active_session is not None and self._cdp_url is not None
+                else None
+            )
+
+    def connect_target(self, target_id: str) -> dict[str, Any]:
+        """Make an owned or proved page the active target. Does not navigate."""
+        if not isinstance(target_id, str) or not target_id:
+            return {"success": False, "error": UNKNOWN_TARGET_ERROR}
+        try:
+            session = self._registry.get(target_id)
+            if session is None:
+                if not self._is_connectable_untracked(target_id):
+                    return {"success": False, "error": UNKNOWN_TARGET_ERROR}
+                session = self._connect_descendant(target_id)
+            else:
+                self._ensure_session_connected(session)
+            self._activate(session)
+            return {"success": True, "target_id": session.target_id, "active": True}
+        except Exception:
+            logger.error("Browser target connect failed")
+            return {"success": False, "error": self._public_browser_error()}
+
+    def close_target(self, target_id: str) -> dict[str, Any]:
+        """Close one connectable target. Refuses unrelated ids."""
+        if not isinstance(target_id, str) or not target_id:
+            return {"success": False, "error": UNKNOWN_TARGET_ERROR}
+        session = self._registry.get(target_id)
+        if session is None:
+            if not self._is_connectable_untracked(target_id):
+                return {"success": False, "error": UNKNOWN_TARGET_ERROR}
+            base_url = self._http_base_url()
+            if base_url is None:
+                return {"success": False, "error": UNKNOWN_TARGET_ERROR}
+            self._request_close(base_url, target_id)
+            return {"success": True, "target_id": target_id}
+        was_active = session is self._active_session
+        self._disconnect_session(session)
+        self._registry.remove(target_id)
+        base_url = self._http_base_url()
+        if base_url is not None:
+            self._request_close(base_url, target_id)
+        if was_active:
+            replacement = next(reversed(self._registry.sessions.values()), None)
+            if replacement is None:
+                self._activate(None)
+            else:
+                try:
+                    self._ensure_session_connected(replacement)
+                except Exception:
+                    logger.warning("Could not activate a remaining browser target")
+                self._activate(replacement if replacement.connected else None)
+        elif self._remote_target_id == target_id:
+            self._remote_target_id = (
+                self._active_session.target_id
+                if self._active_session is not None
+                else None
+            )
+        return {"success": True, "target_id": target_id}
+
+    def lookup_element_xpath(
+        self, element_uuid: str, target_id: str | None = None
+    ) -> dict[str, Any]:
+        try:
+            self._begin_operation(target_id)
+            xpath = self.uuid_to_xpath_mapping.get(element_uuid)
+            if not xpath:
+                missing = self._missing_uuid_error(element_uuid)
+                return missing
+            return {"success": True, "xpath": xpath, "uuid": element_uuid}
+        finally:
+            self._end_operation()
+
+    def remember_page_content(self, content: str, target_id: str | None = None) -> None:
+        registry = getattr(self, "_registry", None)
+        active = getattr(self, "_active_session", None)
+        if target_id:
+            session = registry.get(target_id) if registry is not None else None
+            if session is None:
+                return
+            if session is not active:
+                session.last_page_content = content
+                return
+        self._last_page_content = content
+        if active is not None:
+            active.last_page_content = content
+
+    def navigate(
+        self,
+        url: str,
+        profile: str = "Default",
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
         """
         Navigate to a URL.
 
         Args:
             url: The URL to navigate to
             profile: Chrome user profile directory name (default: "Default")
+            target_id: Optional page target. When set, does not change the active target.
 
         Returns:
             dict containing navigation result
         """
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running(profile)
             if self.chrome_interface is None:
                 raise RuntimeError("Chrome interface is not initialized")
@@ -175,7 +1057,8 @@ class BrowserAutomationService:
             ):
                 error_text = result[0].get("result", {}).get("errorText")
                 if error_text:
-                    self._reset_browser_state()
+                    if target_id is None:
+                        self._reset_browser_state()
                     return {
                         "success": False,
                         "error": f"Navigation failed: {error_text}.Please try again",
@@ -196,15 +1079,18 @@ class BrowserAutomationService:
 
         except Exception as e:
             logger.error(f"Navigation error: {e}")
-            self._reset_browser_state()
+            if target_id is None:
+                self._reset_browser_state()
             return {
                 "success": False,
                 "error": f"Navigation failed: {e!s}. Please try again",
                 "url": url,
                 "profile": profile,
             }
+        finally:
+            self._end_operation()
 
-    def refresh(self) -> dict[str, Any]:
+    def refresh(self, target_id: str | None = None) -> dict[str, Any]:
         """
         Refresh the current page.
 
@@ -212,6 +1098,7 @@ class BrowserAutomationService:
             dict containing refresh result
         """
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
             if self.chrome_interface is None:
                 raise RuntimeError("Chrome interface is not initialized")
@@ -235,8 +1122,12 @@ class BrowserAutomationService:
                 "success": False,
                 "error": f"Refresh error: {e!s}",
             }
+        finally:
+            self._end_operation()
 
-    def click_element(self, element_uuid: str) -> dict[str, Any]:
+    def click_element(
+        self, element_uuid: str, target_id: str | None = None
+    ) -> dict[str, Any]:
         """
         Click an element using UUID via Chrome DevTools Protocol.
 
@@ -249,13 +1140,16 @@ class BrowserAutomationService:
         Returns:
             dict containing click result
         """
-        xpath = self.uuid_to_xpath_mapping.get(element_uuid)
-        if not xpath:
-            return {
-                "success": False,
-                "error": f"Element UUID '{element_uuid}' not found or is no longer valid. Refresh the current page state and inspect current element mappings.",
-                "uuid": element_uuid,
-            }
+        try:
+            self._begin_operation(target_id)
+            xpath = self.uuid_to_xpath_mapping.get(element_uuid)
+            if not xpath:
+                return self._missing_uuid_error(element_uuid)
+            return self._click_element_resolved(element_uuid, xpath)
+        finally:
+            self._end_operation()
+
+    def _click_element_resolved(self, element_uuid: str, xpath: str) -> dict[str, Any]:
         try:
             self._ensure_chrome_running()
 
@@ -321,7 +1215,9 @@ class BrowserAutomationService:
                 "xpath": xpath,
             }
 
-    def scroll_to_element(self, element_uuid: str) -> dict[str, Any]:
+    def scroll_to_element(
+        self, element_uuid: str, target_id: str | None = None
+    ) -> dict[str, Any]:
         """
         Scroll to bring a specific element into view.
 
@@ -332,6 +1228,7 @@ class BrowserAutomationService:
             dict containing scroll result
         """
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
 
             if self.chrome_interface is None:
@@ -339,11 +1236,7 @@ class BrowserAutomationService:
 
             xpath = self.uuid_to_xpath_mapping.get(element_uuid)
             if not xpath:
-                return {
-                    "success": False,
-                    "error": f"Element UUID '{element_uuid}' not found or is no longer valid. Refresh the current page state and inspect current element mappings.",
-                    "uuid": element_uuid,
-                }
+                return self._missing_uuid_error(element_uuid)
 
             js_code = js_loader.get_scroll_to_element_js(xpath)
 
@@ -363,8 +1256,10 @@ class BrowserAutomationService:
                 "error": f"Scroll to element error: {e!s}",
                 "uuid": element_uuid,
             }
+        finally:
+            self._end_operation()
 
-    def get_page_content(self) -> dict[str, Any]:
+    def get_page_content(self, target_id: str | None = None) -> dict[str, Any]:
         """
         Extract page content and clickable elements as markdown.
 
@@ -372,6 +1267,7 @@ class BrowserAutomationService:
             dict containing page content and clickable elements
         """
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
 
             if self.chrome_interface is None:
@@ -431,11 +1327,11 @@ class BrowserAutomationService:
                 ConversionOptions(
                     strip_newlines=True,
                     extract_metadata=False,
+                    preprocessing=PreprocessingOptions(
+                        remove_navigation=False, remove_forms=False, preset="minimal"
+                    ),
                 ),
-                PreprocessingOptions(
-                    remove_navigation=False, remove_forms=False, preset="minimal"
-                ),
-            )
+            ).content
             if not raw_markdown_content:
                 return {"success": False, "error": "Could not convert HTML to markdown"}
 
@@ -469,6 +1365,7 @@ class BrowserAutomationService:
             )
 
             current_url = JavaScriptExecutor.get_current_url(self.chrome_interface)
+            final_content += self._painted_surface_hint()
 
             return {
                 "success": True,
@@ -479,9 +1376,17 @@ class BrowserAutomationService:
         except Exception as e:
             logger.error(f"Content extraction error: {e}")
             return {"success": False, "error": f"Content extraction error: {e!s}"}
+        finally:
+            self._end_operation()
 
-    def execute_script(self, script: str, await_promise: bool = True) -> dict[str, Any]:
+    def execute_script(
+        self,
+        script: str,
+        await_promise: bool = True,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
             if self.chrome_interface is None:
                 raise RuntimeError("Chrome interface is not initialized")
@@ -551,16 +1456,23 @@ class BrowserAutomationService:
         except Exception as e:
             logger.error(f"Script execution error: {e}")
             return {"success": False, "error": f"Script execution error: {e!s}"}
+        finally:
+            self._end_operation()
 
     def get_console_logs(
         self,
         limit: int = 50,
         levels: list[str] | None = None,
         since_last_read: bool = True,
+        target_id: str | None = None,
     ) -> dict[str, Any]:
-        return self._console_listener.get_logs(
-            limit=limit, levels=levels, since_last_read=since_last_read
-        )
+        try:
+            self._begin_operation(target_id)
+            return self._console_listener.get_logs(
+                limit=limit, levels=levels, since_last_read=since_last_read
+            )
+        finally:
+            self._end_operation()
 
     def clear_console_logs(self) -> dict[str, Any]:
         return self._console_listener.clear_logs()
@@ -572,7 +1484,12 @@ class BrowserAutomationService:
         except Exception as e:
             logger.error(f"Cleanup error: {e}")
 
-    def input_data(self, element_uuid: str, value: str) -> dict[str, Any]:
+    def input_data(
+        self,
+        element_uuid: str,
+        value: str,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
         """
         Input data into a form field using UUID by simulating keyboard typing.
 
@@ -583,15 +1500,20 @@ class BrowserAutomationService:
         Returns:
             dict containing input result
         """
-        # Resolve UUID to XPath
-        xpath = self.uuid_to_xpath_mapping.get(element_uuid)
-        if not xpath:
-            return {
-                "success": False,
-                "error": f"Element UUID '{element_uuid}' not found or is no longer valid. Refresh the current page state and inspect current element mappings.",
-                "uuid": element_uuid,
-                "input_value": value,
-            }
+        try:
+            self._begin_operation(target_id)
+            xpath = self.uuid_to_xpath_mapping.get(element_uuid)
+            if not xpath:
+                missing = self._missing_uuid_error(element_uuid)
+                missing["input_value"] = value
+                return missing
+            return self._input_data_resolved(element_uuid, value, xpath)
+        finally:
+            self._end_operation()
+
+    def _input_data_resolved(
+        self, element_uuid: str, value: str, xpath: str
+    ) -> dict[str, Any]:
         try:
             self._ensure_chrome_running()
 
@@ -641,7 +1563,10 @@ class BrowserAutomationService:
             }
 
     def dispatch_key_event(
-        self, key: str, modifiers: list[str] | None = None
+        self,
+        key: str,
+        modifiers: list[str] | None = None,
+        target_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Dispatch key events using CDP input.dispatchKeyEvent.
@@ -656,6 +1581,7 @@ class BrowserAutomationService:
         if modifiers is None:
             modifiers = []
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
 
             if self.chrome_interface is None:
@@ -673,10 +1599,15 @@ class BrowserAutomationService:
                 "key": key,
                 "modifiers": modifiers,
             }
+        finally:
+            self._end_operation()
 
-    def get_elements_by_text(self, text: str) -> dict[str, Any]:
+    def get_elements_by_text(
+        self, text: str, target_id: str | None = None
+    ) -> dict[str, Any]:
         """Find elements containing specified text using XPath."""
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
             if self.chrome_interface is None:
                 raise RuntimeError("Chrome interface is not initialized")
@@ -698,6 +1629,622 @@ class BrowserAutomationService:
                 "error": f"Get elements by text error: {e!s}",
                 "text": text,
             }
+        finally:
+            self._end_operation()
+
+    def resolve_action_target(
+        self,
+        kind: str,
+        text: str,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve one visible clickable or input element to a session UUID."""
+        try:
+            self._begin_operation(target_id)
+            if kind not in {"clickable", "input"}:
+                return {
+                    "success": False,
+                    "error": f"Unknown resolve kind: {kind}",
+                    "kind": kind,
+                }
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                raise RuntimeError("Chrome interface is not initialized")
+            if kind == "clickable":
+                js_code = js_loader.get_extract_clickable_elements_js()
+            else:
+                js_code = js_loader.get_extract_input_elements_js()
+            elements = _evaluate_elements(self.chrome_interface, js_code)
+            selected = _select_action_target(kind, text, elements)
+            if not selected.get("success"):
+                selected["kind"] = kind
+                return selected
+            element = selected["element"]
+            element_uuid = self._get_or_create_uuid_for_xpath(element["xpath"])
+            return {
+                "success": True,
+                "uuid": element_uuid,
+                "text": selected["text"],
+                "kind": kind,
+            }
+        except Exception as exc:
+            logger.error(f"Resolve action target error: {exc}")
+            return {
+                "success": False,
+                "error": f"Resolve action target error: {exc}",
+                "kind": kind,
+            }
+        finally:
+            self._end_operation()
+
+    def wait_until_ready(
+        self,
+        target_id: str | None = None,
+        timeout_seconds: int = 5,
+    ) -> dict[str, Any]:
+        """Poll document.readyState until complete or timeout. Timeout is not a failure."""
+        self._begin_operation(target_id)
+        try:
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                return {"success": True, "ready": "timeout"}
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                state = None
+                try:
+                    evaluated = self.chrome_interface.Runtime.evaluate(
+                        expression="document.readyState",
+                        returnByValue=True,
+                    )
+                    state = _runtime_evaluate_value(evaluated)
+                except Exception as exc:
+                    logger.warning(f"Ready state poll failed: {exc}")
+                if state == "complete":
+                    return {"success": True, "ready": "complete"}
+                if time.monotonic() >= deadline:
+                    return {"success": True, "ready": "timeout"}
+                time.sleep(0.2)
+        except Exception as exc:
+            logger.warning(f"Ready wait failed: {exc}")
+            return {"success": True, "ready": "timeout"}
+        finally:
+            self._end_operation()
+
+    def get_visual_context(
+        self,
+        target_id: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        width: float | None = None,
+        height: float | None = None,
+    ) -> dict[str, Any]:
+        """Capture a clean annotated screenshot and store its coordinate frame.
+
+        Normalized coordinates in the returned image map to this frame, not to
+        raw screenshot pixels. DOM element boxes are not drawn.
+        """
+        try:
+            self._begin_operation(target_id)
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                raise RuntimeError("Chrome interface is not initialized")
+
+            zoom_values = (x, y, width, height)
+            if any(value is not None for value in zoom_values) and any(
+                value is None for value in zoom_values
+            ):
+                return {
+                    "success": False,
+                    "error": "Zoom requires x, y, width, and height together.",
+                }
+
+            viewport_width, viewport_height, device_pixel_ratio = (
+                self._read_viewport_metrics()
+            )
+            clip = None
+            origin_x = 0.0
+            origin_y = 0.0
+            frame_width = viewport_width
+            frame_height = viewport_height
+            if all(value is not None for value in zoom_values):
+                origin_x, origin_y, frame_width, frame_height, scale = zoom_clip(
+                    viewport_width,
+                    viewport_height,
+                    x,
+                    y,
+                    width,
+                    height,
+                )
+                clip = {
+                    "x": origin_x,
+                    "y": origin_y,
+                    "width": frame_width,
+                    "height": frame_height,
+                    "scale": scale,
+                }
+
+            raw = self._capture_png(clip)
+            annotated, image_width, image_height = annotate_grid(raw)
+            data_uri = optimize_image_data_uri(
+                "data:image/png;base64," + base64.b64encode(annotated).decode("ascii")
+            )
+            shown_width, shown_height = self._data_uri_image_size(
+                data_uri, (image_width, image_height)
+            )
+            frame = VisualFrame(
+                frame_id=uuid.uuid4().hex[:12],
+                origin_x=origin_x,
+                origin_y=origin_y,
+                width=frame_width,
+                height=frame_height,
+                viewport_width=viewport_width,
+                viewport_height=viewport_height,
+            )
+            self._visual_frames[self._visual_target_key(target_id)] = frame
+            surfaces = self._painted_surfaces()
+            return {
+                "success": True,
+                "frame_id": frame.frame_id,
+                "text": self._visual_context_text(
+                    frame,
+                    shown_width,
+                    shown_height,
+                    device_pixel_ratio,
+                    surfaces,
+                ),
+                "screenshot": visual_image_part(data_uri),
+                "surfaces": surfaces,
+            }
+        except VisualCoordinateError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:
+            logger.error(f"Visual context error: {exc}")
+            return {"success": False, "error": f"Visual context error: {exc}"}
+        finally:
+            self._end_operation()
+
+    def perform_visual_action(
+        self,
+        action: str,
+        frame_id: str | None = None,
+        target_id: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        grid_cell: str | None = None,
+        to_x: float | None = None,
+        to_y: float | None = None,
+        to_grid_cell: str | None = None,
+        delta_x: float | None = None,
+        delta_y: float | None = None,
+        text: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a mouse or typing action using the latest visual frame."""
+        try:
+            self._begin_operation(target_id)
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                raise RuntimeError("Chrome interface is not initialized")
+            frame = self._require_visual_frame(target_id, frame_id)
+            point = resolve_optional_point(x=x, y=y, grid_cell=grid_cell)
+            end = resolve_optional_point(x=to_x, y=to_y, grid_cell=to_grid_cell)
+            css_point = self._css_point(frame, point) if point else None
+            css_end = self._css_point(frame, end) if end else None
+
+            if action in {"click", "double_click", "right_click", "hover", "scroll"}:
+                if css_point is None:
+                    raise VisualCoordinateError(
+                        "This action requires x and y, or a grid_cell."
+                    )
+                self._dispatch_visual_point(action, css_point, delta_x, delta_y)
+            elif action == "drag":
+                if css_point is None or css_end is None:
+                    raise VisualCoordinateError(
+                        "drag requires a start point and an end point."
+                    )
+                self._dispatch_drag(css_point, css_end)
+            elif action == "type_text":
+                if text is None or text == "":
+                    raise VisualCoordinateError("type_text requires text.")
+                if css_point is not None:
+                    self._dispatch_click(css_point)
+                typing_result = JavaScriptExecutor.simulate_typing(
+                    self.chrome_interface, text
+                )
+                if not typing_result.get("success", False):
+                    return {
+                        **typing_result,
+                        "frame_id": frame.frame_id,
+                        "input_value": text,
+                    }
+            else:
+                raise VisualCoordinateError(
+                    "Invalid visual action. Supported actions: click, double_click, "
+                    "right_click, hover, drag, scroll, type_text."
+                )
+
+            confirmation = None
+            confirmation_error = None
+            confirm_point = None if action == "hover" else (css_end or css_point)
+            if confirm_point is not None:
+                try:
+                    confirmation = self._confirmation_image(frame, confirm_point)
+                except Exception as exc:
+                    confirmation_error = str(exc)
+                    logger.warning(f"Visual confirmation capture failed: {exc}")
+
+            return {
+                "success": True,
+                "message": "Visual action completed",
+                "frame_id": frame.frame_id,
+                "text": self._visual_action_text(
+                    action,
+                    frame,
+                    point,
+                    end,
+                    css_point,
+                    css_end,
+                    confirmation_error,
+                ),
+                "confirmation": confirmation,
+                "confirmation_error": confirmation_error,
+            }
+        except VisualCoordinateError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:
+            logger.error(f"Visual action error: {exc}")
+            return {"success": False, "error": f"Visual action error: {exc}"}
+        finally:
+            self._end_operation()
+
+    def _visual_target_key(self, target_id: str | None) -> str:
+        if target_id:
+            return target_id
+        active = getattr(self, "_active_session", None)
+        active_id = getattr(active, "target_id", None)
+        return active_id or "active"
+
+    def _require_visual_frame(
+        self, target_id: str | None, frame_id: str | None
+    ) -> VisualFrame:
+        if not frame_id:
+            raise VisualCoordinateError(
+                "frame_id is required. Call get_browser_visual_context and use "
+                "the returned frame_id."
+            )
+        frame = self._visual_frames.get(self._visual_target_key(target_id))
+        if frame is None or frame.frame_id != frame_id:
+            raise VisualCoordinateError(
+                "Visual frame is missing or stale. Call get_browser_visual_context "
+                "again."
+            )
+        return frame
+
+    def _css_point(
+        self, frame: VisualFrame, point: tuple[int, int]
+    ) -> tuple[float, float]:
+        css_x, css_y = norm_to_css(frame, point[0], point[1])
+        assert_inside_frame(frame, css_x, css_y)
+        return clamp_to_viewport(
+            css_x, css_y, frame.viewport_width, frame.viewport_height
+        )
+
+    def _dispatch_visual_point(
+        self,
+        action: str,
+        point: tuple[float, float],
+        delta_x: float | None,
+        delta_y: float | None,
+    ) -> None:
+        if action == "click":
+            self._dispatch_click(point)
+        elif action == "double_click":
+            self._dispatch_click(point, click_count=1)
+            time.sleep(0.05)
+            self._dispatch_click(point, click_count=2)
+        elif action == "right_click":
+            self._dispatch_click(point, button="right")
+        elif action == "hover":
+            self._dispatch_mouse("mouseMoved", point[0], point[1])
+        elif action == "scroll":
+            wheel_x = 0.0 if delta_x is None else float(delta_x)
+            wheel_y = -240.0 if delta_y is None else float(delta_y)
+            self._dispatch_mouse(
+                "mouseWheel",
+                point[0],
+                point[1],
+                delta_x=wheel_x,
+                delta_y=wheel_y,
+            )
+        time.sleep(0.2)
+
+    def _dispatch_click(
+        self,
+        point: tuple[float, float],
+        button: str = "left",
+        click_count: int = 1,
+    ) -> None:
+        self._dispatch_mouse("mouseMoved", point[0], point[1])
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mousePressed",
+            point[0],
+            point[1],
+            button=button,
+            click_count=click_count,
+        )
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mouseReleased",
+            point[0],
+            point[1],
+            button=button,
+            click_count=click_count,
+        )
+
+    def _dispatch_drag(
+        self, start: tuple[float, float], end: tuple[float, float]
+    ) -> None:
+        self._dispatch_mouse("mouseMoved", start[0], start[1])
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mousePressed", start[0], start[1], button="left", click_count=1
+        )
+        steps = 5
+        for index in range(1, steps + 1):
+            moved_x = start[0] + (end[0] - start[0]) * index / steps
+            moved_y = start[1] + (end[1] - start[1]) * index / steps
+            time.sleep(0.02)
+            self._dispatch_mouse(
+                "mouseMoved", moved_x, moved_y, button="left", click_count=1
+            )
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mouseReleased", end[0], end[1], button="left", click_count=1
+        )
+        time.sleep(0.2)
+
+    def _dispatch_mouse(
+        self,
+        event_type: str,
+        x: float,
+        y: float,
+        button: str = "none",
+        click_count: int = 0,
+        delta_x: float = 0,
+        delta_y: float = 0,
+    ) -> None:
+        if self.chrome_interface is None:
+            raise RuntimeError("Chrome interface is not initialized")
+        payload: dict[str, Any] = {
+            "type": event_type,
+            "x": x,
+            "y": y,
+            "button": button,
+            "clickCount": click_count,
+        }
+        if event_type == "mouseWheel":
+            payload["deltaX"] = delta_x
+            payload["deltaY"] = delta_y
+        self.chrome_interface.Input.dispatchMouseEvent(**payload)
+
+    def _read_viewport_metrics(self) -> tuple[float, float, float | None]:
+        if self.chrome_interface is None:
+            raise RuntimeError("Chrome interface is not initialized")
+        payload = self._cdp_result(self.chrome_interface.Page.getLayoutMetrics())
+        css = payload.get("cssLayoutViewport") or payload.get("layoutViewport") or {}
+        width = float(css.get("clientWidth") or 0)
+        height = float(css.get("clientHeight") or 0)
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Could not read the CSS viewport size")
+        return width, height, self._device_pixel_ratio()
+
+    def _device_pixel_ratio(self) -> float | None:
+        if self.chrome_interface is None:
+            return None
+        try:
+            measured = JavaScriptExecutor.execute_and_parse_result(
+                self.chrome_interface, "window.devicePixelRatio"
+            )
+        except Exception:
+            return None
+        if (
+            isinstance(measured, (int, float))
+            and not isinstance(measured, bool)
+            and measured > 0
+        ):
+            return float(measured)
+        return None
+
+    def _capture_png(self, clip: dict[str, Any] | None = None) -> bytes:
+        """Capture a clean screenshot. Does not draw DOM element boxes."""
+        if self.chrome_interface is None:
+            raise RuntimeError("Chrome interface is not initialized")
+        params: dict[str, Any] = {
+            "format": "png",
+            "fromSurface": True,
+            "captureBeyondViewport": False,
+        }
+        if clip is not None:
+            params["clip"] = clip
+        result = self.chrome_interface.Page.captureScreenshot(**params)
+        data = self._cdp_result(result).get("data", "")
+        if not isinstance(data, str) or not data:
+            raise RuntimeError("No screenshot data received")
+        return base64.b64decode(data)
+
+    def _confirmation_image(
+        self, frame: VisualFrame, point: tuple[float, float]
+    ) -> dict[str, Any]:
+        crop_width = min(160.0, frame.viewport_width)
+        crop_height = min(120.0, frame.viewport_height)
+        clip_x = min(
+            max(point[0] - crop_width / 2, 0.0),
+            max(frame.viewport_width - crop_width, 0.0),
+        )
+        clip_y = min(
+            max(point[1] - crop_height / 2, 0.0),
+            max(frame.viewport_height - crop_height, 0.0),
+        )
+        raw = self._capture_png(
+            {
+                "x": clip_x,
+                "y": clip_y,
+                "width": crop_width,
+                "height": crop_height,
+                "scale": 1,
+            }
+        )
+        shown_width, shown_height = image_size(raw)
+        mark_x = (point[0] - clip_x) / crop_width * shown_width
+        mark_y = (point[1] - clip_y) / crop_height * shown_height
+        marked = draw_crosshair(raw, mark_x, mark_y)
+        data_uri = optimize_image_data_uri(
+            "data:image/png;base64," + base64.b64encode(marked).decode("ascii")
+        )
+        return visual_image_part(data_uri)
+
+    def _painted_surfaces(self) -> list[dict[str, Any]]:
+        if self.chrome_interface is None:
+            return []
+        try:
+            result = JavaScriptExecutor.detect_painted_surfaces(self.chrome_interface)
+        except Exception as exc:
+            logger.warning(f"Painted surface detection skipped: {exc}")
+            return []
+        if not isinstance(result, dict) or not result.get("success"):
+            return []
+        surfaces = result.get("surfaces") or []
+        return [item for item in surfaces if isinstance(item, dict)]
+
+    def _painted_surface_hint(self) -> str:
+        notable = [
+            surface
+            for surface in self._painted_surfaces()
+            if surface.get("few_interactive_controls")
+        ]
+        if not notable:
+            return ""
+        lines = [
+            "",
+            (
+                "Painted surface detected. DOM UUIDs will not reach cells or drawn "
+                "widgets inside it."
+            ),
+            "Call get_browser_visual_context, then perform_browser_visual_action.",
+            "Keep UUID tools for real controls outside that surface.",
+        ]
+        lines.extend(self._format_surface(surface) for surface in notable)
+        return "\n".join(lines)
+
+    def _visual_context_text(
+        self,
+        frame: VisualFrame,
+        image_width: int,
+        image_height: int,
+        device_pixel_ratio: float | None,
+        surfaces: list[dict[str, Any]],
+    ) -> str:
+        lines = [
+            (
+                "Visual frame ready. Coordinates are integers 0-1000 of this image, "
+                "or grid cells R1C1 through R10C10."
+            ),
+            "(0,0) is the top-left of this frame. Do not send CSS pixels.",
+            f"frame_id={frame.frame_id}",
+            (
+                "css_frame="
+                f"origin=({frame.origin_x:.1f},{frame.origin_y:.1f}) "
+                f"size={frame.width:.1f}x{frame.height:.1f}"
+            ),
+            (
+                "css_viewport="
+                f"{frame.viewport_width:.1f}x{frame.viewport_height:.1f}"
+            ),
+            f"image_px={image_width}x{image_height}",
+        ]
+        if device_pixel_ratio is not None:
+            lines.append(f"device_pixel_ratio={device_pixel_ratio:.2f}")
+        lines.append(
+            "Grid lines divide this image into 10 by 10 cells. "
+            "R4C7 means row 4, column 7, counted from the top-left."
+        )
+        lines.append(
+            "Pass this frame_id to perform_browser_visual_action. "
+            "A confirmation crop is not a new coordinate frame."
+        )
+        if surfaces:
+            lines.append("painted_surfaces:")
+            lines.extend(self._format_surface(surface) for surface in surfaces)
+        else:
+            lines.append("painted_surfaces=none")
+        return "\n".join(lines)
+
+    def _visual_action_text(
+        self,
+        action: str,
+        frame: VisualFrame,
+        point: tuple[int, int] | None,
+        end: tuple[int, int] | None,
+        css_point: tuple[float, float] | None,
+        css_end: tuple[float, float] | None,
+        confirmation_error: str | None,
+    ) -> str:
+        lines = [
+            f"Visual action completed. action={action}",
+            f"frame_id={frame.frame_id}",
+        ]
+        if point is not None:
+            lines.append(f"normalized=({point[0]},{point[1]})")
+        if css_point is not None:
+            lines.append(f"css=({css_point[0]:.1f},{css_point[1]:.1f})")
+        if end is not None:
+            lines.append(f"end_normalized=({end[0]},{end[1]})")
+        if css_end is not None:
+            lines.append(f"end_css=({css_end[0]:.1f},{css_end[1]:.1f})")
+        lines.append(
+            "Confirmation crop is evidence only. It is not a new coordinate frame. "
+            "Correct with this frame_id, or call get_browser_visual_context again "
+            "if the page moved."
+        )
+        if confirmation_error:
+            lines.append(f"confirmation_error={confirmation_error}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_surface(surface: dict[str, Any]) -> str:
+        bounds = surface.get("bounds") or {}
+        return (
+            "canvas "
+            f"x={float(bounds.get('x') or 0):.0f} "
+            f"y={float(bounds.get('y') or 0):.0f} "
+            f"width={float(bounds.get('width') or 0):.0f} "
+            f"height={float(bounds.get('height') or 0):.0f} "
+            f"area_ratio={float(surface.get('area_ratio') or 0):.2f} "
+            "interactive_centers_inside="
+            f"{surface.get('interactive_centers_inside', 0)}"
+        )
+
+    @staticmethod
+    def _cdp_result(result: Any) -> dict[str, Any]:
+        payload: Any = result
+        if isinstance(result, tuple) and len(result) >= 2:
+            payload = result[1]
+        if isinstance(payload, list) and payload:
+            payload = payload[-1]
+        if not isinstance(payload, dict):
+            return {}
+        inner = payload.get("result", payload)
+        return inner if isinstance(inner, dict) else {}
+
+    @staticmethod
+    def _data_uri_image_size(
+        data_uri: str, fallback: tuple[int, int]
+    ) -> tuple[int, int]:
+        try:
+            _, encoded = data_uri.split(",", 1)
+            return image_size(base64.b64decode(encoded))
+        except Exception:
+            return fallback
 
     def capture_screenshot(
         self,
@@ -706,6 +2253,7 @@ class BrowserAutomationService:
         clip: dict[str, Any] | None = None,
         from_surface: bool = True,
         capture_beyond_viewport: bool = False,
+        target_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Capture a screenshot of the current page with colored boxes and UUID labels drawn over identified elements.
@@ -721,6 +2269,7 @@ class BrowserAutomationService:
             dict containing the screenshot as base64 image data in the specified format
         """
         try:
+            self._begin_operation(target_id)
             self._ensure_chrome_running()
 
             if self.chrome_interface is None:
@@ -828,6 +2377,8 @@ class BrowserAutomationService:
         except Exception as e:
             logger.error(f"Screenshot capture error: {e}")
             return {"success": False, "error": f"Screenshot capture error: {e!s}"}
+        finally:
+            self._end_operation()
 
     def __del__(self):
         """Cleanup when service is destroyed."""

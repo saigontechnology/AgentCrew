@@ -309,6 +309,8 @@ class GithubCopilotService(CustomLLMService):
                     # OpenAI format for tool responses
                     parsed_tool_result = []
                     for tool_content in msg["content"]:
+                        if isinstance(tool_content, dict):
+                            tool_content.pop("agentcrew_image_role", None)
                         if tool_content.get("type", "text") == "image_url":
                             if "vision" in ModelRegistry.get_model_capabilities(
                                 f"{self._provider_name}/{self.model}"
@@ -422,7 +424,7 @@ class GithubCopilotService(CustomLLMService):
             else None,
         )
 
-    async def stream_assistant_response(self, messages):
+    async def stream_assistant_response(self, messages, *, tools_enabled: bool = True):
         """Stream the assistant's response with tool support."""
 
         if self._is_github_provider():
@@ -459,4 +461,6 @@ class GithubCopilotService(CustomLLMService):
                 ):
                     self.extra_headers["Copilot-Vision-Request"] = "true"
 
-        return await super().stream_assistant_response(messages)
+        return await super().stream_assistant_response(
+            messages, tools_enabled=tools_enabled
+        )

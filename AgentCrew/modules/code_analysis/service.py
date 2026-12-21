@@ -53,31 +53,6 @@ class CodeAnalysisService:
         """
         self.llm_service = llm_service
         self.file_handler = None
-        if self.llm_service:
-            if self.llm_service.provider_name == "google":
-                self.llm_service.model = "gemini-2.5-flash-lite"
-            elif self.llm_service.provider_name == "claude":
-                self.llm_service.model = "claude-3-5-haiku-latest"
-            elif self.llm_service.provider_name == "openai":
-                self.llm_service.model = "gpt-5.4-mini"
-            elif self.llm_service.provider_name == "deepinfra":
-                self.llm_service.model = "google/gemma-4-31B-it"
-            elif self.llm_service.provider_name == "fireworks":
-                self.llm_service.model = "accounts/fireworks/models/gemma-4-31b-it"
-            elif self.llm_service.provider_name == "github_copilot":
-                self.llm_service.model = "claude-haiku-4.5"
-            elif (
-                self.llm_service.provider_name == "copilot_response"
-                or self.llm_service.provider_name == "openai_codex"
-            ):
-                self.llm_service.model = "gpt-6-luna"
-            elif self.llm_service.provider_name == "together":
-                self.llm_service.model = "Qwen/Qwen3.5-9B"
-            elif self.llm_service.provider_name == "opencode_go":
-                self.llm_service.model = "deepseek-v4-flash"
-            elif self.llm_service.provider_name == "commandcode":
-                self.llm_service.model = "deepseek/deepseek-v4-flash"
-
         self._runtime = TreeSitterRuntime.get_instance()
         self._language_parser_cache: dict[str, BaseLanguageParser] = {}
 
@@ -843,12 +818,11 @@ class CodeAnalysisService:
         }
 
     def get_cache_entries_for_context(self, cwd: str) -> list[dict[str, Any]]:
-        """Return metadata for all readable cache entries in the project at *cwd*.
+        """List readable caches under cwd and its git-root cache if outside cwd.
 
-        Used by the adaptive context system to inform the agent about
-        previously cached ``analyze_repo`` calls.  Returns all readable
-        entries regardless of file changes, sorted newest-first (max 5).
-        Performs no LLM work.
+        Searches ``.agentcrew/analyze_repo_cache`` directories under cwd.
+        Results are sorted newest-first, with up to five per cache and 25
+        overall. Performs no LLM work.
         """
         return self._analyze_cache.list_valid_entries(cwd)
 

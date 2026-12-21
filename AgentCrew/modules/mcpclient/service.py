@@ -6,6 +6,7 @@ import os
 import random
 import sys
 import tempfile
+import threading
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse
 
@@ -158,6 +159,78 @@ class _MCPSessionScope:
             raise teardown_cancel
 
 
+_EXTERNAL_SCHEMA_REF_MESSAGE = (
+    "external JSON reference is not allowed in MCP tool schemas"
+)
+_INVALID_TOOL_SCHEMA_LOG = (
+    "MCPService: Skipping invalid tool schema '{}' on server '{}'"
+)
+
+
+def _reject_external_schema_loader(_uri: str, **_kwargs: Any) -> Any:
+    raise ValueError(_EXTERNAL_SCHEMA_REF_MESSAGE)
+
+
+def _assert_same_document_schema_refs(schema: Any) -> None:
+    seen: set[int] = set()
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict) and not isinstance(node, list):
+            return
+        node_id = id(node)
+        if node_id in seen:
+            return
+        seen.add(node_id)
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref != "#" and not ref.startswith("#/"):
+                raise ValueError(_EXTERNAL_SCHEMA_REF_MESSAGE)
+            for value in node.values():
+                walk(value)
+            return
+        for value in node:
+            walk(value)
+
+    walk(schema)
+
+
+class _ServerDiscoveryLock:
+    """Process-wide lock for one MCP server's cache check and first discovery.
+
+    Cross-thread waiters block until the owner finishes, then reuse
+    ``tools_cache`` instead of opening another session. The owning thread is
+    recorded explicitly so a same-thread re-entry never waits on this lock
+    across ``await`` (that would deadlock the owner). Failed discovery is not
+    cached; the next non-reentrant caller may try again.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state = threading.Lock()
+        self._owner: int | None = None
+
+    def try_acquire(self) -> str:
+        ident = threading.get_ident()
+        with self._state:
+            if self._owner == ident:
+                return "reentrant"
+        if not self._lock.acquire(blocking=False):
+            return "contended"
+        with self._state:
+            self._owner = ident
+        return "owner"
+
+    def acquire_for(self, ident: int) -> None:
+        self._lock.acquire()
+        with self._state:
+            self._owner = ident
+
+    def release(self) -> None:
+        with self._state:
+            self._owner = None
+        self._lock.release()
+
+
 class MCPService:
     """Stateless service for interacting with Model Context Protocol (MCP) servers.
 
@@ -179,6 +252,41 @@ class MCPService:
         self._config_manager: MCPConfigManager | None = None
         self._acp_server_configs: dict[str, MCPServerConfig] = {}
         self._oauth_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self._server_discovery_locks: dict[str, _ServerDiscoveryLock] = {}
+        self._server_discovery_locks_guard = threading.Lock()
+
+    def get_server_statuses(self) -> dict[str, str]:
+        """Describe known servers from in-memory configuration and discovery caches.
+
+        Discovery is cached even when a server exposes no tools. These labels
+        are not live health checks: sessions are on-demand, and a server with
+        no cached discovery may be unattempted or may have failed discovery.
+        No configuration reload or connection is performed.
+        """
+        configs: dict[str, MCPServerConfig] = {}
+        if self._config_manager is not None:
+            configs.update(
+                (config.name, config)
+                for config in self._config_manager.configs.copy().values()
+            )
+        configs.update(
+            (config.name, config) for config in self._acp_server_configs.copy().values()
+        )
+        discovered = (
+            set(self.tools_cache)
+            | set(self.server_prompts)
+            | set(self.server_resources)
+        )
+        statuses: dict[str, str] = {}
+        for name in sorted(configs.keys() | discovered):
+            config = configs.get(name)
+            if config is not None and not config.enabledForAgents:
+                statuses[name] = "disabled"
+            elif name in discovered:
+                statuses[name] = "discovered (on-demand)"
+            else:
+                statuses[name] = "not discovered"
+        return statuses
 
     def _get_file_handler(self) -> FileHandler:
         if self.file_handler is None:
@@ -374,11 +482,65 @@ class MCPService:
                 return response.tools
             finally:
                 await self._close_session(session, ctx)
-        except Exception as e:
-            logger.exception(
-                f"MCPService: Discovery failed for '{server_config.name}': {e}"
+        except Exception:
+            logger.warning(
+                "MCPService: Discovery failed for server '{}'", server_config.name
             )
             return []
+
+    def _server_discovery_lock(self, server_name: str) -> _ServerDiscoveryLock:
+        with self._server_discovery_locks_guard:
+            lock = self._server_discovery_locks.get(server_name)
+            if lock is None:
+                lock = _ServerDiscoveryLock()
+                self._server_discovery_locks[server_name] = lock
+            return lock
+
+    def _copied_cached_tools(self, server_name: str) -> list[Tool] | None:
+        if server_name not in self.tools_cache:
+            return None
+        return list(self.tools_cache[server_name].values())
+
+    async def _get_or_discover_tools(
+        self, server_config: MCPServerConfig, agent_name: str
+    ) -> tuple[list[Tool], bool]:
+        """Return cached tools or run one process-wide discovery.
+
+        The second value is True only when this caller performed discovery.
+        A cache hit, including a successful empty discovery, does not open
+        another session. Failure is not written to ``tools_cache``.
+        """
+        server_name = server_config.name
+        cached = self._copied_cached_tools(server_name)
+        if cached is not None:
+            return cached, False
+
+        lock = self._server_discovery_lock(server_name)
+        status = lock.try_acquire()
+        if status == "reentrant":
+            cached = self._copied_cached_tools(server_name)
+            return (cached if cached is not None else []), False
+        if status == "contended":
+            await asyncio.to_thread(lock.acquire_for, threading.get_ident())
+        try:
+            cached = self._copied_cached_tools(server_name)
+            if cached is not None:
+                return cached, False
+            tools = await self.discover_server_tools(server_config, agent_name)
+            if server_name in self.tools_cache:
+                return list(self.tools_cache[server_name].values()), True
+            return tools, True
+        finally:
+            lock.release()
+
+    def _resolve_registration_agent(
+        self, agent_name: str | None, agent: LocalAgent | None
+    ) -> LocalAgent | None:
+        if agent is not None:
+            return agent
+        if not agent_name:
+            return None
+        return AgentManager.get_instance().get_local_agent(agent_name)
 
     async def register_tools_for_agent(
         self,
@@ -386,6 +548,7 @@ class MCPService:
         agent_name: str,
         *,
         require_active: bool = False,
+        agent: LocalAgent | None = None,
     ) -> None:
         """Discover tools and register definitions + lazy handlers on the agent.
 
@@ -396,15 +559,21 @@ class MCPService:
         With ``require_active=True`` (used by background discovery), registry
         mutation is skipped when the agent is no longer active, so a stale
         background completion can never repopulate a deactivated agent.
+        ``require_active`` checks the instance being registered, not the
+        name-matched singleton. Pass ``agent`` to register that object and
+        skip ``AgentManager.get_local_agent``. Omitted ``agent`` keeps the
+        name lookup used by ACP and existing callers.
+
         ``mcp_resources``/MCP ``tool_definitions`` mutations and the loading
         marker are guarded by the agent's ``_mcp_registry_lock``, which
         serializes them against activation/deactivation registry clearing;
-        network discovery itself never holds the lock.
+        network discovery itself never holds that lock. The first discovery
+        for a server name is serialized process-wide so a second waiter reuses
+        ``tools_cache`` instead of opening another session.
         """
         combined_server_id = self._get_server_id_format(server_config.name, agent_name)
 
-        agent_manager = AgentManager.get_instance()
-        agent = agent_manager.get_local_agent(agent_name)
+        agent = self._resolve_registration_agent(agent_name, agent)
         if not agent:
             return
 
@@ -417,14 +586,14 @@ class MCPService:
                 agent.mcps_loading.append(combined_server_id)
 
         try:
-            if is_cached:
-                tools = list(self.tools_cache[server_config.name].values())
+            tools, discovered_now = await self._get_or_discover_tools(
+                server_config, agent_name
+            )
+            if not discovered_now:
                 logger.info(
                     f"MCPService: Using cached tool definitions for "
                     f"'{server_config.name}' ({len(tools)} tools)"
                 )
-            else:
-                tools = await self.discover_server_tools(server_config, agent_name)
 
             if not tools:
                 logger.warning(
@@ -458,12 +627,19 @@ class MCPService:
 
                         return get_definition
 
-                    handler_factory = self._create_stateless_tool_handler(
-                        server_config, tool.name
-                    )
-                    agent.register_tool(
-                        tool_definition_factory(), handler_factory, self
-                    )
+                    try:
+                        handler_factory = self._create_stateless_tool_handler(
+                            server_config, tool.name
+                        )
+                        agent.register_tool(
+                            tool_definition_factory(), handler_factory, self
+                        )
+                    except Exception:
+                        logger.warning(
+                            _INVALID_TOOL_SCHEMA_LOG,
+                            tool.name,
+                            server_config.name,
+                        )
 
                 logger.info(
                     f"MCPService: Registered {len(filtered_tools)} tools for "
@@ -473,6 +649,30 @@ class MCPService:
             with agent._mcp_registry_lock:
                 if combined_server_id in agent.mcps_loading:
                     agent.mcps_loading.remove(combined_server_id)
+
+    async def get_cursor_tool_definitions(
+        self, server_config: MCPServerConfig, agent_name: str
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return permitted namespaced schemas without local-LLM registration."""
+        tools, _discovered_now = await self._get_or_discover_tools(
+            server_config, agent_name
+        )
+        filtered = self._filter_tools_for_registration(
+            tools, server_config.includeTools, server_config.name
+        )
+        definitions = []
+        for tool in filtered:
+            try:
+                definitions.append(
+                    (tool.name, self._format_tool_definition(tool, server_config.name))
+                )
+            except Exception:
+                logger.warning(
+                    _INVALID_TOOL_SCHEMA_LOG,
+                    tool.name,
+                    server_config.name,
+                )
+        return definitions
 
     def _create_stateless_tool_handler(
         self, server_config: MCPServerConfig, tool_name: str
@@ -646,6 +846,9 @@ class MCPService:
     def _register_get_resource_tool(
         self, agent: LocalAgent, combined_server_id: str, server_name: str
     ) -> None:
+        from AgentCrew.modules.memory.resources import register_resource_tool
+
+        register_resource_tool(f"{server_name}__get_resource")
         agent.register_tool(
             lambda: self._get_resource_tool_definition(server_name),
             self._create_get_resource_handler(combined_server_id, server_name),
@@ -694,8 +897,20 @@ class MCPService:
                 ctx = None
                 try:
                     session, ctx = await self._create_session(server_config)
-                    return await self._format_resource_link_async(
-                        resource_link, session
+                    from AgentCrew.modules.memory.resources import ResourceToolResult
+
+                    try:
+                        resource_result = await session.read_resource(resource_uri)
+                    except Exception as error:
+                        return ResourceToolResult(
+                            [self._resource_link_fallback(resource_link, str(error))],
+                            accessed=False,
+                        )
+                    return ResourceToolResult(
+                        await self._format_resource_result(
+                            resource_link, resource_result
+                        ),
+                        accessed=True,
                     )
                 finally:
                     if session and ctx:
@@ -784,8 +999,23 @@ class MCPService:
             local_agent.resync_tools_to_llm()
 
     async def deregister_server_tools(
-        self, server_name: str, agent_name: str | None = None
+        self,
+        server_name: str,
+        agent_name: str | None = None,
+        *,
+        agent: LocalAgent | None = None,
     ):
+        """Remove one server's namespaced tools from an agent.
+
+        Pass ``agent`` to mutate only that instance. Omitted ``agent`` keeps
+        the name lookup, including the all-agents path when ``agent_name`` is
+        omitted. Shared ``tools_cache`` and token storage are left intact.
+        """
+        if agent is not None:
+            if server_name in self.tools_cache:
+                self._remove_agent_server_tool_definitions(agent, server_name)
+            return
+
         agent_manager = AgentManager.get_instance()
         if agent_name:
             local_agent = agent_manager.get_local_agent(agent_name)
@@ -821,11 +1051,17 @@ class MCPService:
 
         from jsonref import replace_refs
 
+        _assert_same_document_schema_refs(tool.input_schema)
         merged_inputSchema_string = json.dumps(
             replace_refs(
                 tool.input_schema,
-                merge_props=True,
+                base_uri="",
+                loader=_reject_external_schema_loader,
                 jsonschema=True,
+                merge_props=True,
+                proxies=False,
+                lazy_load=False,
+                load_on_repr=False,
             ),
             indent=2,
         )

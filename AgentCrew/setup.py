@@ -4,8 +4,11 @@ import asyncio
 import functools
 import json
 import os
+import sys
 import time
 import webbrowser
+from collections.abc import Callable
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -26,7 +29,7 @@ from AgentCrew.modules.llm.model_selection import (
 )
 from AgentCrew.modules.llm.reasoning_selection import (
     REASONING_LEVELS,
-    apply_reasoning_to_service,
+    apply_startup_reasoning,
     default_reasoning_for_service,
     resolve_reasoning_selection,
     validate_reason_effort,
@@ -40,12 +43,14 @@ PROVIDER_LIST = [
     "claude",
     "openai",
     "openai_codex",
+    "xai",
     "google",
     "deepinfra",
     "together",
     "opencode_go",
     "commandcode",
     "fireworks",
+    "refuseless",
     "github_copilot",
 ]
 
@@ -55,7 +60,7 @@ def common_options(func):
         "--provider",
         type=click.Choice(PROVIDER_LIST),
         default=None,
-        help="LLM provider to use (claude, openai, google, github_copilot, deepinfra, together, opencode_go, commandcode, or openai_codex)",
+        help="LLM provider to use (claude, openai, google, github_copilot, deepinfra, together, fireworks, refuseless, opencode_go, commandcode, openai_codex, or xai)",
     )
     @click.option(
         "--agent-config",
@@ -72,26 +77,35 @@ def common_options(func):
                 "claude",
                 "openai",
                 "openai_codex",
+                "xai",
                 "google",
                 "deepinfra",
+                "fireworks",
                 "together",
                 "opencode_go",
                 "commandcode",
+                "refuseless",
                 "github_copilot",
                 "copilot_response",
             ]
         ),
         default=None,
-        help="LLM Model use for analyzing and processing memory",
+        help="Provider for LLM-backed background services (memory extraction, tool summaries, and code analysis). Uses a lightweight registered model; defaults to the primary provider.",
+    )
+    @click.option(
+        "--browser-cdp-url",
+        default=None,
+        envvar="AGENTCREW_BROWSER_CDP_URL",
+        help="HTTP(S) discovery URL of an externally managed Chromium CDP browser.",
     )
     @click.option(
         "--memory-path", default=None, help="Path to the memory database location"
     )
     @click.option(
-        "--trusted-project-plugins",
-        is_flag=True,
-        default=False,
-        help="Enable project plugins from .agentcrew/plugins/ (disabled by default)",
+        "--trusted-project/--no-trusted-project",
+        "trusted_project_plugins",
+        default=None,
+        help="One-launch trust override for project plugins and skills (plugins can run local code).",
     )
     @click.option(
         "--reason-effort",
@@ -101,9 +115,86 @@ def common_options(func):
     )
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        return func(*args, **kwargs)
+        browser_cdp_url = kwargs.pop("browser_cdp_url", None)
+        if browser_cdp_url is None:
+            return func(*args, **kwargs)
+        previous_url = os.environ.get("AGENTCREW_BROWSER_CDP_URL")
+        os.environ["AGENTCREW_BROWSER_CDP_URL"] = browser_cdp_url
+        try:
+            return func(*args, **kwargs)
+        finally:
+            if previous_url is None:
+                os.environ.pop("AGENTCREW_BROWSER_CDP_URL", None)
+            else:
+                os.environ["AGENTCREW_BROWSER_CDP_URL"] = previous_url
 
     return wrapper
+
+
+OUTPUT_MODE_ENV = "AGENTCREW_OUTPUT_MODE"
+JOB_OUTPUT_MODE = "job"
+
+
+def _in_job_output_mode() -> bool:
+    return os.environ.get(OUTPUT_MODE_ENV) == JOB_OUTPUT_MODE
+
+
+def _is_stdio_stream(stream: object) -> bool:
+    if stream is None:
+        return False
+    for candidate in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+        if candidate is not None and stream is candidate:
+            return True
+    return False
+
+
+def _drop_stdio_record(_record: object) -> bool:
+    return False
+
+
+def _block_stdio_log_sinks() -> Callable[[], None]:
+    patched: list[tuple[Any, Any]] = []
+    handlers = getattr(getattr(logger, "_core", None), "handlers", None)
+    if handlers:
+        for handler in list(handlers.values()):
+            stream = getattr(getattr(handler, "_sink", None), "_stream", None)
+            if not _is_stdio_stream(stream):
+                continue
+            patched.append((handler, handler._filter))
+            handler._filter = _drop_stdio_record
+
+    def restore() -> None:
+        for handler, original_filter in patched:
+            handler._filter = original_filter
+
+    return restore
+
+
+def _begin_job_output_mode() -> tuple[str | None, Callable[[], None]]:
+    previous = os.environ.get(OUTPUT_MODE_ENV)
+    os.environ[OUTPUT_MODE_ENV] = JOB_OUTPUT_MODE
+    return previous, _block_stdio_log_sinks()
+
+
+def _end_job_output_mode(
+    previous: str | None, restore_logs: Callable[[], None]
+) -> None:
+    try:
+        restore_logs()
+    finally:
+        if previous is None:
+            os.environ.pop(OUTPUT_MODE_ENV, None)
+        else:
+            os.environ[OUTPUT_MODE_ENV] = previous
+
+
+@contextmanager
+def job_output_mode():
+    previous, restore_logs = _begin_job_output_mode()
+    try:
+        yield
+    finally:
+        _end_job_output_mode(previous, restore_logs)
 
 
 class ApplicationSetup:
@@ -117,22 +208,61 @@ class ApplicationSetup:
 
         self.config_manager = config_manager or ConfigManagement()
         self.services: dict[str, Any] | None = None
+        self._memory_service: Any = None
+        self._memory_llm_service: Any = None
+        self._memory_shutdown_task: asyncio.Task | None = None
         self.agent_manager: AgentManager | None = None
 
-        # Read config early (before setup_services) so PluginManager can
-        # respect the user's trust decision for project plugins.
-        # CLI --trusted-project-plugins flag overrides config.json value.
-        if trusted_project_plugins is None:
-            _global_config = GlobalConfig().read()
-            _trusted = _global_config.get("global_settings", {}).get(
-                "trusted_project_plugins", False
-            )
-        else:
-            _trusted = trusted_project_plugins
+        from AgentCrew.modules.config.project_trust import (
+            ProjectTrustResolver,
+            canonical_project_root,
+        )
 
-        # Initialize events infrastructure
-        self.plugin_manager = PluginManager(trusted_project_plugins=_trusted)
+        self._project_root = canonical_project_root()
+        self._project_trust_resolver = ProjectTrustResolver(
+            self._project_root, trusted_project_plugins
+        )
+        self._trusted_project = trusted_project_plugins is True
+        if (
+            GlobalConfig()
+            .read()
+            .get("global_settings", {})
+            .get("trusted_project_plugins")
+        ):
+            logger.warning(
+                "The legacy trusted_project_plugins config setting is ignored. "
+                "Use interactive project consent or an explicit one-launch trust flag."
+            )
+        self.plugin_manager = PluginManager(
+            project_plugins_dir=str(self._project_root / ".agentcrew" / "plugins"),
+            trusted_project_plugins=self._trusted_project,
+        )
         self._plugins_initialized = False
+        self._standalone_llm_services: list[Any] = []
+        self._run_async = None
+
+    def resolve_interactive_project_trust(self, *, interactive, prompt, diagnostic):
+        """Resolve launch consent before project-sensitive services or plugins start."""
+        from AgentCrew.modules.config.project_trust import project_root_is_unchanged
+
+        if self.services is not None or self._plugins_initialized:
+            raise RuntimeError("Project trust must be resolved before startup services")
+        trusted = self._project_trust_resolver.resolve(
+            interactive=interactive, prompt=prompt, diagnostic=diagnostic
+        )
+        if not project_root_is_unchanged(self._project_root):
+            raise RuntimeError(
+                "Launch project path changed; restart from the intended directory"
+            )
+        if trusted != self._trusted_project:
+            from AgentCrew.modules.events import PluginManager
+
+            self._trusted_project = trusted
+            self.plugin_manager = PluginManager(
+                project_plugins_dir=str(self._project_root / ".agentcrew" / "plugins"),
+                trusted_project_plugins=trusted,
+            )
+        return trusted
 
     async def initialize_plugins(self) -> None:
         """Discover and load all plugins transactionally."""
@@ -162,18 +292,65 @@ class ApplicationSetup:
     async def shutdown(self) -> None:
         """Release application-owned plugin, remote-agent, and dedicated LLM resources."""
         try:
-            await self.shutdown_plugins()
+            try:
+                await self.shutdown_plugins()
+            finally:
+                if self.services and self.services.get("browser") is not None:
+                    await asyncio.to_thread(self.services["browser"].cleanup)
         finally:
-            await self._close_tool_result_summary_service()
-            if self.agent_manager is not None:
+            try:
+                await self._close_memory_service()
+            finally:
                 try:
-                    await self.agent_manager.close_all_remote_agents()
+                    await self._close_tool_result_summary_service()
                 finally:
-                    await self._close_dedicated_llm_services()
-            else:
-                from AgentCrew.modules.llm.service_manager import ServiceManager
+                    if self.agent_manager is not None:
+                        try:
+                            await self.agent_manager.close_all_remote_agents()
+                        finally:
+                            try:
+                                await self.agent_manager.close_all_cursor_agents()
+                            finally:
+                                try:
+                                    await self._close_dedicated_llm_services()
+                                finally:
+                                    await self._close_app_owned_standalone_llms()
+                    else:
+                        from AgentCrew.modules.llm.service_manager import ServiceManager
 
-                await ServiceManager.get_instance().drain_pending_closes()
+                        await self._close_app_owned_standalone_llms()
+                        await ServiceManager.get_instance().drain_pending_closes()
+
+    async def _close_memory_service(self) -> None:
+        """Close owned memory even before publication, off the event-loop thread."""
+        memory_service = getattr(self, "_memory_service", None)
+        memory_llm = getattr(self, "_memory_llm_service", None)
+        if memory_service is not None or memory_llm is not None:
+            self._memory_service = None
+            self._memory_llm_service = None
+            if self.services and self.services.get("memory") is memory_service:
+                self.services["memory"] = None
+
+            async def close() -> None:
+                try:
+                    if memory_service is not None:
+                        await asyncio.to_thread(memory_service.shutdown)
+                finally:
+                    if memory_llm is not None:
+                        from AgentCrew.modules.llm.service_manager import ServiceManager
+
+                        manager = ServiceManager.get_instance()
+                        manager.close_service(memory_llm)
+                        await manager.drain_pending_closes()
+
+            self._memory_shutdown_task = asyncio.create_task(close())
+        task = getattr(self, "_memory_shutdown_task", None)
+        if task is not None:
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
 
     async def _close_tool_result_summary_service(self) -> None:
         if not self.services:
@@ -212,6 +389,39 @@ class ApplicationSetup:
         # the process exits.
         await llm_manager.drain_pending_closes()
 
+    async def _close_app_owned_standalone_llms(self) -> None:
+        """Close uncached LLM services owned by application setup."""
+        if not self._standalone_llm_services:
+            return
+        from AgentCrew.modules.llm.service_manager import ServiceManager
+
+        llm_manager = ServiceManager.get_instance()
+        seen: set[int] = set()
+        for service in self._standalone_llm_services:
+            if id(service) in seen:
+                continue
+            seen.add(id(service))
+            llm_manager.close_service(service)
+        self._standalone_llm_services.clear()
+        await llm_manager.drain_pending_closes()
+
+    def _track_standalone_llm(self, service: Any) -> Any:
+        if service is not None:
+            self._standalone_llm_services.append(service)
+        return service
+
+    @staticmethod
+    def _notify(message: str) -> None:
+        if _in_job_output_mode():
+            restore_logs = _block_stdio_log_sinks()
+            try:
+                logger.warning(message)
+            finally:
+                restore_logs()
+            return
+        logger.warning(message)
+        click.echo(message, err=True)
+
     def load_api_keys_from_config(self) -> None:
         config_file_path = os.getenv("AGENTCREW_CONFIG_PATH")
         if not config_file_path:
@@ -228,19 +438,16 @@ class ApplicationSetup:
                     ):
                         api_keys_config = loaded_config["api_keys"]
                     else:
-                        click.echo(
-                            f"\u26a0\ufe0f  API keys in {config_file_path} are not in the expected format.",
-                            err=True,
+                        self._notify(
+                            f"\u26a0\ufe0f  API keys in {config_file_path} are not in the expected format."
                         )
             except json.JSONDecodeError:
-                click.echo(
-                    f"\u26a0\ufe0f  Error decoding API keys from {config_file_path}.",
-                    err=True,
+                self._notify(
+                    f"\u26a0\ufe0f  Error decoding API keys from {config_file_path}."
                 )
             except Exception as e:
-                click.echo(
-                    f"\u26a0\ufe0f  Could not load API keys from {config_file_path}: {e}",
-                    err=True,
+                self._notify(
+                    f"\u26a0\ufe0f  Could not load API keys from {config_file_path}: {e}"
                 )
 
         keys_to_check = [
@@ -253,10 +460,13 @@ class ApplicationSetup:
             "COMMAND_CODE_API_KEY",
             "GITHUB_COPILOT_API_KEY",
             "FIREWORKS_API_KEY",
+            "REFUSELESS_API_KEY",
             "TAVILY_API_KEY",
+            "KEENABLE_API_KEY",
             "YDC_API_KEY",
             "VOYAGE_API_KEY",
             "ELEVENLABS_API_KEY",
+            "CURSOR_API_KEY",
         ]
 
         for key_name in keys_to_check:
@@ -286,6 +496,7 @@ class ApplicationSetup:
                         "commandcode": "COMMAND_CODE_API_KEY",
                         "github_copilot": "GITHUB_COPILOT_API_KEY",
                         "fireworks": "FIREWORKS_API_KEY",
+                        "refuseless": "REFUSELESS_API_KEY",
                     }
                     if last_provider == "openai_codex":
                         from AgentCrew.modules.openai_codex.oauth import (
@@ -294,6 +505,11 @@ class ApplicationSetup:
 
                         if OpenAICodexOAuth().has_valid_tokens:
                             return last_provider
+                    elif last_provider == "xai":
+                        from AgentCrew.modules.xai.oauth import XAIOAuth
+
+                        if XAIOAuth.is_available():
+                            return last_provider
                     elif os.getenv(api_key_map.get(last_provider, "")):
                         return last_provider
                 else:
@@ -301,8 +517,7 @@ class ApplicationSetup:
                     if any(p["name"] == last_provider for p in custom_providers):
                         return last_provider
         except Exception as e:
-            logger.warning(f"Could not restore last used provider: {e}")
-            click.echo(f"\u26a0\ufe0f  Could not restore last used provider: {e}")
+            self._notify(f"\u26a0\ufe0f  Could not restore last used provider: {e}")
 
         if os.getenv("GITHUB_COPILOT_API_KEY"):
             return "github_copilot"
@@ -322,6 +537,8 @@ class ApplicationSetup:
             return "commandcode"
         elif os.getenv("FIREWORKS_API_KEY"):
             return "fireworks"
+        elif os.getenv("REFUSELESS_API_KEY"):
+            return "refuseless"
         else:
             custom_providers = GlobalConfig().read_custom_llm_providers_config()
             if len(custom_providers) > 0:
@@ -362,11 +579,24 @@ class ApplicationSetup:
         memory_llm: str | None = None,
         need_memory: bool = True,
         with_voice: bool = False,
+        interactive: bool = False,
+        run_async=None,
+        *,
+        application_owned_llms: bool = False,
     ) -> dict[str, Any]:
-        from AgentCrew.modules.llm.model_registry import ModelRegistry
         from AgentCrew.modules.llm.service_manager import ServiceManager
 
-        registry = ModelRegistry.get_instance()
+        pending_close = getattr(self, "_memory_shutdown_task", None)
+        if getattr(self, "_memory_service", None) is not None or (
+            pending_close is not None and not pending_close.done()
+        ):
+            raise RuntimeError(
+                "Shut down owned memory before setting up services again"
+            )
+        self._run_async = run_async
+        own_llms = interactive or application_owned_llms
+        if own_llms:
+            self.services = {}
         llm_manager = ServiceManager.get_instance()
 
         provider = runtime.provider
@@ -377,8 +607,7 @@ class ApplicationSetup:
             last_full_qualified_model = GlobalConfig().get_last_used_model()
             last_provider = GlobalConfig().get_last_used_provider()
         except Exception as e:
-            logger.warning(f"Could not restore last used model: {e}")
-            click.echo(f"\u26a0\ufe0f  Could not restore last used model: {e}")
+            self._notify(f"\u26a0\ufe0f  Could not restore last used model: {e}")
             last_full_qualified_model = None
             last_provider = None
 
@@ -390,13 +619,16 @@ class ApplicationSetup:
         )
         if selection.source is ModelSelectionSource.LAST_USED:
             try:
-                llm_service = llm_manager.get_service_for_selection(selection)
+                llm_service = llm_manager.get_service_for_selection(
+                    selection, standalone=own_llms
+                )
             except Exception as e:
-                logger.warning(f"Could not restore last used model: {e}")
-                click.echo(f"\u26a0\ufe0f  Could not restore last used model: {e}")
+                self._notify(f"\u26a0\ufe0f  Could not restore last used model: {e}")
                 llm_service = None
         else:
-            llm_service = llm_manager.get_service_for_selection(selection)
+            llm_service = llm_manager.get_service_for_selection(
+                selection, standalone=own_llms
+            )
 
         if llm_service is None:
             llm_service = llm_manager.get_service_for_selection(
@@ -404,44 +636,84 @@ class ApplicationSetup:
                     provider=provider,
                     model_id=None,
                     source=ModelSelectionSource.DEFAULT,
-                )
+                ),
+                standalone=own_llms,
             )
+        if own_llms:
+            self._track_standalone_llm(llm_service)
 
         # Apply base reasoning: explicit CLI effort > selected model default.
-        # Lenient here (never blocks startup); per-agent reasoning is applied
-        # with explicit validation in setup_agents.
         base_reasoning = resolve_reasoning_selection(
             validate_reason_effort(reason_effort),
             None,
             default_reasoning_for_service(llm_service),
         )
-        apply_reasoning_to_service(llm_service, base_reasoning.level, explicit=False)
+        apply_startup_reasoning(llm_service, base_reasoning)
 
         memory_service = None
         context_service = None
+        global_config = GlobalConfig().read()
+        global_settings = global_config.get("global_settings", {})
         if need_memory:
-            from AgentCrew.modules.memory.chroma_service import ChromaMemoryService
             from AgentCrew.modules.memory.context_persistent import (
                 ContextPersistenceService,
             )
+            from AgentCrew.modules.memory.engine_selection import resolve_memory_engine
 
-            memory_provider = memory_llm or provider
-            memory_llm_svc = llm_manager.initialize_standalone_service(memory_provider)
+            memory_llm_svc = llm_manager.initialize_auxiliary_service(
+                llm_service, memory_llm
+            )
 
-            if runtime.model_id:
-                model = registry.get_model(f"{provider}/{runtime.model_id}")
-                if model:
-                    memory_llm_svc.model = model.id
-                    logger.info(f"Set default model '{model.id}' for memory service")
-            else:
-                memory_llm_svc.model = llm_service.model
+            self._memory_llm_service = memory_llm_svc
+            try:
+                memory_engine = resolve_memory_engine(global_settings)
+                if memory_engine == "sqlite":
+                    from AgentCrew.modules.memory.engine_selection import (
+                        chroma_source_path,
+                        ensure_sqlite_store,
+                        sqlite_migration_work_path,
+                        sqlite_store_path,
+                    )
 
-            memory_service = ChromaMemoryService(llm_service=memory_llm_svc)
+                    memory_db_path = ensure_sqlite_store(
+                        sqlite_store_path(),
+                        chroma_source_path(),
+                        sqlite_migration_work_path(),
+                        interactive=interactive,
+                    )
+                    from AgentCrew.modules.memory.sqlite_service import (
+                        SQLiteMemoryService,
+                    )
+
+                    memory_service = self._memory_service = SQLiteMemoryService(
+                        db_path=memory_db_path, llm_service=memory_llm_svc
+                    )
+                    from AgentCrew.modules.events.hooks import HookRegistry
+
+                    memory_service.enable_action_trace(HookRegistry.get_instance())
+                    logger.info("SQLite memory service initialized")
+                else:
+                    from AgentCrew.modules.memory.engine_selection import (
+                        require_chromadb,
+                    )
+
+                    require_chromadb()
+                    from AgentCrew.modules.memory.chroma_service import (
+                        ChromaMemoryService,
+                    )
+
+                    memory_service = self._memory_service = ChromaMemoryService(
+                        llm_service=memory_llm_svc
+                    )
+                    logger.info("Chroma memory service initialized")
+
+            except BaseException:
+                if self._memory_service is None:
+                    self._memory_llm_service = None
+                    llm_manager.close_service(memory_llm_svc)
+                raise
 
             context_service = ContextPersistenceService()
-
-        global_config = GlobalConfig().read()
-        global_settings = global_config.get("global_settings", {})
         context_shrink_enabled = global_settings.get("auto_context_shrink", True)
         tool_result_summary_enabled = global_settings.get(
             "tool_result_summary_enabled", True
@@ -452,64 +724,77 @@ class ApplicationSetup:
                 ToolResultSummaryService,
             )
 
+            summary_llm = None
             try:
-                summary_provider = memory_llm or provider
-                summary_llm = llm_manager.initialize_standalone_service(
-                    summary_provider
+                summary_llm = llm_manager.initialize_auxiliary_service(
+                    llm_service, memory_llm
                 )
-                if runtime.model_id:
-                    model = registry.get_model(f"{provider}/{runtime.model_id}")
-                    if model:
-                        summary_llm.model = model.id
-                else:
-                    summary_llm.model = llm_service.model
                 tool_result_summary_service = ToolResultSummaryService(
                     summary_llm, context_service
                 )
             except Exception as exc:
+                llm_manager.close_service(summary_llm)
                 logger.warning(f"Tool-result summaries unavailable: {exc}")
+
+        if own_llms:
+            self.services = {"tool_result_summary": tool_result_summary_service}
 
         from AgentCrew.modules.clipboard import ClipboardService
 
         clipboard_service = ClipboardService()
 
         try:
-            from AgentCrew.modules.web_search import TavilySearchService
+            if os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower() == "keenable":
+                from AgentCrew.modules.web_search import KeenableSearchService
 
-            search_service = TavilySearchService()
-        except ValueError:
-            # No Tavily key: fall back to You.com search, which works without a key.
-            from AgentCrew.modules.web_search import YouSearchService
+                search_service = KeenableSearchService()
+            else:
+                try:
+                    from AgentCrew.modules.web_search import TavilySearchService
 
-            search_service = YouSearchService()
-            click.echo(
-                "\u2139\ufe0f TAVILY_API_KEY not set, using You.com for web search "
-                "(free tier, no key needed).\n"
-                "   Set YDC_API_KEY for higher limits, or TAVILY_API_KEY to enable\n"
-                "   page extraction and crawling."
+                    search_service = TavilySearchService()
+                except ValueError:
+                    # No Tavily key: fall back to You.com search, which works without a key.
+                    from AgentCrew.modules.web_search import YouSearchService
+
+                    search_service = YouSearchService()
+                    self._notify(
+                        "\u2139\ufe0f TAVILY_API_KEY not set, using You.com for web search "
+                        "(free tier, no key needed).\n"
+                        "   Set YDC_API_KEY for higher limits, or TAVILY_API_KEY to enable\n"
+                        "   page extraction and crawling."
+                    )
+        except ValueError as e:
+            self._notify(
+                f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
+                "   Without web search, agents cannot look up current information, recent events,\n"
+                "   documentation, or real-time data from the internet.\n"
+                "   \U0001f4a1 Get a free Tavily API key (no credit card, 1,000 calls/month) at:\n"
+                "   https://app.tavily.com/\n"
+                "   Then set it via the TAVILY_API_KEY environment variable or config.json."
             )
+            search_service = None
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Web search tools not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Web search tools not available: {e!s}")
             search_service = None
 
         try:
             from AgentCrew.modules.code_analysis import CodeAnalysisService
 
-            code_analysis_llm = llm_manager.initialize_standalone_service(provider)
-
-            if runtime.model_id:
-                model = registry.get_model(f"{provider}/{runtime.model_id}")
-                if model:
-                    code_analysis_llm.model = model.id
-                    logger.info(
-                        f"Set default model '{model.id}' for code analysis service"
-                    )
-            else:
-                code_analysis_llm.model = llm_service.model
-
-            code_analysis_service = CodeAnalysisService(llm_service=code_analysis_llm)
+            code_analysis_llm = llm_manager.initialize_auxiliary_service(
+                llm_service, memory_llm
+            )
+            try:
+                code_analysis_service = CodeAnalysisService(
+                    llm_service=code_analysis_llm
+                )
+            except Exception:
+                llm_manager.close_service(code_analysis_llm)
+                raise
+            if own_llms:
+                self._track_standalone_llm(code_analysis_llm)
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Code analysis tool not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Code analysis tool not available: {e!s}")
             code_analysis_service = None
 
         try:
@@ -517,7 +802,9 @@ class ApplicationSetup:
 
             browser_automation_service = BrowserAutomationService()
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Browser automation service not available: {e!s}")
+            self._notify(
+                f"\u26a0\ufe0f Browser automation service not available: {e!s}"
+            )
             browser_automation_service = None
 
         try:
@@ -525,7 +812,7 @@ class ApplicationSetup:
 
             file_editing_service = FileEditingService()
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f File editing service not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f File editing service not available: {e!s}")
             file_editing_service = None
 
         try:
@@ -533,15 +820,23 @@ class ApplicationSetup:
 
             command_execution_service = CommandExecutionService.get_instance()
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Command execution service not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Command execution service not available: {e!s}")
             command_execution_service = None
 
         try:
+            from AgentCrew.modules.config.project_config import load_project_skill_roots
             from AgentCrew.modules.skills import SkillsService
 
-            skills_service = SkillsService()
+            project_skill_roots = load_project_skill_roots(
+                self._project_root, trusted_project=self._trusted_project
+            )
+            skills_service = SkillsService(
+                project_root=self._project_root,
+                trusted_project=self._trusted_project,
+                project_roots=project_skill_roots,
+            )
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f Skills service not available: {e!s}")
+            self._notify(f"\u26a0\ufe0f Skills service not available: {e!s}")
             skills_service = None
 
         try:
@@ -558,7 +853,7 @@ class ApplicationSetup:
                     os.path.isfile(_codex_auth_path),
                 )
             ):
-                click.echo(
+                self._notify(
                     "⚠️  Image generation tool not available:"
                     " No image generation provider found.\n"
                     "   Set OPENAI_API_KEY, GEMINI_API_KEY,"
@@ -568,7 +863,7 @@ class ApplicationSetup:
                 )
                 image_generation_service = None
         except Exception as e:
-            click.echo(f"⚠️ Image generation service not available: {e!s}")
+            self._notify(f"⚠️ Image generation service not available: {e!s}")
             image_generation_service = None
 
         voice_service = None
@@ -589,12 +884,25 @@ class ApplicationSetup:
 
                     voice_service = DeepInfraVoiceService()
             except Exception as e:
-                click.echo(f"\u26a0\ufe0f Voice service not available: {e!s}")
+                self._notify(f"\u26a0\ufe0f Voice service not available: {e!s}")
+
+        if voice_service is not None and run_async is not None:
+            voice_service.audio_handler.run_async = run_async
 
         self.services = {
             "llm": llm_service,
             "memory": memory_service,
             "tool_result_summary": tool_result_summary_service,
+            "llm_service_status": {
+                "Memory extraction": "active" if need_memory else "disabled",
+                "Tool-result summary": (
+                    "disabled"
+                    if not (context_shrink_enabled and tool_result_summary_enabled)
+                    else "active"
+                    if tool_result_summary_service is not None
+                    else "not configured"
+                ),
+            },
             "clipboard": clipboard_service,
             "code_analysis": code_analysis_service,
             "web_search": search_service,
@@ -643,6 +951,7 @@ class ApplicationSetup:
         if self.agent_manager is None:
             raise ValueError("Agent manager is not initialized")
         llm_manager = ServiceManager.get_instance()
+        self.agent_manager.cursor_services = services
 
         if runtime_model is None:
             raise ValueError("Runtime model input is required to set up agents")
@@ -676,12 +985,14 @@ class ApplicationSetup:
         if not agent_definitions and not use_standalone_provider:
             from AgentCrew.modules.onboarding import OnboardingService
 
-            onboarding = OnboardingService(services["llm"], services=services)
+            onboarding = OnboardingService(
+                services["llm"], services=services, run_async=self._run_async
+            )
             if onboarding.should_run(config_uri) and onboarding.run():
                 agent_definitions = AgentManager.load_agents_from_config(config_uri)
 
         if not agent_definitions:
-            click.echo(
+            self._notify(
                 f"Agent configuration not found at {config_uri}. Creating default configuration."
             )
             config_dir = os.path.dirname(config_uri)
@@ -700,7 +1011,7 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
             with open(config_uri, "w+", encoding="utf-8") as f:
                 f.write(default_config)
 
-            click.echo(f"Created default agent configuration at {config_uri}")
+            self._notify(f"Created default agent configuration at {config_uri}")
             agent_definitions = AgentManager.load_agents_from_config(config_uri)
 
         base_selection = resolve_model_selection(
@@ -711,6 +1022,14 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
         )
 
         for agent_def in agent_definitions:
+            if agent_def.get("agent_type") == "cursor":
+                from AgentCrew.modules.agents.cursor_agent import upsert_cursor_agent
+
+                if not upsert_cursor_agent(self.agent_manager, agent_def, services):
+                    self._notify(
+                        f"⚠️  Cannot set up Cursor agent '{agent_def.get('name')}', skipping."
+                    )
+                continue
             if agent_def.get("base_url", ""):
                 from AgentCrew.modules.agents.remote_agent import RemoteAgent
 
@@ -721,12 +1040,11 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                         headers=agent_def.get("headers", {}),
                     )
                 except Exception as e:
+                    self._notify(
+                        f"⚠️  Cannot connect to remote agent '{agent_def['name']}', skipping."
+                    )
                     logger.warning(
                         f"Cannot connect to remote agent '{agent_def['name']}', skipping: {e}"
-                    )
-                    click.echo(
-                        f"⚠️  Cannot connect to remote agent '{agent_def['name']}', skipping.",
-                        err=True,
                     )
                     continue
             else:
@@ -751,14 +1069,15 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                         selection, standalone=True
                     )
 
+                configured_effort = validate_reason_effort(
+                    agent_def.get("reason_effort")
+                )
                 reasoning = resolve_reasoning_selection(
                     validate_reason_effort(reason_effort),
-                    validate_reason_effort(agent_def.get("reason_effort")),
+                    configured_effort,
                     default_reasoning_for_service(agent_llm),
                 )
-                apply_reasoning_to_service(
-                    agent_llm, reasoning.level, explicit=reasoning.is_explicit
-                )
+                reasoning = apply_startup_reasoning(agent_llm, reasoning)
 
                 agent = LocalAgent(
                     name=agent_def["name"],
@@ -778,6 +1097,7 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
                 agent.set_system_prompt(agent_def["system_prompt"])
                 agent.model_selection = selection
                 agent.reasoning_selection = reasoning
+                agent.configured_reason_effort = configured_effort
                 if use_standalone_provider:
                     agent.set_custom_system_prompt(
                         self.agent_manager.get_remote_system_prompt()
@@ -807,13 +1127,13 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
             ) and self.agent_manager.select_agent(last_agent):
                 initial_agent_selected = True
         except Exception as e:
-            click.echo(f"\u26a0\ufe0f  Could not restore last used agent: {e}")
+            self._notify(f"\u26a0\ufe0f  Could not restore last used agent: {e}")
 
         if not initial_agent_selected and self.agent_manager:
             first_agent_name = next(iter(self.agent_manager.agents.keys()))
             if not self.agent_manager.select_agent(first_agent_name):
                 available_agents = ", ".join(self.agent_manager.agents.keys())
-                click.echo(
+                self._notify(
                     f"\u26a0\ufe0f Unknown agent: {first_agent_name}. Using default agent. Available agents: {available_agents}"
                 )
 
@@ -923,18 +1243,55 @@ tools = ["memory", "browser", "web_search", "code_analysis"]
             return False
 
     @staticmethod
+    def xai_logout() -> bool:
+        """Delete only local AgentCrew-owned xAI OAuth credentials."""
+        from AgentCrew.modules.xai.oauth import XAIAuthenticationError, XAIOAuth
+
+        try:
+            XAIOAuth(load_tokens=False).logout()
+            click.echo(
+                "Local xAI OAuth tokens deleted. Remote revocation is not supported."
+            )
+            return True
+        except (XAIAuthenticationError, OSError):
+            click.echo("Could not safely delete local xAI OAuth tokens.", err=True)
+            return False
+
+    @staticmethod
+    def xai_login() -> bool:
+        """Authorize AgentCrew with an xAI device code."""
+        from AgentCrew.modules.xai.oauth import XAIAuthenticationError, XAIOAuth
+
+        try:
+            oauth = XAIOAuth()
+            oauth.login(display=click.echo)
+            click.echo(
+                "xAI Subscription authentication successful. Select --provider xai."
+            )
+            return True
+        except (XAIAuthenticationError, KeyboardInterrupt) as exc:
+            message = (
+                "Authentication cancelled"
+                if isinstance(exc, KeyboardInterrupt)
+                else str(exc)
+            )
+            click.echo(f"xAI Subscription authentication failed: {message}", err=True)
+            return False
+
+    @staticmethod
     def chatgpt_login() -> bool:
         try:
             click.echo("\U0001f510 Starting ChatGPT subscription authentication...")
             click.echo(
-                "This will open your browser to sign in with your ChatGPT account."
+                "Use the link and one-time code below to sign in to ChatGPT "
+                "from any browser."
             )
             click.echo("Your subscription (Plus/Pro) will be used for API access.\n")
 
             from AgentCrew.modules.openai_codex.oauth import OpenAICodexOAuth
 
             oauth = OpenAICodexOAuth()
-            if oauth.login():
+            if oauth.login(display=click.echo):
                 click.echo("\u2705 ChatGPT authentication successful!")
                 click.echo(f"\U0001f4be OAuth tokens saved to {oauth.token_path}")
                 click.echo(

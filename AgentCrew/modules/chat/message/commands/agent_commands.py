@@ -23,7 +23,7 @@ class AgentCommands:
         Returns:
             Tuple of (success, message)
         """
-        parts = command.split()
+        parts = command.split(maxsplit=1)
 
         if len(parts) == 1:
             agents_info = {"current": self.message_handler.agent.name, "available": {}}
@@ -42,7 +42,7 @@ class AgentCommands:
             )
             return True, "Listed available agents"
 
-        agent_name = parts[1]
+        agent_name = parts[1].strip()
         old_agent_name = self.message_handler.agent_manager.get_current_agent().name
         if old_agent_name == agent_name:
             return (False, f"Already using {agent_name} agent")

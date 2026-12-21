@@ -37,6 +37,8 @@ class LocalAgent(BaseAgent):
     #: Bounded wait for background MCP discovery before the first LLM request.
     MCP_DISCOVERY_WAIT_SECONDS: float = 30.0
 
+    runtime_tool_trace_supported = True
+
     def __init__(
         self,
         name: str,
@@ -78,6 +80,7 @@ class LocalAgent(BaseAgent):
         self.is_remoting_mode: bool = is_remoting_mode
         self.model_selection: ModelSelection | None = None
         self.reasoning_selection: ReasoningSelection | None = None
+        self.configured_reason_effort: str | None = None
         self.token_usage = TokenUsage()
         self.conversation_usage = ConversationUsage()
         self.voice_enabled: Literal["enabled", "disabled"] = normalize_voice_enabled(
@@ -125,7 +128,9 @@ class LocalAgent(BaseAgent):
             output_tokens=self.token_usage.output_tokens,
             cached_tokens=self.token_usage.cached_tokens,
             cache_creation_tokens=self.token_usage.cache_creation_tokens,
-            total_input_tokens=self.token_usage.total_input_tokens,
+            total_input_tokens=value
+            + self.token_usage.cached_tokens
+            + self.token_usage.cache_creation_tokens,
         )
 
     @property
@@ -246,7 +251,9 @@ class LocalAgent(BaseAgent):
             mcp_manager = MCPSessionManager.get_instance()
             if mcp_manager.initialized:
                 self._mcp_discovery_future = (
-                    mcp_manager.discover_mcps_for_agent_background(self.name)
+                    mcp_manager.discover_mcps_for_agent_background(
+                        self.name, agent=self
+                    )
                 )
             return True
         except Exception:
@@ -293,7 +300,7 @@ class LocalAgent(BaseAgent):
         if mcp_manager.initialized:
             import asyncio
 
-            asyncio.run(mcp_manager.deregister_tools_for_agent(self.name))
+            asyncio.run(mcp_manager.deregister_tools_for_agent(self.name, agent=self))
         return True
 
     async def deactivate_async(self):
@@ -316,7 +323,7 @@ class LocalAgent(BaseAgent):
 
         mcp_manager = MCPSessionManager.get_instance()
         if mcp_manager.initialized:
-            await mcp_manager.deregister_tools_for_agent(self.name)
+            await mcp_manager.deregister_tools_for_agent(self.name, agent=self)
         return True
 
     async def activate_async(self):
@@ -378,7 +385,9 @@ class LocalAgent(BaseAgent):
             mcp_manager = MCPSessionManager.get_instance()
             if mcp_manager.initialized:
                 self._mcp_discovery_future = (
-                    mcp_manager.discover_mcps_for_agent_background(self.name)
+                    mcp_manager.discover_mcps_for_agent_background(
+                        self.name, agent=self
+                    )
                 )
             return True
         except Exception:
@@ -441,6 +450,8 @@ class LocalAgent(BaseAgent):
         self, message_type: MessageType, message_data: dict[str, Any]
     ) -> dict[str, Any] | None:
         """Route message formatting through the ToolResult coordinator."""
+        if message_type == MessageType.ToolResult:
+            self._memory_coordinator.observe_action_result(message_data)
         return self._tool_result_coordinator.format_message(message_type, message_data)
 
     def configure_think(self, think_setting):
@@ -472,12 +483,17 @@ class LocalAgent(BaseAgent):
             "tool_name": tool_name,
             "tool_input": copy.deepcopy(tool_input),
         }
-        context_result = await hooks.run_before(
-            HookPoints.TOOL_EXECUTE,
-            **before_payload,
-        )
+        try:
+            context_result = await hooks.run_before(
+                HookPoints.TOOL_EXECUTE,
+                **before_payload,
+            )
+        except asyncio.CancelledError:
+            self._memory_coordinator.observe_action_outcome(before_payload, "canceled")
+            raise
 
         if context_result is None:
+            self._memory_coordinator.observe_action_outcome(before_payload, "rejected")
             raise CancelOperation(
                 f"Tool {tool_name} was cancelled by a tool.execute hook"
             )
@@ -486,11 +502,23 @@ class LocalAgent(BaseAgent):
         resolved_name = context.get("tool_name", tool_name)
         resolved_input = context.get("tool_input", tool_input)
 
-        result = (
-            await self.llm.execute_tool(resolved_name, resolved_input)
-            if self.llm
-            else None
-        )
+        try:
+            result = (
+                await self.llm.execute_tool(resolved_name, resolved_input)
+                if self.llm
+                else None
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            failure_context = {**before_payload, "tool_name": resolved_name}
+            self._memory_coordinator.observe_action_outcome(
+                failure_context,
+                "canceled"
+                if isinstance(error, asyncio.CancelledError)
+                else "rejected"
+                if isinstance(error, CancelOperation)
+                else "failed",
+            )
+            raise
 
         # Run after hooks — can modify the result
         after_context: ToolExecuteContext = {
@@ -502,7 +530,7 @@ class LocalAgent(BaseAgent):
             "tool_name": resolved_name,
             "tool_input": copy.deepcopy(resolved_input),
             "resolved_tool_name": resolved_name,
-            "resolved_tool_input": copy.deepcopy(resolved_input),
+            "resolved_tool_input": resolved_input,
         }
         result_envelope: ToolExecuteResult = {
             "tool_result": result,
@@ -654,10 +682,13 @@ class LocalAgent(BaseAgent):
         - No changes in state -> no-op
         """
         skills_service = self.services.get("skills")
-        if not skills_service:
+        if not skills_service or {"skills", "activate_skill"} & self.excluded_tools:
             return
 
-        changed = skills_service.refresh()
+        skills_service.refresh()
+        skill_names = tuple(skills_service.get_skill_names())
+        changed = skill_names != getattr(self, "_skill_schema_names", None)
+        self._skill_schema_names = skill_names
         has_skills = skills_service.has_skills()
         has_tool = "activate_skill" in self.tool_definitions
 
@@ -779,6 +810,9 @@ class LocalAgent(BaseAgent):
         # ─────────────────────────────────────────────────────────────
 
         final_messages = copy.deepcopy(enhancing_messages)
+        from AgentCrew.modules.skills.tool import compact_skill_results
+
+        compact_skill_results(final_messages)
 
         await VisionPreprocessingUtils.preprocess_messages(
             final_messages,
@@ -803,6 +837,8 @@ class LocalAgent(BaseAgent):
         self,
         messages: list[dict[str, Any]] | None = None,
         callback: Callable | None = None,
+        *,
+        tools_enabled: bool = True,
     ) -> AgentResponseStream:
         """
         Process messages using this agent.
@@ -815,17 +851,23 @@ class LocalAgent(BaseAgent):
         Args:
             messages: The messages to process
             callback: Optional ``(tool_uses, token_usage) -> None``
+            tools_enabled: Whether this request may advertise registered tools.
 
         Returns:
             An ``AgentResponseStream`` yielding
             ``(assistant_response, chunk_text, thinking_chunk)`` tuples.
         """
+        from AgentCrew.modules.skills.tool import bind_skill_history
+
+        bind_skill_history(self, messages if messages is not None else self.history)
+        request_usage: dict[str, Any] = {}
         return AgentResponseStream(
             agent=self,
             state_factory=self.create_stream_state,
             iterator_factory=lambda stream_state: self._stream_messages(
-                messages, callback, stream_state
+                messages, callback, stream_state, request_usage, tools_enabled
             ),
+            request_usage=request_usage,
         )
 
     async def _stream_messages(
@@ -833,12 +875,20 @@ class LocalAgent(BaseAgent):
         messages: list[dict[str, Any]] | None,
         callback: Callable | None,
         stream_state: dict[str, Any] | None,
+        request_usage: dict[str, Any],
+        tools_enabled: bool = True,
     ):
-        """Private async iterator implementing the stream lifecycle."""
+        """Run the stream lifecycle, refreshing owned state after model hooks.
+
+        Keep the wrapper's container identity while binding provider continuation
+        metadata to the effective request model before the SDK can yield control.
+        """
         if not self.llm:
             return
 
-        final_messages = await self.pre_process_message(messages or self.history)
+        final_messages = await self.pre_process_message(
+            messages if messages is not None else self.history
+        )
         if final_messages is None:
             return
 
@@ -885,8 +935,11 @@ class LocalAgent(BaseAgent):
         # ─────────────────────────────────────────────────────────
 
         try:
+            if stream_state is not None:
+                stream_state.clear()
+                stream_state.update(self.create_stream_state() or {})
             async with await self.llm.stream_assistant_response(
-                final_messages
+                final_messages, tools_enabled=tools_enabled
             ) as stream:
                 async for chunk in stream:
                     if stream_state is not None:
@@ -916,6 +969,17 @@ class LocalAgent(BaseAgent):
                     _token_usage = _token_usage.merge(chunk_token_usage)
 
             # ── agent.process after hook ────────────────────────────
+            prompt_tokens = (
+                _token_usage.input_tokens
+                + _token_usage.cached_tokens
+                + _token_usage.cache_creation_tokens
+            )
+            if prompt_tokens > 0:
+                request_usage.update(
+                    prompt_tokens=prompt_tokens,
+                    provider=_agent_process_provider,
+                    model=_modified_model_id,
+                )
             _process_after_envelope: AgentProcessResult = {
                 "tool_uses": _tool_uses,
                 "token_usage": _token_usage,
@@ -938,7 +1002,9 @@ class LocalAgent(BaseAgent):
             self.token_usage = _token_usage
             if callback:
                 callback(
-                    self._message_formatter.filter_invalid_tool_uses(_tool_uses),
+                    self._message_formatter.filter_invalid_tool_uses(_tool_uses)
+                    if tools_enabled
+                    else _tool_uses,
                     _token_usage,
                 )
             else:

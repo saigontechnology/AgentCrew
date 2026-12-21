@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import traceback
+import unicodedata
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -12,7 +13,16 @@ from loguru import logger
 
 from AgentCrew.modules.agents import AgentManager
 from AgentCrew.modules.agents.base import MessageType
+from AgentCrew.modules.agents.delegation_usage import (
+    bind_delegated_usage,
+    drain_delegated_usage,
+    reset_delegated_usage,
+)
 from AgentCrew.modules.agents.message_metadata import redact_message_for_debug
+from AgentCrew.modules.agents.tool_loop_guard import (
+    ToolLoopError,
+    ToolLoopGuard,
+)
 from AgentCrew.modules.chat.history import ChatHistoryManager
 from AgentCrew.modules.chat.stream_session import StreamSession
 from AgentCrew.modules.events import AppEvents, EventBus, HookRegistry
@@ -33,14 +43,22 @@ if TYPE_CHECKING:
     from AgentCrew.modules.utils.file_handler import FileHandler
 
 
-_AT_AGENT_RE = re.compile(r"@([\.\w-]+)")
-
-
 def _resolve_at_mention(user_input: str, agent_manager) -> tuple:
-    match = _AT_AGENT_RE.search(user_input)
-    if match:
-        target = match.group(1)
-        if target in agent_manager.agents:
+    names = sorted(filter(None, agent_manager.agents), key=len, reverse=True)
+    for match in re.finditer("@", user_input):
+        start = match.end()
+        for target in names:
+            if not user_input.startswith(target, start):
+                continue
+            end = start + len(target)
+            if end < len(user_input):
+                following = user_input[end]
+                if (
+                    following.isalnum()
+                    or following in "_.-"
+                    or unicodedata.category(following).startswith("M")
+                ):
+                    continue
             llm_content = (
                 f"<Tag_Action>Transfer to {target} with the user request: "
                 f"{user_input}</Tag_Action>"
@@ -87,6 +105,7 @@ class MessageHandler:
         self._turn_usage_committed: dict[Any, int] = {}
         self.file_handler: FileHandler | None = None
         self._queued_attached_files = []
+        self._pending_resource_attachments = []
         self.stream_generator = None
         self.streamline_messages = []
         self._stream_session_counter = 0
@@ -360,10 +379,9 @@ class MessageHandler:
             )
 
             if store_memory:
-                from AgentCrew.modules.agents.local_agent import LocalAgent
-
-                if isinstance(self.agent, LocalAgent):
-                    self.agent.store_memory_if_available(
+                store_turn = getattr(self.agent, "store_memory_if_available", None)
+                if callable(store_turn):
+                    store_turn(
                         self._extract_user_text(self.current_user_input),
                         messages_for_this_turn,
                         "",
@@ -392,6 +410,7 @@ class MessageHandler:
         session: StreamSession,
         prior_token_usage: TokenUsage | None = None,
         _empty_response_retry_count: int = 0,
+        tool_loop_guard: ToolLoopGuard | None = None,
     ) -> tuple[str | None, TokenUsage]:
         """
         Stream the assistant's response and return the response and token usage.
@@ -399,8 +418,10 @@ class MessageHandler:
         Returns:
             Tuple of (assistant_response, token_usage)
         """
+        tool_loop_guard = tool_loop_guard or ToolLoopGuard()
         assistant_response = ""
         tool_uses = []
+        tool_uses_without_transfer = []
         token_usage = prior_token_usage or TokenUsage()
         thinking_content = ""  # Reset thinking content for new response
         thinking_signature = ""  # Store the signature
@@ -417,6 +438,7 @@ class MessageHandler:
         request_agent = self.agent
         assistant_message = None
         final_assistant_message = None
+        delegation_binding = None
 
         def process_result(_tool_uses, _token_usage):
             nonlocal tool_uses, token_usage
@@ -436,10 +458,16 @@ class MessageHandler:
                 )
 
         try:
+            delegation_binding = bind_delegated_usage()
             if session.cancel_requested:
                 raise asyncio.CancelledError
             session.begin_segment()
-            response_stream = request_agent.process_messages(callback=process_result)
+            tools_enabled = tool_loop_guard.start_request()
+            response_stream = request_agent.process_messages(
+                tool_loop_guard.request_history(request_agent.history),
+                callback=process_result,
+                tools_enabled=tools_enabled,
+            )
             self.stream_generator = response_stream
             stream_iter = response_stream.__aiter__()
 
@@ -583,6 +611,11 @@ class MessageHandler:
                 )
                 end_thinking = True
 
+            tool_loop_guard.acknowledge_response()
+            tool_loop_guard.validate_response(assistant_response, tool_uses)
+            if not tool_uses:
+                tool_loop_guard.check_round([])
+
             # Add thinking content as a separate message if available
             thinking_data = (
                 (thinking_content, thinking_signature) if thinking_content else None
@@ -591,32 +624,47 @@ class MessageHandler:
             # Handle tool use if needed
             if not has_stop_interupted and tool_uses and len(tool_uses) > 0:
                 # Format assistant message with the response and tool uses
-                tool_uses_without_transfer = [
-                    t for t in tool_uses if t["name"] != "transfer"
-                ]
-                # only append message if there are tool uses other than transfer
-                if len(tool_uses_without_transfer) > 0:
-                    assistant_message = response_stream.format_assistant_message(
-                        assistant_response,
-                        thinking=thinking_data,
-                        tool_uses=tool_uses_without_transfer,
+                tool_uses, tool_round = tool_loop_guard.check_round(
+                    tool_uses
+                ).omit_blocked_calls(tool_uses)
+                if tool_round.discard_assistant:
+                    assistant_response = ""
+                    thinking_content = ""
+                    thinking_signature = ""
+                else:
+                    tool_uses_without_transfer = [
+                        t
+                        for index, t in enumerate(tool_uses)
+                        if t["name"] != "transfer" or tool_round.errors[index]
+                    ]
+                    # only append message if there are tool uses other than transfer
+                    if len(tool_uses_without_transfer) > 0:
+                        assistant_message = response_stream.format_assistant_message(
+                            assistant_response,
+                            thinking=thinking_data,
+                            tool_uses=tool_uses_without_transfer,
+                        )
+                        self._messages_append(assistant_message)
+                    # ignore if message is empty
+                    elif assistant_response.strip():
+                        assistant_message = response_stream.format_assistant_message(
+                            assistant_response, thinking=thinking_data
+                        )
+                        self._messages_append(assistant_message)
+                    await self.bus.emit(
+                        AppEvents.ASSISTANT_MESSAGE_ADDED,
+                        response=assistant_response,
                     )
-                    self._messages_append(assistant_message)
-                # ignore if message is empty
-                elif assistant_response.strip():
-                    assistant_message = response_stream.format_assistant_message(
-                        assistant_response, thinking=thinking_data
-                    )
-                    self._messages_append(assistant_message)
-                await self.bus.emit(
-                    AppEvents.ASSISTANT_MESSAGE_ADDED,
-                    response=assistant_response,
-                )
 
-                self._yolo_mode_check()
+                    self._yolo_mode_check()
 
-                # Process each tool use
-                await self.tool_manager.execute_tools_batch(tool_uses)
+                    # Process each tool use
+                    try:
+                        await self.tool_manager.execute_tools_batch(
+                            tool_uses, tool_round
+                        )
+                    finally:
+                        token_usage = drain_delegated_usage(token_usage)
 
                 if token_usage:
                     await self.bus.emit(
@@ -625,7 +673,9 @@ class MessageHandler:
                         output_tokens=token_usage.output_tokens,
                         cached_tokens=token_usage.cached_tokens,
                     )
-                return await self._run_stream_response(session, token_usage)
+                return await self._run_stream_response(
+                    session, token_usage, tool_loop_guard=tool_loop_guard
+                )
 
             # prevent stream drop with bounded retry limit
             if assistant_response.strip() == "":
@@ -641,7 +691,10 @@ class MessageHandler:
                     f"Empty assistant response (attempt {_empty_response_retry_count + 1}), retrying..."
                 )
                 return await self._run_stream_response(
-                    session, token_usage, _empty_response_retry_count + 1
+                    session,
+                    token_usage,
+                    _empty_response_retry_count + 1,
+                    tool_loop_guard=tool_loop_guard,
                 )
 
             final_assistant_message = response_stream.format_assistant_message(
@@ -672,7 +725,9 @@ class MessageHandler:
             )
             # ─────────────────────────────────────────────────────
 
-            if self.agent_manager.defered_transfer:
+            if not tool_loop_guard.tools_enabled:
+                self.agent_manager.defered_transfer = ""
+            elif self.agent_manager.defered_transfer:
                 self.agent.history.append(
                     {
                         "role": "user",
@@ -685,7 +740,9 @@ class MessageHandler:
                     }
                 )
                 self.agent_manager.defered_transfer = ""
-                return await self._run_stream_response(session, token_usage)
+                return await self._run_stream_response(
+                    session, token_usage, tool_loop_guard=tool_loop_guard
+                )
 
             session.finalize("completed")
             return assistant_response, token_usage
@@ -779,17 +836,29 @@ class MessageHandler:
             return assistant_response, token_usage
         except GeneratorExit:
             return assistant_response, token_usage
+        except ToolLoopError as error:
+            self._finalize_current_turn(token_usage, store_memory=False)
+            session.finalize("failed")
+            await self.bus.emit(AppEvents.ERROR, message=str(error))
+            return None, token_usage
         except Exception as e:
             from openai import APIError
 
-            if isinstance(e, APIError) and (
-                e.code == "model_max_prompt_tokens_exceeded"
-                or e.code == "context_length_exceeded"
-                or e.message.find("This endpoint's maximum context length is") >= 0
-                or e.message.find(
-                    "Your input exceeds the context window of this model."
+            if isinstance(e, APIError):
+                logger.debug(f"{e.body}")
+
+            if (
+                tool_loop_guard.tools_enabled
+                and isinstance(e, APIError)
+                and (
+                    e.code == "model_max_prompt_tokens_exceeded"
+                    or e.code == "context_length_exceeded"
+                    or e.message.find("This endpoint's maximum context length is") >= 0
+                    or e.message.find(
+                        "Your input exceeds the context window of this model."
+                    )
+                    >= 0
                 )
-                >= 0
             ):
                 from AgentCrew.modules.agents import LocalAgent
                 from AgentCrew.modules.llm.model_registry import ModelRegistry
@@ -797,10 +866,18 @@ class MessageHandler:
                 if isinstance(self.agent, LocalAgent):
                     max_token = ModelRegistry.get_model_limit(self.agent.get_model())
                     self.agent.input_tokens_usage = max_token
-                    return await self._run_stream_response(session, token_usage)
+                    return await self._run_stream_response(
+                        session, token_usage, tool_loop_guard=tool_loop_guard
+                    )
             # retry if internal server error from provider
-            if isinstance(e, APIError) and str(e) == "Internal server error":
-                return await self._run_stream_response(session, token_usage)
+            if (
+                tool_loop_guard.tools_enabled
+                and isinstance(e, APIError)
+                and str(e) == "Internal server error"
+            ):
+                return await self._run_stream_response(
+                    session, token_usage, tool_loop_guard=tool_loop_guard
+                )
             if self.current_user_input:
                 self.conversation_manager.store_conversation_turn(
                     self.current_user_input, self.current_user_input_idx
@@ -842,7 +919,16 @@ class MessageHandler:
             )
             if not session.finished.is_set():
                 session.finalize("failed")
-            return None, TokenUsage()
+            return (
+                None,
+                token_usage if not tool_loop_guard.tools_enabled else TokenUsage(),
+            )
+        finally:
+            reset_delegated_usage(delegation_binding)
+            if response_stream is not None and not tool_loop_guard.tools_enabled:
+                await response_stream.aclose()
+                if self.stream_generator is response_stream:
+                    self.stream_generator = None
 
     async def get_assistant_response(
         self,
@@ -864,31 +950,46 @@ class MessageHandler:
         scope_token = bind_inference_scope(
             f"chat:{self.current_conversation_id or uuid.uuid4()}"
         )
-        loop = asyncio.get_running_loop()
-        session = self._create_stream_session()
-        task = loop.create_task(
-            self._run_stream_response(session, token_usage, _empty_response_retry_count)
-        )
-        session.bind(loop, task)
-
-        audio_handler = None
-        if self.voice_service is not None:
-            audio_handler = getattr(self.voice_service, "audio_handler", None)
-
-        if audio_handler is not None:
-            audio_handler.is_processing = True
-            clear_buffered_audio = getattr(audio_handler, "clear_buffered_audio", None)
-            if callable(clear_buffered_audio):
-                clear_buffered_audio()
-
         try:
-            return await task
-        finally:
+            from AgentCrew.modules.memory.resources import capture_resource
+
+            for uri in self._pending_resource_attachments:
+                capture_resource(uri)
+            loop = asyncio.get_running_loop()
+            session = self._create_stream_session()
+            task = loop.create_task(
+                self._run_stream_response(
+                    session,
+                    token_usage,
+                    _empty_response_retry_count,
+                    tool_loop_guard=ToolLoopGuard(),
+                )
+            )
+            session.bind(loop, task)
+            self._pending_resource_attachments.clear()
+
+            audio_handler = None
+            if self.voice_service is not None:
+                audio_handler = getattr(self.voice_service, "audio_handler", None)
+
             if audio_handler is not None:
-                audio_handler.is_processing = False
-            if not session.finished.is_set() and task.cancelled():
-                session.finalize("canceled")
-            self._clear_stream_session(session)
+                audio_handler.is_processing = True
+                clear_buffered_audio = getattr(
+                    audio_handler, "clear_buffered_audio", None
+                )
+                if callable(clear_buffered_audio):
+                    clear_buffered_audio()
+
+            try:
+                return await task
+            finally:
+                if audio_handler is not None:
+                    audio_handler.is_processing = False
+                if not session.finished.is_set() and task.cancelled():
+                    session.finalize("canceled")
+                self._clear_stream_session(session)
+
+        finally:
             reset_inference_scope(scope_token)
 
     def get_recent_agent_responses(self) -> list:
@@ -908,6 +1009,11 @@ class MessageHandler:
         # Reset approved tools for the loaded conversation
         self.tool_manager.reset_approved_tools()
         return self.conversation_manager.load_conversation(conversation_id)
+
+    async def load_conversation_async(self, conversation_id: str):
+        """Async load with the same side effects as :meth:`load_conversation`."""
+        self.tool_manager.reset_approved_tools()
+        return await self.conversation_manager.load_conversation_async(conversation_id)
 
     def delete_conversation_by_id(self, conversation_id: str) -> bool:
         """Deletes a conversation by its ID."""

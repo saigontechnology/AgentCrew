@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sys
 import tomllib
 from dataclasses import dataclass
@@ -239,12 +238,15 @@ class OnboardingService:
         llm_service: BaseLLMService,
         agents_config: AgentsConfig | None = None,
         services: dict[str, Any] | None = None,
+        run_async=None,
     ):
+        self._run_async = run_async or asyncio.run
         self.llm_service = llm_service
         self.agents_config = agents_config or AgentsConfig()
         self.services = services or {}
         self.console = Console()
         if self.llm_service:
+            service_family = getattr(self.llm_service, "_service_family", None)
             if self.llm_service.provider_name == "google":
                 self.llm_service.model = "gemini-3.1-pro-preview"
             elif self.llm_service.provider_name == "commandcode":
@@ -255,13 +257,10 @@ class OnboardingService:
                 self.llm_service.model = "gpt-5.5"
             elif self.llm_service.provider_name == "deepinfra":
                 self.llm_service.model = "zai-org/GLM-5.2"
-            elif self.llm_service.provider_name == "github_copilot":
+            elif service_family == "github_copilot":
                 self.llm_service.model = "claude-sonnet-4.6"
-            elif (
-                self.llm_service.provider_name == "copilot_response"
-                or self.llm_service.provider_name == "openai_codex"
-            ):
-                self.llm_service.model = "gpt-5.5"
+            elif service_family in {"copilot_response", "openai_codex"}:
+                self.llm_service.model = "gpt-6.1-sol"
             elif self.llm_service.provider_name == "together":
                 self.llm_service.model = "zai-org/GLM-5.2"
             elif self.llm_service.provider_name == "opencode_go":
@@ -349,7 +348,7 @@ class OnboardingService:
         self._print_status("Creating your agent '" + agent_name + "'...")
 
         try:
-            result = asyncio.run(
+            result = self._run_async(
                 self._run_onboarding_chat(agent_name, agent_description)
             )
         except Exception as e:
@@ -623,10 +622,19 @@ class OnboardingService:
     def _extract_toml(text: str) -> str | None:
         """Extract TOML content from a ```toml markdown block or raw [[agents]] text."""
         text = text.strip()
-        pattern = r"```(toml)?\s*\n?((?:.|\n)*?)\n?```"
-        match = re.search(pattern, text, re.DOTALL)
-        if match:
-            return match.group(2).strip()
+        fence = "```"
+        search_from = 0
+        while True:
+            open_at = text.find(fence, search_from)
+            if open_at < 0:
+                break
+            cursor = open_at + len(fence)
+            if text.startswith("toml", cursor):
+                cursor += len("toml")
+            close_at = text.find(fence, cursor)
+            if close_at >= 0:
+                return text[cursor:close_at].strip()
+            search_from = cursor
         if text.startswith("[[agents]]"):
             return text
         return None

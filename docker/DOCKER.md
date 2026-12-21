@@ -40,6 +40,107 @@ docker run -d \
   daltonnyx/agentcrew a2a-server --host 0.0.0.0 --port 41241
 ```
 
+## External Browser (CDP)
+
+The AgentCrew image no longer bundles Chromium or its browser-only system
+libraries. Browser tools need an externally managed Chromium-compatible CDP
+browser. Other tools, console chat, jobs, ACP, and the A2A server can run without
+any browser endpoint. A missing endpoint produces a browser-tool error, not a
+startup failure or an automatic browser download.
+
+The common `--browser-cdp-url` option takes an **HTTP(S) discovery origin**;
+`AGENTCREW_BROWSER_CDP_URL` is the environment-variable equivalent. For example:
+
+```bash
+docker run -it --rm --network agentcrew-browser \
+  -v agentcrew_data:/home/agentcrew/.AgentCrew \
+  daltonnyx/agentcrew chat --browser-cdp-url http://browser:9223
+```
+
+Here `agentcrew-browser` is a user-created Docker network, and `browser` is the
+name (or network alias) of your separately managed browser container. Configure
+provider credentials and an agent with the `browser` tool using your normal
+mounted configuration. The same option works after `job`, `acp`, or `a2a-server`.
+Alternatively, pass `-e AGENTCREW_BROWSER_CDP_URL=http://browser:9223` before the
+AgentCrew image name.
+
+### Start a headless Chromium browser
+
+On a machine with Chromium installed, use a separate, non-default profile:
+
+```bash
+chromium --headless=new --remote-debugging-port=9222 \
+  --user-data-dir=/tmp/agentcrew-cdp-profile about:blank
+```
+
+Use your platform's Chrome executable instead of `chromium` if needed. Keep the
+browser sandbox enabled. Run this browser separately from AgentCrew; AgentCrew
+does not install or manage its lifetime.
+
+For a browser in another container, first create a private shared network:
+
+```bash
+docker network create agentcrew-browser
+```
+
+Attach your maintained, sandbox-capable browser container to that network with
+the name/alias `browser`. Launch Chromium there with the flags above. Some
+Chromium builds bind the debugging server only to loopback, even with a remote
+address flag. In that case, run a TCP relay **inside the browser container**
+(using `socat` installed in that browser image):
+
+```bash
+socat TCP-LISTEN:9223,bind=0.0.0.0,reuseaddr,fork TCP:127.0.0.1:9222
+```
+
+AgentCrew then reaches `http://browser:9223` using the first example. No `-p`
+publication is necessary for either debugging port. The relay should be exposed
+only to this trusted Docker network, not the host's public interfaces. Review
+and pin your browser image yourself; it is intentionally independent of the
+AgentCrew image.
+
+### Host networking and localhost
+
+`localhost` inside the AgentCrew container means **that container**, not the
+host or another container. On Docker Desktop, a host service can be reached
+using `host.docker.internal`; on Linux bridge networking, add
+`--add-host=host.docker.internal:host-gateway`. In either case, the host endpoint
+must actually listen on an interface reachable from the container, and a
+firewall must restrict access to trusted clients. A loopback-only host browser
+is not reachable just by changing the hostname.
+
+For **Linux Docker Engine only**, host networking is an alternative that can
+reach the loopback-only Chromium command above without exposing its debugging
+port externally:
+
+```bash
+docker run -it --rm --network host \
+  -v agentcrew_data:/home/agentcrew/.AgentCrew \
+  daltonnyx/agentcrew chat --browser-cdp-url http://127.0.0.1:9222
+```
+
+Host networking reduces network isolation. Prefer the dedicated browser
+container/network approach when practical.
+
+### Compatibility, ownership, and security
+
+The endpoint must expose the standard Chromium HTTP page-creation/close APIs
+and page WebSockets. Browser WebSocket URLs, Firefox, WebDriver-only endpoints,
+and WebSocket-only gateways are not supported. For HTTPS/proxies, see
+[CDP configuration details](../CONFIGURATION.md#browser-cdp-connection).
+
+AgentCrew lazily opens its own page in the browser's default context, sharing
+that context's cookies/session. It does not navigate or close existing tabs.
+Cleanup closes only its own page and disconnects; it never sends browser-wide
+shutdown commands. If the endpoint goes offline during cleanup, the owned page
+may remain open. Tool `profile` arguments do not select remote profiles.
+
+**CDP provides highly privileged browser access.** Use a dedicated profile and
+trusted/private networking. Do not publish an unauthenticated debugging port to
+the Internet, and do not disable origin restrictions globally. Connection
+failures do not fall back to local Chrome and omit the configured endpoint from
+error messages.
+
 ## Persistent Data
 
 ### Using Docker Volumes
@@ -255,9 +356,6 @@ git clone https://github.com/saigontechnology/AgentCrew.git
 cd AgentCrew
 
 # Build custom image
-docker build -t my-agentcrew .
-
-# Or with build arguments (if needed)
-docker build --build-arg PYTHON_VERSION=3.12 -t my-agentcrew .
+docker build -f docker/Dockerfile -t my-agentcrew .
 ```
 

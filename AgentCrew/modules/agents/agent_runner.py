@@ -8,6 +8,9 @@ from loguru import logger
 
 from AgentCrew.modules.agents.base import MessageType
 from AgentCrew.modules.agents.local_agent import LocalAgent
+from AgentCrew.modules.agents.tool_loop_guard import (
+    ToolLoopGuard,
+)
 from AgentCrew.modules.events.hooks import CancelOperation
 from AgentCrew.modules.llm.token_usage import TokenUsage
 from AgentCrew.modules.tools.parallel_executor import (
@@ -63,6 +66,7 @@ async def _run_agent_loop(
     progress_callback: ProgressCallback | None = None,
     first_response_timeout: float = FIRST_RESPONSE_TIMEOUT_SECONDS,
     empty_response_retries: int = 0,
+    tool_loop_guard: ToolLoopGuard | None = None,
 ) -> tuple[str, TokenUsage]:
     """Run a full agent loop, returning the final response and merged usage.
 
@@ -78,6 +82,7 @@ async def _run_agent_loop(
         first_response_timeout: Seconds to wait for the first item of each stream.
         empty_response_retries: Consecutive empty responses already retried.
     """
+    tool_loop_guard = tool_loop_guard or ToolLoopGuard()
     current_response = ""
     thinking_content = ""
     thinking_signature = ""
@@ -92,7 +97,12 @@ async def _run_agent_loop(
         if request_usage_callback is not None:
             request_usage_callback(_token_usage)
 
-    stream = agent.process_messages(history, callback=process_result)
+    tools_enabled = tool_loop_guard.start_request()
+    stream = agent.process_messages(
+        tool_loop_guard.request_history(history),
+        callback=process_result,
+        tools_enabled=tools_enabled,
+    )
 
     try:
         iterator = aiter(stream)
@@ -128,6 +138,8 @@ async def _run_agent_loop(
     finally:
         await _close_stream(stream, sys.exc_info()[1])
 
+    tool_loop_guard.acknowledge_response()
+    tool_loop_guard.validate_response(current_response, tool_uses)
     thinking_data = (thinking_content, thinking_signature) if thinking_content else None
 
     def append_assistant_message(assistant_message: dict[str, Any] | None) -> None:
@@ -136,6 +148,7 @@ async def _run_agent_loop(
             history.append(assistant_message)
 
     if not tool_uses:
+        tool_loop_guard.check_round([])
         assistant_message = stream.format_assistant_message(
             current_response, thinking=thinking_data
         )
@@ -156,21 +169,26 @@ async def _run_agent_loop(
                 progress_callback=progress_callback,
                 first_response_timeout=first_response_timeout,
                 empty_response_retries=empty_response_retries + 1,
+                tool_loop_guard=tool_loop_guard,
             )
         return current_response, token_usage
 
-    assistant_message = stream.format_assistant_message(
-        current_response, thinking=thinking_data, tool_uses=tool_uses
+    tool_uses, tool_round = tool_loop_guard.check_round(tool_uses).omit_blocked_calls(
+        tool_uses
     )
-    append_assistant_message(assistant_message)
+    if not tool_round.discard_assistant:
+        assistant_message = stream.format_assistant_message(
+            current_response, thinking=thinking_data, tool_uses=tool_uses
+        )
+        append_assistant_message(assistant_message)
 
     parallel_buffer: list[dict[str, Any]] = []
 
-    for tool_use in tool_uses:
+    for index, tool_use in enumerate(tool_uses):
         if progress_callback is not None:
             await progress_callback("tool", tool_use["name"])
         # --- Validate each tool exactly once before dispatch --------------
-        error_text = agent.validate_tool_use(tool_use)
+        error_text = tool_round.errors[index] or agent.validate_tool_use(tool_use)
         if error_text is not None:
             # Flush buffered valid tools first to preserve order
             if parallel_buffer:
@@ -273,6 +291,7 @@ async def _run_agent_loop(
             if msg:
                 history.append(msg)
 
+    tool_round.raise_if_terminal()
     return await _run_agent_loop(
         agent,
         history,
@@ -280,6 +299,7 @@ async def _run_agent_loop(
         request_usage_callback=request_usage_callback,
         progress_callback=progress_callback,
         first_response_timeout=first_response_timeout,
+        tool_loop_guard=tool_loop_guard,
     )
 
 
@@ -297,8 +317,14 @@ async def run_agent_loop(
         bind_inference_scope,
         reset_inference_scope,
     )
+    from AgentCrew.modules.memory.base_service import (
+        bind_memory_session,
+        reset_memory_session,
+    )
 
-    token = bind_inference_scope(scope_id or f"job:{uuid.uuid4()}")
+    run_scope = scope_id or f"job:{uuid.uuid4()}"
+    token = bind_inference_scope(run_scope)
+    memory_token = bind_memory_session(run_scope)
     try:
         return await _run_agent_loop(
             agent,
@@ -307,6 +333,8 @@ async def run_agent_loop(
             request_usage_callback=request_usage_callback,
             progress_callback=progress_callback,
             first_response_timeout=first_response_timeout,
+            tool_loop_guard=ToolLoopGuard(),
         )
     finally:
+        reset_memory_session(memory_token)
         reset_inference_scope(token)

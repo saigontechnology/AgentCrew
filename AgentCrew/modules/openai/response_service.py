@@ -18,6 +18,7 @@ from AgentCrew.modules.llm.base import (
 )
 from AgentCrew.modules.llm.model_registry import ModelRegistry
 from AgentCrew.modules.llm.token_usage import TokenUsage
+from AgentCrew.modules.openai.response_stream import ResponsesStreamGuard
 
 
 class OpenAIResponseService(BaseLLMService):
@@ -174,7 +175,7 @@ class OpenAIResponseService(BaseLLMService):
         return 0.0
 
     def _convert_internal_format(
-        self, messages: list[dict[str, Any]]
+        self, messages: list[dict[str, Any]], *, model_id: str | None = None
     ) -> list[dict[str, Any]]:
         """
         Convert internal history format to Response API input format.
@@ -192,7 +193,9 @@ class OpenAIResponseService(BaseLLMService):
             provider_state = get_responses_provider_state(msg)
             msg.pop(METADATA_FIELD, None)
             if is_compatible_responses_state(
-                provider_state, self._provider_name, self.model
+                provider_state,
+                self._provider_name,
+                self.model if model_id is None else model_id,
             ):
                 replay_reasoning_items = get_reasoning_output_items(provider_state)
                 if replay_reasoning_items:
@@ -234,6 +237,7 @@ class OpenAIResponseService(BaseLLMService):
                         part["text"] = f"<think>{part['thinking']}</think>"
                         part.pop("signature", None)
                     elif part.get("type") == "image_url":
+                        part.pop("agentcrew_image_role", None)
                         image_url_value = part.get("image_url", {})
                         if isinstance(image_url_value, dict):
                             image_url_value = image_url_value.get("url", "")
@@ -288,19 +292,24 @@ class OpenAIResponseService(BaseLLMService):
         output_tokens = 0
         cached_tokens = 0
 
-        async for event in await self.client.responses.create(**request_params):
-            if event.type == "response.output_text.delta":
-                result_text += event.delta
-            elif event.type == "response.completed":
-                usage = getattr(event.response, "usage", None)
-                if usage:
-                    input_tokens = getattr(usage, "input_tokens", 0)
-                    output_tokens = getattr(usage, "output_tokens", 0)
-                    input_tokens_details = getattr(usage, "input_tokens_details", None)
-                    if input_tokens_details:
-                        cached_tokens = getattr(
-                            input_tokens_details, "cached_tokens", 0
+        async with ResponsesStreamGuard(
+            await self.client.responses.create(**request_params), self.provider_name
+        ) as stream:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    result_text += event.delta
+                elif event.type == "response.completed":
+                    usage = getattr(event.response, "usage", None)
+                    if usage:
+                        input_tokens = getattr(usage, "input_tokens", 0)
+                        output_tokens = getattr(usage, "output_tokens", 0)
+                        input_tokens_details = getattr(
+                            usage, "input_tokens_details", None
                         )
+                        if input_tokens_details:
+                            cached_tokens = getattr(
+                                input_tokens_details, "cached_tokens", 0
+                            )
 
         if cached_tokens:
             input_tokens = input_tokens - cached_tokens
@@ -347,13 +356,17 @@ class OpenAIResponseService(BaseLLMService):
             # Already in Response API format
             converted_tool = tool_definition
 
+        converted_tool["strict"] = False
+
         self.tools.append(converted_tool)
 
         tool_name = converted_tool["name"]
         self.tool_handlers[tool_name] = handler_function
         logger.info(f"🔧 Registered tool for Response API: {tool_name}")
 
-    async def stream_assistant_response(self, messages) -> Any:
+    async def stream_assistant_response(
+        self, messages, *, tools_enabled: bool = True
+    ) -> Any:
         """Stream the assistant's response using Response API."""
 
         # Convert messages to Response API input format
@@ -389,8 +402,10 @@ class OpenAIResponseService(BaseLLMService):
             stream_params["extra_headers"] = self._extra_headers
 
         # Add tools if available
-        if self.tools and "tool_use" in ModelRegistry.get_model_capabilities(
-            full_model_id
+        if (
+            tools_enabled
+            and self.tools
+            and "tool_use" in ModelRegistry.get_model_capabilities(full_model_id)
         ):
             # Include both custom tools and built-in tools
             all_tools = self.tools.copy()
@@ -416,7 +431,8 @@ class OpenAIResponseService(BaseLLMService):
                 }
             }
 
-        return await self.client.responses.create(**stream_params)
+        stream = await self.client.responses.create(**stream_params)
+        return ResponsesStreamGuard(stream, self.provider_name)
 
     @staticmethod
     def _get_or_create_tool_use(tool_uses: list[dict], output_index) -> dict:
@@ -503,7 +519,10 @@ class OpenAIResponseService(BaseLLMService):
                     assistant_response = text
                     chunk_text = text
 
-            elif event_type == "response.reasoning_summary_text.delta":
+            elif event_type in (
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_text.delta",
+            ):
                 delta = getattr(chunk, "delta", "")
                 if delta:
                     thinking_content = (delta, None)

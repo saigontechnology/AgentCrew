@@ -1,4 +1,3 @@
-import ast
 import json
 from typing import Any
 
@@ -8,10 +7,15 @@ from AgentCrew.modules.llm.base import AsyncIterator
 from AgentCrew.modules.llm.model_registry import ModelRegistry
 from AgentCrew.modules.llm.token_usage import TokenUsage
 from AgentCrew.modules.openai import OpenAIService
+from AgentCrew.modules.tools.input_normalization import normalize_tool_input
+from AgentCrew.modules.tools.input_validation import extract_tool_input_schema
 
 
 class CustomLLMService(OpenAIService):
     """Custom LLM service that can connect to any OpenAI-compatible API."""
+
+    # Omission lets the provider apply its own default, because "none" is not universally accepted.
+    _non_stream_reasoning_effort = None
 
     def __init__(
         self,
@@ -69,35 +73,22 @@ class CustomLLMService(OpenAIService):
         )
         return {}
 
-    @staticmethod
-    def _normalize_tool_input_values(tool_input: dict[str, Any]) -> dict[str, Any]:
-        for key, value in list(tool_input.items()):
-            if not isinstance(value, str):
+    def _normalize_tool_input_values(
+        self, tool_input: dict[str, Any], tool_name: str | None = None
+    ) -> dict[str, Any]:
+        """Repair containers using the currently registered tool's input schema."""
+        if not self._has_usable_tool_name(tool_name):
+            return tool_input
+        for definition in self.tools:
+            if not isinstance(definition, dict):
                 continue
-            stripped = value.strip()
-            if not stripped:
+            function = definition.get("function", definition)
+            if not isinstance(function, dict) or function.get("name") != tool_name:
                 continue
-            if stripped.startswith(("[", "{")):
-                parsed = CustomLLMService._try_parse_container_literal(stripped)
-                if parsed is not None:
-                    tool_input[key] = parsed
+            return normalize_tool_input(
+                tool_input, extract_tool_input_schema(definition)
+            )
         return tool_input
-
-    @staticmethod
-    def _try_parse_container_literal(value: str) -> Any:
-        try:
-            parsed = json.loads(value)
-            if isinstance(parsed, (list, dict)):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-        try:
-            parsed = ast.literal_eval(value)
-            if isinstance(parsed, (list, dict, tuple)):
-                return parsed
-        except (ValueError, SyntaxError):
-            pass
-        return None
 
     def _normalize_tool_call_for_request(
         self, raw_tool_call: dict[str, Any]
@@ -137,7 +128,7 @@ class CustomLLMService(OpenAIService):
                 f"(raw_arguments={raw_arguments!r}, tool_call_id={getattr(tool_call, 'id', None)})"
             )
         tool_input = self._safe_json_loads(raw_arguments)
-        self._normalize_tool_input_values(tool_input)
+        tool_input = self._normalize_tool_input_values(tool_input, tool_name=tool_name)
         tool_uses.append(
             {
                 "id": getattr(tool_call, "id", None)
@@ -224,8 +215,9 @@ class CustomLLMService(OpenAIService):
                 try:
                     parsed_arguments = json.loads(tool_use["args_json"])
                     if isinstance(parsed_arguments, dict):
-                        self._normalize_tool_input_values(parsed_arguments)
-                        tool_use["input"] = parsed_arguments
+                        tool_use["input"] = self._normalize_tool_input_values(
+                            parsed_arguments, tool_name=tool_use.get("name")
+                        )
                 except json.JSONDecodeError:
                     logger.debug(
                         f"_merge_stream_tool_call_delta: accumulated args_json still incomplete "
@@ -267,29 +259,38 @@ class CustomLLMService(OpenAIService):
             "extra_headers": self.extra_headers,
         }
 
-        if "thinking" in ModelRegistry.get_model_capabilities(
-            f"{self._provider_name}/{self.model}"
+        if (
+            "thinking"
+            in ModelRegistry.get_model_capabilities(
+                f"{self._provider_name}/{self.model}"
+            )
+            and self._non_stream_reasoning_effort is not None
         ):
-            request_params["reasoning_effort"] = "none"
+            request_params["reasoning_effort"] = self._non_stream_reasoning_effort
         stream = await self.client.chat.completions.create(**request_params)
 
-        async for chunk in stream:
-            if (
-                chunk.choices
-                and hasattr(chunk.choices[0].delta, "content")
-                and chunk.choices[0].delta.content is not None
-            ):
-                result_text += chunk.choices[0].delta.content
-            if hasattr(chunk, "usage") and chunk.usage:
-                if hasattr(chunk.usage, "prompt_tokens"):
-                    input_tokens = chunk.usage.prompt_tokens
-                if hasattr(chunk.usage, "completion_tokens"):
-                    output_tokens = chunk.usage.completion_tokens
+        try:
+            async for chunk in stream:
                 if (
-                    hasattr(chunk.usage, "prompt_tokens_details")
-                    and chunk.usage.prompt_tokens_details
-                ) and hasattr(chunk.usage.prompt_tokens_details, "cached_tokens"):
-                    cached_tokens = chunk.usage.prompt_tokens_details.cached_tokens or 0
+                    chunk.choices
+                    and hasattr(chunk.choices[0].delta, "content")
+                    and chunk.choices[0].delta.content is not None
+                ):
+                    result_text += chunk.choices[0].delta.content
+                if hasattr(chunk, "usage") and chunk.usage:
+                    if hasattr(chunk.usage, "prompt_tokens"):
+                        input_tokens = chunk.usage.prompt_tokens
+                    if hasattr(chunk.usage, "completion_tokens"):
+                        output_tokens = chunk.usage.completion_tokens
+                    if (
+                        hasattr(chunk.usage, "prompt_tokens_details")
+                        and chunk.usage.prompt_tokens_details
+                    ) and hasattr(chunk.usage.prompt_tokens_details, "cached_tokens"):
+                        cached_tokens = (
+                            chunk.usage.prompt_tokens_details.cached_tokens or 0
+                        )
+        finally:
+            await stream.close()
 
         if cached_tokens:
             input_tokens = input_tokens - cached_tokens
@@ -335,6 +336,11 @@ class CustomLLMService(OpenAIService):
                 msg["role"] = "user"
                 msg.pop("metadata", None)
             elif role == "assistant":
+                supports_thinking = "thinking" in ModelRegistry.get_model_capabilities(
+                    f"{self._provider_name}/{self.model}"
+                )
+                if not supports_thinking:
+                    msg.pop("reasoning_content", None)
                 if isinstance(msg.get("content"), list):
                     thinking_block = next(
                         (
@@ -354,8 +360,10 @@ class CustomLLMService(OpenAIService):
                         )
                         or " "
                     )
-                    if thinking_block:
+                    if supports_thinking and thinking_block:
                         msg["reasoning_content"] = thinking_block.get("thinking", "")
+                elif not msg.get("content"):
+                    msg["content"] = " "
 
                 if "tool_calls" in msg and msg.get("tool_calls", []):
                     normalized_tool_calls = []
@@ -366,10 +374,7 @@ class CustomLLMService(OpenAIService):
                         if normalized_tool_call:
                             normalized_tool_calls.append(normalized_tool_call)
                     msg["tool_calls"] = normalized_tool_calls
-                    # set default empty reasoning_content if message has tool_calls
-                    if "thinking" in ModelRegistry.get_model_capabilities(
-                        f"{self._provider_name}/{self.model}"
-                    ):
+                    if supports_thinking:
                         msg["reasoning_content"] = (
                             msg["reasoning_content"]
                             if msg.get("reasoning_content")
@@ -391,6 +396,8 @@ class CustomLLMService(OpenAIService):
             if isinstance(msg.get("content", ""), list):
                 filter_msg_content = []
                 for part in msg["content"]:
+                    if isinstance(part, dict):
+                        part.pop("agentcrew_image_role", None)
                     if part.get("type", "text") == "image_url":
                         if "vision" in ModelRegistry.get_model_capabilities(
                             f"{self._provider_name}/{self.model}"
@@ -482,10 +489,13 @@ class CustomLLMService(OpenAIService):
         is_streamable = "stream" in model_capabilities
         return stream_params, is_streamable
 
-    async def stream_assistant_response(self, messages):
+    async def stream_assistant_response(self, messages, *, tools_enabled: bool = True):
         """Stream the assistant's response with tool support."""
 
         stream_params, is_streamable = self._build_stream_params()
+        if not tools_enabled:
+            stream_params.pop("tools", None)
+            stream_params.pop("tool_choice", None)
 
         stream_params["messages"] = self._convert_internal_format(messages)
 
@@ -614,7 +624,9 @@ class CustomLLMService(OpenAIService):
                             f"_process_non_stream_chunk (XML): tool '{tool_name}' has empty arguments "
                             f"(tool_data={tool_data!r})"
                         )
-                    self._normalize_tool_input_values(tool_input)
+                    tool_input = self._normalize_tool_input_values(
+                        tool_input, tool_name=tool_name
+                    )
                     tool_uses.append(
                         {
                             "id": f"toolu_{len(tool_uses)}",  # Generate an ID

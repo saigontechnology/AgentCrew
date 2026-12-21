@@ -6,10 +6,51 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from .message_metadata import get_context_usage, is_tool_loop_recovery
+
 if TYPE_CHECKING:
     from .local_agent import LocalAgent
 
 SHRINK_LENGTH_THRESHOLD = 10
+
+
+def build_persisted_behaviors(persistence_service: Any, agent_name: str) -> str:
+    """Format the global and project behaviors shared by agent runtimes."""
+    global_behaviors = dict(persistence_service.get_adaptive_behaviors(agent_name))
+    global_behaviors.update(
+        {
+            "good-to-say-no": "When encountering tasks that you have no data in the context and you don't know the anwser, be honest and say I don't know and ask user for helping you find the solution.",
+        }
+    )
+    project_behaviors = persistence_service.get_adaptive_behaviors(
+        agent_name, is_local=True
+    )
+
+    adaptive_sections = []
+    if global_behaviors:
+        adaptive_sections.append(
+            "### Global Behaviors\n"
+            + "\n".join(
+                f"- `{key}`: {value}" for key, value in global_behaviors.items()
+            )
+        )
+    if project_behaviors:
+        adaptive_sections.append(
+            "### Project Behaviors\n"
+            + "\n".join(f"- {value}" for value in project_behaviors.values())
+        )
+
+    if not adaptive_sections:
+        return ""
+    return (
+        "## Current Behaviors\n"
+        "### How to Apply\n"
+        "Each behavior follows the format: `when [condition], [action steps]`.\n"
+        "- **Condition matching**: At the start of every task, scan all behaviors. If the current task matches a condition, apply its action steps.\n"
+        "- **Multiple matches**: Apply all matching behaviors. Project behaviors override global ones when they conflict.\n"
+        "- **What counts as a match**: The condition describes a triggering situation — project context, user preferences, task type, etc. Use your best judgment.\n\n"
+        f"{'\n\n'.join(adaptive_sections)}"
+    )
 
 
 class AgentContextManager:
@@ -44,16 +85,19 @@ You must analyze and plan out the steps then execute it with your available tool
             adaptive_messages.append(mcp_resources_prompt)
 
         skills_service = agent.services.get("skills")
-        if skills_service and skills_service.has_skills():
-            catalog = skills_service.get_catalog()
-            skill_lines = [f"- **{s['name']}**: {s['description']}" for s in catalog]
-            adaptive_messages.append(
-                "## Available Skills\n"
-                f"{'\n'.join(skill_lines)}\n\n"
-                "When a task matches a skill's description, call the "
-                "`activate_skill` tool with the skill's name to load its "
-                "full instructions before proceeding."
+        if (
+            skills_service
+            and skills_service.has_skills()
+            and "skills" not in agent.excluded_tools
+            and "activate_skill" not in agent.excluded_tools
+        ):
+            from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+            catalog = skills_service.catalog_prompt(
+                ModelRegistry.get_model_limit(agent.get_model())
             )
+            if catalog:
+                adaptive_messages.append(catalog)
 
         from AgentCrew.modules.memory.context_persistent import (
             ContextPersistenceService,
@@ -64,42 +108,9 @@ You must analyze and plan out the steps then execute it with your available tool
         ):
             return adaptive_messages
 
-        global_behaviors = dict(
-            agent.services["context_persistent"].get_adaptive_behaviors(agent.name)
+        adaptive_messages.append(
+            build_persisted_behaviors(agent.services["context_persistent"], agent.name)
         )
-        global_behaviors.update(
-            {
-                "good-to-say-no": "When encountering tasks that you have no data in the context and you don't know the anwser, be honest and say I don't know and ask user for helping you find the solution.",
-            }
-        )
-        project_behaviors = agent.services["context_persistent"].get_adaptive_behaviors(
-            agent.name, is_local=True
-        )
-
-        adaptive_sections = []
-        if global_behaviors:
-            adaptive_sections.append(
-                "### Global Behaviors\n"
-                + "\n".join(
-                    f"- `{key}`: {value}" for key, value in global_behaviors.items()
-                )
-            )
-        if project_behaviors:
-            adaptive_sections.append(
-                "### Project Behaviors\n"
-                + "\n".join(f"- {value}" for _, value in project_behaviors.items())
-            )
-
-        if adaptive_sections:
-            adaptive_messages.append(
-                "## Current Behaviors\n"
-                "### How to Apply\n"
-                "Each behavior follows the format: `when [condition], [action steps]`.\n"
-                "- **Condition matching**: At the start of every task, scan all behaviors. If the current task matches a condition, apply its action steps.\n"
-                "- **Multiple matches**: Apply all matching behaviors. Project behaviors override global ones when they conflict.\n"
-                "- **What counts as a match**: The condition describes a triggering situation — project context, user preferences, task type, etc. Use your best judgment.\n\n"
-                f"{'\n\n'.join(adaptive_sections)}"
-            )
 
         return adaptive_messages
 
@@ -166,6 +177,8 @@ You must analyze and plan out the steps then execute it with your available tool
         if last_user_index is None:
             return
         last_user_index = len(final_messages) - 1 - last_user_index
+        if is_tool_loop_recovery(final_messages[last_user_index]):
+            return
 
         adaptive_messages = self.build_adaptive_context()
         is_user_request = len(
@@ -248,7 +261,6 @@ You must analyze and plan out the steps then execute it with your available tool
                 eval_text = """Generate then execute the plan to fulfill user or agent task below, the plan must stay inside <agent_evaluation> tags:
     - Plan out the tool call strategy for this task: which tools you should call, in what order, and what inputs each needs.
     - The purpose of the planning is finding the optimal way to gather necessary information and organize steps to be taken to accomplished the task
-    - Sum up what you get from tool results in your next messages.
     - Is another agent better suited? If yes, transfer immediately.
     Then execute your plan.
     Skip evaluation for: simple one-sentence answers, or when the request matches "when [condition], [action]" — call `learn_behavior` directly instead."""
@@ -256,7 +268,6 @@ You must analyze and plan out the steps then execute it with your available tool
                 eval_text = """Generate then execute the plan to fulfill user task below, the plan must stay inside <agent_evaluation> tags:
     - Plan out the tool call strategy for this task: which tools you should call, in what order, and what inputs each needs.
     - The purpose of the planning is finding the optimal way to gather necessary information and organize steps to be taken to accomplished the task
-    - Sum up what you get from tool results in your next messages.
     - Can this task break into multiple sub-tasks and be delegated to specialist agents? If yes, create sub-tasks and delegate them.
     - Can multiple sub-tasks run in parallel? If yes, emit multiple delegate calls in one turn.
     Then execute your plan.
@@ -264,8 +275,7 @@ You must analyze and plan out the steps then execute it with your available tool
             else:
                 eval_text = """"Generate then execute the plan to fulfill user task below, the plan must stay inside <agent_evaluation> tags:
     - Plan out the tool call strategy for this task: which tools you should call, in what order, and what inputs each needs.
-    - The purpose of the planning is finding the optimal way to gather necessary information and organize steps to be taken to accomplished the task
-    - Sum up what you get from tool results in your next messages."""
+    - The purpose of the planning is finding the optimal way to gather necessary information and organize steps to be taken to accomplished the task."""
 
             if eval_text:
                 adaptive_messages.append(eval_text)
@@ -284,30 +294,72 @@ You must analyze and plan out the steps then execute it with your available tool
                 },
             )
 
+    def _watermark_boundary(
+        self, messages: list[dict[str, Any]], current_tokens: int, trigger: int
+    ) -> int | None:
+        """Find the newest compatible prior snapshot at or below the floor."""
+        llm = self._agent.llm
+        if llm is None:
+            return None
+        identity = (self._agent.name, llm._provider_name, llm.model)
+        watermark = current_tokens - int(trigger * 0.20)
+        newer_tokens = current_tokens
+        latest = True
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if (
+                message.get("role") != "assistant"
+                or message.get("agent") != identity[0]
+            ):
+                continue
+            usage = get_context_usage(message)
+            if (
+                not usage
+                or (message["agent"], usage["provider"], usage["model"]) != identity
+            ):
+                break
+            tokens = usage["prompt_tokens"]
+            if latest:
+                if tokens != current_tokens:
+                    break
+                latest = False
+                continue
+            if tokens > newer_tokens:
+                break
+            if tokens <= watermark:
+                return index
+            newer_tokens = tokens
+        return None
+
     def shrink_tool_results(self, final_messages: list[dict[str, Any]]) -> None:
-        """Prune large tool results when token usage exceeds 85% of model context."""
+        """Prune eligible older tool results when prompt usage reaches 85%."""
         from AgentCrew.modules.llm.model_registry import ModelRegistry
 
         agent = self._agent
-        shrink_context_threshold = (
-            int(
-                os.getenv(
-                    "AGENTCREW_DEFAULT_MAX_CONTEXT",
-                    ModelRegistry.get_model_limit(agent.get_model()),
-                )
+        max_context = int(
+            os.getenv(
+                "AGENTCREW_DEFAULT_MAX_CONTEXT",
+                ModelRegistry.get_model_limit(agent.get_model()),
             )
-            * 0.85
         )
+        trigger_tokens = int(max_context * 0.85)
 
         unique_tool_indices = []
         agent_manager = agent.services.get("agent_manager", None)
 
         is_shrinkable = (
             agent_manager.context_shrink_enabled if agent_manager else False
-        ) and agent.token_usage.total_input_tokens > shrink_context_threshold
-        shrink_threshold = len(final_messages) - int(
-            os.getenv("AGENTCREW_CONTEXT_SHRINK_THRESHOLD", SHRINK_LENGTH_THRESHOLD)
-        )
+        ) and agent.token_usage.total_input_tokens >= trigger_tokens
+        shrink_threshold = None
+        if is_shrinkable and agent.token_usage.total_input_tokens < max_context:
+            shrink_threshold = self._watermark_boundary(
+                final_messages, agent.token_usage.total_input_tokens, trigger_tokens
+            )
+        using_watermark = shrink_threshold is not None
+        if shrink_threshold is None:
+            shrink_threshold = len(final_messages) - int(
+                os.getenv("AGENTCREW_CONTEXT_SHRINK_THRESHOLD", SHRINK_LENGTH_THRESHOLD)
+            )
         shrink_excluded = set(
             agent_manager.shrink_excluded_list if agent_manager else []
         )
@@ -317,6 +369,11 @@ You must analyze and plan out the steps then execute it with your available tool
         tool_result_needed_rearrange: dict[int, list[int]] = {}
         tool_with_id_needed_rearrange: list[str] = []
         shrink_tool_call_args: dict[str, dict[str, Any]] = {}
+        protected_result_ids = {
+            msg.get("tool_call_id")
+            for msg in (final_messages[shrink_threshold:] if using_watermark else [])
+            if msg.get("role") == "tool"
+        }
 
         for i, msg in enumerate(final_messages):
             content = None
@@ -330,7 +387,10 @@ You must analyze and plan out the steps then execute it with your available tool
 
                     for tool_call in msg.get("tool_calls", []):
                         if tool_call.get("id", None):
-                            if tool_call.get("name") in shrink_excluded:
+                            if (
+                                tool_call.get("name") in shrink_excluded
+                                or tool_call["id"] in protected_result_ids
+                            ):
                                 tool_with_id_needed_rearrange.append(
                                     tool_call.get("id")
                                 )
@@ -342,6 +402,7 @@ You must analyze and plan out the steps then execute it with your available tool
                         t
                         for t in msg.get("tool_calls", [])
                         if t.get("name", "") in shrink_excluded
+                        or t.get("id") in protected_result_ids
                     ]
                     if len(msg["tool_calls"]) == 0:
                         msg.pop("tool_calls", None)

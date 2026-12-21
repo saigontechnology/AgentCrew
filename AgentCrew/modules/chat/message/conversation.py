@@ -31,6 +31,7 @@ class ConversationManager:
                 )
 
             self.message_handler._queued_attached_files = []
+            self.message_handler._pending_resource_attachments = []
             self.message_handler.current_conversation_id = (
                 self.message_handler.persistent_service.start_conversation()
             )
@@ -53,11 +54,14 @@ class ConversationManager:
             self.message_handler.current_user_input = None
             self.message_handler.current_user_input_idx = -1
             if not isinstance(self.message_handler.agent, LocalAgent):
+                from AgentCrew.modules.agents.cursor_agent import CursorAgent
                 from AgentCrew.modules.agents.remote_agent import RemoteAgent
 
                 if isinstance(self.message_handler.agent, RemoteAgent):
                     # Reset remote agent state
                     self.message_handler.agent.current_task_id = None
+                elif isinstance(self.message_handler.agent, CursorAgent):
+                    self.message_handler.agent.dispose_sdk_agent()
 
             # Notify UI about the new conversation
             self.message_handler.bus.emit_sync(
@@ -156,6 +160,7 @@ class ConversationManager:
         last_agent_name: str,
     ) -> None:
         """Post-agent-selection logic: memory, turns, token usage, events."""
+        self.message_handler._pending_resource_attachments = []
         self.message_handler.current_conversation_id = conversation_id
         self._preload_tool_result_summaries(conversation_id)
 

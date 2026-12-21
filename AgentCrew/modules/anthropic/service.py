@@ -23,17 +23,30 @@ class AnthropicService(BaseLLMService):
         base_url = base_url or os.getenv("ANTHROPIC_BASE_URL")
         if not api_key:
             logger.error("ANTHROPIC_API_KEY not found in environment variables")
-        self.client = AsyncAnthropic(api_key=api_key, base_url=base_url)
-        self.model = "claude-3-7-sonnet-latest"
-        # self.model = "claude-3-5-haiku-latest"
+        self.client = AsyncAnthropic(
+            api_key=api_key,
+            base_url=base_url,
+            default_headers={"anthropic-version": "2026-10-21"},
+        )
+        self.model = "claude-sonnet-5-5"
         self.tools = []  # Initialize empty tools list
         self.tool_handlers = {}  # Map tool names to handler functions
         self.thinking_enabled = False
         self.thinking_budget = 0
+        self.reasoning_effort = "high"
         self.caching_blocks = 0
         self._provider_name = provider_name
         self.system_prompt = "You are a helful assistant"
         logger.info("Initialized Anthropic Service")
+
+    @staticmethod
+    def _uses_adaptive_thinking(model_id: str) -> bool:
+        return model_id in {
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        }
 
     async def close(self):
         await self.client.close()
@@ -69,7 +82,9 @@ class AnthropicService(BaseLLMService):
 
         async with self.client.messages.stream(
             model=model_id or self.model,
-            thinking={"type": "disabled"},
+            thinking={"type": "adaptive"}
+            if self._uses_adaptive_thinking(model_id or self.model)
+            else {"type": "disabled"},
             max_tokens=3000,
             system=self.system_prompt,
             messages=(
@@ -198,6 +213,27 @@ class AnthropicService(BaseLLMService):
             return content
         return content
 
+    @staticmethod
+    def _validate_message_content(role: str, content: Any) -> None:
+        """Reject history that API 2026-10-21 no longer accepts, without data loss."""
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if role == "assistant" and block.get("type") == "document":
+                raise ValueError(
+                    "Anthropic API 2026-10-21 does not support document blocks "
+                    "directly in assistant messages; supply documents in user messages."
+                )
+            if role == "user":
+                if block.get("type") == "text" and block.get("citations"):
+                    raise ValueError(
+                        "Anthropic API 2026-10-21 does not support citations on "
+                        "user text blocks; remove citations from the supplied history."
+                    )
+                AnthropicService._validate_message_content(role, block.get("content"))
+
     def _convert_internal_format(self, messages: list[dict[str, Any]]) -> Any:
         claude_messages = []
         for msg in messages:
@@ -258,6 +294,9 @@ class AnthropicService(BaseLLMService):
                             msg["content"]
                         )
 
+            self._validate_message_content(
+                claude_msg["role"], claude_msg.get("content")
+            )
             claude_messages.append(claude_msg)
         return claude_messages
 
@@ -332,7 +371,6 @@ class AnthropicService(BaseLLMService):
                 and hasattr(chunk.message, "content")
             ):
                 # Extract tool use information
-                logger.info(chunk.message.content)
                 for content_block in chunk.message.content:
                     if (
                         hasattr(content_block, "type")
@@ -398,7 +436,13 @@ class AnthropicService(BaseLLMService):
             ],
         )
 
-        content_block = message.content[0]
+        if self._uses_adaptive_thinking(self.model):
+            text_blocks = [b.text for b in message.content if isinstance(b, TextBlock)]
+            if not text_blocks:
+                raise TypeError("Unexpected response type: message has no TextBlock")
+            content_block = TextBlock(type="text", text="".join(text_blocks))
+        else:
+            content_block = message.content[0]
         if not isinstance(content_block, TextBlock):
             raise TypeError(
                 "Unexpected response type: message content is not a TextBlock"
@@ -446,6 +490,24 @@ class AnthropicService(BaseLLMService):
         Returns:
             bool: True if thinking mode is supported and successfully set, False otherwise.
         """
+        if self._uses_adaptive_thinking(self.model):
+            if str(budget_tokens) in {"low", "medium", "high", "xhigh", "max"}:
+                self.reasoning_effort = str(budget_tokens)
+            else:
+                try:
+                    budget = int(budget_tokens)
+                except (TypeError, ValueError):
+                    return False
+                if budget < 0:
+                    return False
+                self.reasoning_effort = (
+                    "low" if budget <= 4096 else "medium" if budget <= 16384 else "high"
+                )
+            self.thinking_enabled = str(budget_tokens) != "0"
+            self.thinking_budget = 0
+            logger.info(f"Adaptive thinking effort set to {self.reasoning_effort}.")
+            return True
+
         budget_tokens = int(budget_tokens)
         if budget_tokens == 0:
             self.thinking_enabled = False
@@ -468,7 +530,7 @@ class AnthropicService(BaseLLMService):
         logger.info(f"Thinking mode enabled with budget of {budget_tokens} tokens.")
         return True
 
-    async def stream_assistant_response(self, messages):
+    async def stream_assistant_response(self, messages, *, tools_enabled: bool = True):
         """Stream the assistant's response with tool support."""
         # first cache for system prompt and tool
         if self.caching_blocks == 0:
@@ -479,22 +541,31 @@ class AnthropicService(BaseLLMService):
             "max_tokens": 20000,
             "system": self.system_prompt,
             "messages": self._convert_internal_format(messages),
-            "temperature": self.temperature,
         }
 
         # Add thinking configuration if enabled
-        if self.thinking_enabled:
+        if self._uses_adaptive_thinking(self.model):
+            stream_params["thinking"] = {"type": "adaptive"}
+            stream_params["output_config"] = {"effort": self.reasoning_effort}
+        elif self.thinking_enabled:
             stream_params["thinking"] = {
                 "type": "enabled",
                 "budget_tokens": self.thinking_budget,
             }
-            stream_params.pop("temperature", None)
-        # else:
-        #     stream_params["temperature"] = 0.7
+        elif self.temperature != 1.0:
+            logger.warning(
+                "Anthropic API 2026-10-21 no longer supports temperature; "
+                "the configured value cannot be applied. Provider sampling defaults are used."
+            )
 
         # Add tools if available
-        if self.tools and "tool_use" in ModelRegistry.get_model_capabilities(
-            f"{self._provider_name}/{self.model}"
+        if (
+            tools_enabled
+            and self.tools
+            and "tool_use"
+            in ModelRegistry.get_model_capabilities(
+                f"{self._provider_name}/{self.model}"
+            )
         ):
             stream_params["tools"] = self.tools
         return self.client.messages.stream(**stream_params)

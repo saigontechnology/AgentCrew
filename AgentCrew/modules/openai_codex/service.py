@@ -1,3 +1,4 @@
+import asyncio
 import os
 from typing import Any
 
@@ -6,6 +7,7 @@ from loguru import logger
 
 from AgentCrew.modules.llm.model_registry import ModelRegistry
 from AgentCrew.modules.openai import OpenAIResponseService
+from AgentCrew.modules.openai.response_stream import ResponsesStreamGuard
 from AgentCrew.modules.openai_codex.oauth import OpenAICodexOAuth
 
 CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
@@ -18,7 +20,7 @@ class OpenAICodexService(OpenAIResponseService):
 
         access_token = self._oauth.get_valid_access_token()
         if not access_token:
-            logger.error(
+            raise ValueError(
                 "No valid OpenAI Codex OAuth token found. "
                 "Run 'agentcrew chatgpt-auth' to authenticate with your ChatGPT subscription."
             )
@@ -28,7 +30,7 @@ class OpenAICodexService(OpenAIResponseService):
             base_url=CODEX_BASE_URL,
         )
         self._provider_name = "openai_codex"
-        self.model = "gpt-5.4"
+        self.model = "gpt-6.1-sol"
 
         # Match Codex CLI's header behavior:
         # Authorization: Bearer <token> done by the client via api_key
@@ -46,10 +48,15 @@ class OpenAICodexService(OpenAIResponseService):
             self.client.api_key = new_token
             logger.debug("Refreshed OAuth access token for Codex service")
         elif not new_token:
-            logger.warning(
-                "OAuth token expired and could not be refreshed. "
+            raise ValueError(
+                "Codex OAuth token could not be refreshed. "
                 "Re-run 'agentcrew chatgpt-auth' to re-authenticate."
             )
+        headers = dict(self._extra_headers or {})
+        headers.pop("ChatGPT-Account-ID", None)
+        if self._oauth.account_id:
+            headers["ChatGPT-Account-ID"] = self._oauth.account_id
+        self._extra_headers = headers or None
 
     def _usage_url(self) -> str:
         base_url = str(self.base_url or CODEX_BASE_URL).rstrip("/")
@@ -134,12 +141,8 @@ class OpenAICodexService(OpenAIResponseService):
         return "default"
 
     async def get_usage(self) -> dict[str, Any]:
-        self._ensure_valid_token()
-        access_token = self._oauth.get_valid_access_token()
-        if not access_token:
-            raise ValueError(
-                "No valid OpenAI Codex OAuth token found. Run 'agentcrew chatgpt-auth' to authenticate."
-            )
+        await asyncio.to_thread(self._ensure_valid_token)
+        access_token = self.client.api_key
 
         headers = {
             "Authorization": f"Bearer {access_token}",
@@ -190,7 +193,7 @@ class OpenAICodexService(OpenAIResponseService):
         temperature: float = 0,
         model_id: str | None = None,
     ) -> str:
-        self._ensure_valid_token()
+        await asyncio.to_thread(self._ensure_valid_token)
         request_params = {
             "model": model_id or self.model,
             "input": self._convert_internal_format(prompt)
@@ -204,29 +207,34 @@ class OpenAICodexService(OpenAIResponseService):
         if self._extra_headers:
             request_params["extra_headers"] = self._extra_headers
 
-        if "thinking" in ModelRegistry.get_model_capabilities(
+        if self.reasoning_effort and "thinking" in ModelRegistry.get_model_capabilities(
             f"{self._provider_name}/{self.model}"
         ):
-            request_params["reasoning"] = {"effort": "none"}
+            request_params["reasoning"] = {"effort": self.reasoning_effort}
 
         result_text = ""
         input_tokens = 0
         output_tokens = 0
         cached_tokens = 0
 
-        async for event in await self.client.responses.create(**request_params):
-            if event.type == "response.output_text.delta":
-                result_text += event.delta
-            elif event.type == "response.completed":
-                usage = getattr(event.response, "usage", None)
-                if usage:
-                    input_tokens = getattr(usage, "input_tokens", 0)
-                    output_tokens = getattr(usage, "output_tokens", 0)
-                    input_tokens_details = getattr(usage, "input_tokens_details", None)
-                    if input_tokens_details:
-                        cached_tokens = getattr(
-                            input_tokens_details, "cached_tokens", 0
+        async with ResponsesStreamGuard(
+            await self.client.responses.create(**request_params), self.provider_name
+        ) as stream:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    result_text += event.delta
+                elif event.type == "response.completed":
+                    usage = getattr(event.response, "usage", None)
+                    if usage:
+                        input_tokens = getattr(usage, "input_tokens", 0)
+                        output_tokens = getattr(usage, "output_tokens", 0)
+                        input_tokens_details = getattr(
+                            usage, "input_tokens_details", None
                         )
+                        if input_tokens_details:
+                            cached_tokens = getattr(
+                                input_tokens_details, "cached_tokens", 0
+                            )
 
         if cached_tokens:
             input_tokens = input_tokens - cached_tokens
@@ -248,8 +256,10 @@ class OpenAICodexService(OpenAIResponseService):
             base["ChatGPT-Account-ID"] = self._oauth.account_id
             self._extra_headers = base
 
-    async def stream_assistant_response(self, messages) -> Any:
-        self._ensure_valid_token()
+    async def stream_assistant_response(
+        self, messages, *, tools_enabled: bool = True
+    ) -> Any:
+        await asyncio.to_thread(self._ensure_valid_token)
         await self._ensure_extra_headers()
 
         input_data = self._convert_internal_format(messages)
@@ -284,8 +294,10 @@ class OpenAICodexService(OpenAIResponseService):
         if self._extra_headers:
             stream_params["extra_headers"] = self._extra_headers
 
-        if self.tools and "tool_use" in ModelRegistry.get_model_capabilities(
-            full_model_id
+        if (
+            tools_enabled
+            and self.tools
+            and "tool_use" in ModelRegistry.get_model_capabilities(full_model_id)
         ):
             stream_params["tools"] = self.tools.copy()
 
@@ -301,4 +313,5 @@ class OpenAICodexService(OpenAIResponseService):
                 }
             }
 
-        return await self.client.responses.create(**stream_params)
+        stream = await self.client.responses.create(**stream_params)
+        return ResponsesStreamGuard(stream, self.provider_name)

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
@@ -30,6 +31,92 @@ class ServiceManager:
             cls._instance = ServiceManager()
         return cls._instance
 
+    @staticmethod
+    def describe_service(service: BaseLLMService | None) -> dict[str, str]:
+        """Describe an existing LLM without exposing configuration or loading services.
+
+        Only bounded identity tokens are returned. Registry inspection never
+        initializes the singleton, reads configuration, or creates a client.
+        """
+
+        def safe_identity(value: object, *, allow_slash: bool = False) -> str:
+            if (
+                isinstance(value, str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,199}", value)
+                and ".." not in value
+                and (allow_slash or "/" not in value)
+            ):
+                return value
+            return "unknown"
+
+        provider = safe_identity(getattr(service, "provider_name", None))
+        raw_model = getattr(service, "model", None)
+        candidate = safe_identity(raw_model, allow_slash=True)
+        service_class = safe_identity(type(service).__name__) if service else "none"
+        registry = ModelRegistry._instance
+        model = registry.get_model(f"{provider}/{candidate}") if registry else None
+        model_id = candidate if model else safe_identity(raw_model)
+        return {
+            "provider": provider,
+            "model": model_id,
+            "qualified_model": f"{provider}/{model_id}",
+            "service_family": safe_identity(
+                getattr(service, "_service_family", None)
+                or (model.resolved_service_name() if model else None)
+            ),
+            "service_class": service_class,
+        }
+
+    @classmethod
+    def describe_service_roles(
+        cls,
+        services: dict[str, Any],
+        *,
+        primary: BaseLLMService | None,
+        memory: Any = None,
+    ) -> list[dict[str, str]]:
+        """Describe active roles without creating services or traversing configuration."""
+        current = primary
+        memory = memory if memory is not None else services.get("memory")
+        statuses = services.get("llm_service_status", {})
+        roles = [
+            ("Primary/current chat", current, "not configured"),
+            (
+                "Memory extraction",
+                getattr(memory, "llm_service", None),
+                "disabled"
+                if memory is None and "memory" in services
+                else "not configured",
+            ),
+            (
+                "Tool-result summary",
+                getattr(services.get("tool_result_summary"), "llm_service", None),
+                "not configured",
+            ),
+        ]
+        startup = services.get("llm")
+        if startup is not None and startup is not current:
+            roles.append(("Primary setup", startup, "not configured"))
+        analysis = getattr(services.get("code_analysis"), "llm_service", None)
+        if analysis is not None:
+            roles.append(("Code analysis", analysis, "not configured"))
+        rows = []
+        for role, service, absent in roles:
+            status = "active" if service is not None else absent
+            configured = statuses.get(role) if isinstance(statuses, dict) else None
+            if service is None and configured in ("disabled", "not configured"):
+                status = configured
+            if (
+                service is not None
+                and service is current
+                and role != "Primary/current chat"
+            ):
+                status = "same as primary"
+            rows.append(
+                {"role": role, "status": status, **cls.describe_service(service)}
+            )
+        return rows
+
     def __init__(self):
         """Initialize the service manager with empty service instances."""
         if ServiceManager._instance is not None:
@@ -51,6 +138,7 @@ class ServiceManager:
             "openai": self._create_openai_service,
             "openai_response": self._create_openai_response_service,
             "openai_codex": self._create_openai_codex_service,
+            "xai": self._create_xai_service,
             "google": self._create_google_service,
             "deepinfra": self._create_deepinfra_service,
             "together": self._create_together_service,
@@ -59,6 +147,7 @@ class ServiceManager:
             "github_copilot": self._create_github_copilot_service,
             "copilot_response": self._create_copilot_response_service,
             "fireworks": self._create_fireworks_service,
+            "refuseless": self._create_refuseless_service,
             "commandcode": self._create_commandcode_service,
             "commandcode_anthropic": self._create_commandcode_anthropic_service,
         }
@@ -108,6 +197,12 @@ class ServiceManager:
         from AgentCrew.modules.openai_codex import OpenAICodexService
 
         return OpenAICodexService()
+
+    def _create_xai_service(self) -> BaseLLMService:
+        """Create a direct xAI Responses service with AgentCrew OAuth tokens."""
+        from AgentCrew.modules.xai import XAISubscriptionResponseService
+
+        return XAISubscriptionResponseService()
 
     def _create_google_service(self) -> BaseLLMService:
         """Lazy import and create Google AI service."""
@@ -178,6 +273,15 @@ class ServiceManager:
 
         return FireworksService()
 
+    def _create_refuseless_service(self) -> BaseLLMService:
+        """Create Refuseless using the existing OpenAI-compatible chat service."""
+        api_key = os.getenv("REFUSELESS_API_KEY", "")
+        if not api_key:
+            raise ValueError("REFUSELESS_API_KEY not found in environment variables.")
+        from AgentCrew.modules.custom_llm import RefuselessService
+
+        return RefuselessService(api_key=api_key)
+
     def _create_commandcode_service(self) -> BaseLLMService:
         """Lazy import and create CommandCode service (OpenAI-compatible endpoint)."""
         api_key = os.getenv("COMMAND_CODE_API_KEY")
@@ -243,6 +347,12 @@ class ServiceManager:
             )
 
     def initialize_standalone_service(self, service_name: str) -> BaseLLMService:
+        """Create an uncached client and retain its actual implementation family."""
+        service = self._initialize_standalone_service(service_name)
+        service._service_family = service_name
+        return service
+
+    def _initialize_standalone_service(self, service_name: str) -> BaseLLMService:
         """
         Initializes and returns a new service instance for the specified service name.
         This does not cache the service instance in self.services.
@@ -286,6 +396,44 @@ class ServiceManager:
     def initialize_standalone_service_for_model(self, model: Model) -> BaseLLMService:
         """Initialize a standalone service for the given model."""
         return self.initialize_standalone_service(model.resolved_service_name())
+
+    def initialize_auxiliary_service(
+        self, primary: BaseLLMService, provider_override: str | None = None
+    ) -> BaseLLMService:
+        """Create a fresh background client with model-appropriate reasoning."""
+        from AgentCrew.modules.llm.auxiliary_model_selection import (
+            resolve_auxiliary_model,
+        )
+        from AgentCrew.modules.llm.reasoning_selection import apply_reasoning_to_service
+
+        model = resolve_auxiliary_model(
+            ModelRegistry.get_instance(),
+            provider_override or primary.provider_name,
+            primary_provider=primary.provider_name,
+        )
+        service = None
+        try:
+            if model is not None:
+                service = self.initialize_standalone_service_for_model(model)
+                service.provider_name = model.provider
+                service.model = model.id
+                if model.default_reasoning is not None:
+                    apply_reasoning_to_service(
+                        service, model.default_reasoning, explicit=False
+                    )
+            else:
+                service = self.initialize_standalone_service(
+                    getattr(primary, "_service_family", None) or primary.provider_name
+                )
+                service.provider_name = primary.provider_name
+                service.model = primary.model
+                for attribute in ("reasoning_effort", "thinking_enabled", "thinking_budget"):
+                    if hasattr(primary, attribute):
+                        setattr(service, attribute, getattr(primary, attribute))
+        except Exception:
+            self.close_service(service)
+            raise
+        return service
 
     def get_service(
         self, service_name: str, provider_name: str | None = None
@@ -346,6 +494,7 @@ class ServiceManager:
                 )
 
         if service_instance:
+            service_instance._service_family = service_name
             self.services[service_name] = service_instance
             return service_instance
         else:
@@ -494,8 +643,14 @@ class ServiceManager:
 
     def _close_sync(self, service: BaseLLMService) -> None:
         """Close a service inline when no event loop is running."""
+        from AgentCrew.modules.runtime import try_get_interactive_runtime
+
+        runtime = try_get_interactive_runtime()
         try:
-            asyncio.run(service.close())
+            if runtime is not None:
+                runtime.run(service.close())
+            else:
+                asyncio.run(service.close())
         except Exception as e:
             logger.warning(f"Failed to close LLM service {service!r}: {e}")
 

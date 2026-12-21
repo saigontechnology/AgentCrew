@@ -7,8 +7,14 @@ import threading
 import click
 import requests
 
+from AgentCrew.modules.config.project_trust import revoke_project_trust
 from AgentCrew.modules.unraisable_hook import custom_unraisable_hook
-from AgentCrew.setup import PROVIDER_LIST, common_options
+from AgentCrew.setup import (
+    PROVIDER_LIST,
+    _begin_job_output_mode,
+    _end_job_output_mode,
+    common_options,
+)
 
 
 def _custom_unraisable_hook(unraisable):
@@ -583,11 +589,14 @@ def job(
     trusted_project_plugins,
 ):
     """Run a single job/task with an agent"""
+    from loguru import logger
+
     from AgentCrew.app import AgentCrewApplication
 
     if memory_path:
         os.environ["MEMORYDB_PATH"] = memory_path
 
+    previous_output_mode, restore_job_logs = _begin_job_output_mode()
     try:
         app = AgentCrewApplication(trusted_project_plugins)
         response = app.run_job(
@@ -606,11 +615,11 @@ def job(
         )
         click.echo(response)
     except Exception as e:
-        import traceback
-
-        print(traceback.format_exc())
+        logger.exception("Job command failed")
         click.echo(f"❌ Error: {e!s}", err=True)
-        raise SystemExit(1)
+        raise SystemExit(1) from e
+    finally:
+        _end_job_output_mode(previous_output_mode, restore_job_logs)
 
 
 @cli.command()
@@ -629,12 +638,26 @@ def chatgpt_auth():
     ApplicationSetup.chatgpt_login()
 
 
+@cli.command("xai-auth")
+@click.option(
+    "--logout",
+    is_flag=True,
+    help="Delete local xAI OAuth tokens (does not revoke remotely).",
+)
+def xai_auth(logout: bool):
+    """Authorize xAI Subscription via device login, or clear local credentials."""
+    from AgentCrew.setup import ApplicationSetup
+
+    if not (ApplicationSetup.xai_logout() if logout else ApplicationSetup.xai_login()):
+        raise SystemExit(1)
+
+
 @cli.command("create-agent")
 @click.option(
     "--provider",
     type=click.Choice(PROVIDER_LIST),
     default=None,
-    help="LLM provider to use (claude, openai, google, github_copilot, deepinfra, together, opencode_go, commandcode, or openai_codex)",
+    help="LLM provider to use (claude, openai, google, github_copilot, deepinfra, together, fireworks, refuseless, opencode_go, commandcode, openai_codex, or xai)",
 )
 @click.option(
     "--agent-config",
@@ -685,6 +708,9 @@ def create_agent_command(
     success = onboarding.create_agent(name=name, description=description)
     if not success:
         raise SystemExit(1)
+
+
+cli.add_command(revoke_project_trust)
 
 
 if __name__ == "__main__":

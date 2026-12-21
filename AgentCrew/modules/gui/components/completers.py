@@ -177,8 +177,12 @@ class GuiCommandCompleter:
             "/clear",
             "/copy",
             "/debug",
+            "/think_delegated",
+            "/think_delegate",
             "/think",
             "/usage",
+            "/stats",
+            "/memopad stats",
             "/consolidate",
             "/unconsolidate",
             "/jump",
@@ -225,8 +229,6 @@ class GuiAtAgentCompleter:
         if at_idx == -1:
             return []
         word_after_at = text_to_cursor[at_idx + 1 :]
-        if " " in word_after_at:
-            return []
         return [
             name
             for name in self.agent_manager.agents
@@ -252,6 +254,17 @@ class GuiChatCompleter:
 
     def get_completions(self, text):
         """Get all completions for the given text."""
+        from AgentCrew.modules.agents.manager import AgentManager
+        from AgentCrew.modules.llm.reasoning_selection import (
+            local_delegation_target_names,
+            think_argument_completions,
+        )
+
+        argument_completions = think_argument_completions(
+            text, local_delegation_target_names(AgentManager.get_instance())
+        )
+        if argument_completions is not None:
+            return argument_completions
         if text.startswith("/model "):
             return self.model_completer.get_completions(text)
         elif text.startswith("/agent "):

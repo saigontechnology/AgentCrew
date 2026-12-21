@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,6 +23,7 @@ class LocalAgentConfig:
     voice_id: str | None = None
     model_id: str | None = None
     reason_effort: str | None = None
+    system_prompt_ref: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "LocalAgentConfig":
@@ -29,6 +31,7 @@ class LocalAgentConfig:
             name=data["name"],
             description=data.get("description", ""),
             system_prompt=data.get("system_prompt", ""),
+            system_prompt_ref=data.get("system_prompt_ref", []),
             tools=data.get("tools", []),
             enabled=data.get("enabled", True),
             temperature=data.get("temperature"),
@@ -46,6 +49,8 @@ class LocalAgentConfig:
             "tools": self.tools,
             "enabled": self.enabled,
         }
+        if self.system_prompt_ref:
+            result["system_prompt_ref"] = self.system_prompt_ref
         if self.temperature is not None:
             result["temperature"] = self.temperature
         if self.voice_enabled != "disabled":
@@ -89,12 +94,65 @@ class RemoteAgentConfig:
         }
 
 
+CURSOR_OPTIMIZE_FOR_VALUES = ("cost", "balanced", "intelligence")
+DEFAULT_CURSOR_OPTIMIZE_FOR = "balanced"
+
+
+def validate_cursor_optimize_for(value: str) -> str:
+    if value not in CURSOR_OPTIMIZE_FOR_VALUES:
+        raise ValueError(
+            f"Invalid Cursor optimize_for {value!r}; expected one of "
+            f"{', '.join(CURSOR_OPTIMIZE_FOR_VALUES)}"
+        )
+    return value
+
+
+@dataclass
+class CursorAgentConfig:
+    """Type-safe representation of a Cursor SDK agent entry in agents.toml."""
+
+    name: str
+    description: str = ""
+    enabled: bool = True
+    model_id: str = "composer-2.5"
+    cwd: str = "."
+    tools: list[str] = field(default_factory=list)
+    optimize_for: str = DEFAULT_CURSOR_OPTIMIZE_FOR
+
+    def __post_init__(self) -> None:
+        validate_cursor_optimize_for(self.optimize_for)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "CursorAgentConfig":
+        return cls(
+            name=data["name"],
+            description=data.get("description", ""),
+            enabled=data.get("enabled", True),
+            model_id=data.get("model_id") or "composer-2.5",
+            cwd=data.get("cwd") or ".",
+            tools=data.get("tools", []),
+            optimize_for=data.get("optimize_for", DEFAULT_CURSOR_OPTIMIZE_FOR),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "enabled": self.enabled,
+            "model_id": self.model_id,
+            "cwd": self.cwd,
+            "tools": self.tools,
+            "optimize_for": validate_cursor_optimize_for(self.optimize_for),
+        }
+
+
 @dataclass
 class AgentsFileConfig:
     """Type-safe representation of the full agents.toml file."""
 
     agents: list[LocalAgentConfig] = field(default_factory=list)
     remote_agents: list[RemoteAgentConfig] = field(default_factory=list)
+    cursor_agents: list[CursorAgentConfig] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AgentsFileConfig":
@@ -102,7 +160,14 @@ class AgentsFileConfig:
         remote_agents = [
             RemoteAgentConfig.from_dict(r) for r in data.get("remote_agents", [])
         ]
-        return cls(agents=agents, remote_agents=remote_agents)
+        cursor_agents = [
+            CursorAgentConfig.from_dict(item) for item in data.get("cursor_agents", [])
+        ]
+        return cls(
+            agents=agents,
+            remote_agents=remote_agents,
+            cursor_agents=cursor_agents,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -110,6 +175,8 @@ class AgentsFileConfig:
             result["agents"] = [a.to_dict() for a in self.agents]
         if self.remote_agents:
             result["remote_agents"] = [r.to_dict() for r in self.remote_agents]
+        if self.cursor_agents:
+            result["cursor_agents"] = [item.to_dict() for item in self.cursor_agents]
         return result
 
 
@@ -158,6 +225,16 @@ def _reload_model_selection(agent, agent_cfg):
                 None, ReasoningSource.MODEL_DEFAULT
             )
     return new_llm_svc, model_selection, reasoning_selection
+
+
+def _store_configured_reason_effort(agent, agent_cfg) -> None:
+    """Keep the raw config effort even when live reasoning is forced."""
+    value = agent_cfg.get("reason_effort")
+    if value is None:
+        agent.configured_reason_effort = None
+        return
+    text = str(value).strip()
+    agent.configured_reason_effort = text or None
 
 
 class AgentsConfig:
@@ -234,6 +311,13 @@ class AgentsConfig:
         agent_manager = AgentManager.get_instance()
         new_agents_config = agent_manager.load_agents_from_config(self._path)
         for agent_cfg in new_agents_config:
+            if agent_cfg.get("agent_type") == "cursor":
+                from AgentCrew.modules.agents.cursor_agent import upsert_cursor_agent
+
+                upsert_cursor_agent(
+                    agent_manager, agent_cfg, agent_manager.cursor_services
+                )
+                continue
             if agent_cfg.get("base_url"):
                 try:
                     agent_manager.agents[agent_cfg["name"]] = RemoteAgent(
@@ -257,6 +341,7 @@ class AgentsConfig:
                     else "disabled"
                 )
                 existing_agent.voice_id = agent_cfg.get("voice_id", None)
+                _store_configured_reason_effort(existing_agent, agent_cfg)
                 new_llm_svc, model_selection, reasoning_selection = (
                     _reload_model_selection(existing_agent, agent_cfg)
                 )
@@ -303,6 +388,7 @@ class AgentsConfig:
                 new_agent.set_system_prompt(system_prompt)
                 new_agent.model_selection = model_selection
                 new_agent.reasoning_selection = reasoning_selection
+                _store_configured_reason_effort(new_agent, agent_cfg)
                 new_agent.reapply_reasoning()
                 agent_manager.register_agent(new_agent)
 
@@ -338,6 +424,13 @@ class AgentsConfig:
         agent_manager = AgentManager.get_instance()
         new_agents_config = agent_manager.load_agents_from_config(self._path)
         for agent_cfg in new_agents_config:
+            if agent_cfg.get("agent_type") == "cursor":
+                from AgentCrew.modules.agents.cursor_agent import upsert_cursor_agent
+
+                upsert_cursor_agent(
+                    agent_manager, agent_cfg, agent_manager.cursor_services
+                )
+                continue
             if agent_cfg.get("base_url"):
                 try:
                     agent_manager.agents[agent_cfg["name"]] = RemoteAgent(
@@ -361,6 +454,7 @@ class AgentsConfig:
                     else "disabled"
                 )
                 existing_agent.voice_id = agent_cfg.get("voice_id", None)
+                _store_configured_reason_effort(existing_agent, agent_cfg)
                 new_llm_svc, model_selection, reasoning_selection = (
                     _reload_model_selection(existing_agent, agent_cfg)
                 )
@@ -407,6 +501,7 @@ class AgentsConfig:
                 new_agent.set_system_prompt(system_prompt)
                 new_agent.model_selection = model_selection
                 new_agent.reasoning_selection = reasoning_selection
+                _store_configured_reason_effort(new_agent, agent_cfg)
                 new_agent.reapply_reasoning()
                 agent_manager.register_agent(new_agent)
 
@@ -559,8 +654,10 @@ class AgentsConfig:
         import_file_path: str,
         merge_strategy: str = "update",
         skip_conflicts: bool = False,
+        *,
+        config_writer: Callable[[AgentsFileConfig], None] | None = None,
     ) -> dict[str, Any]:
-        """Import agents from a previously exported file."""
+        """Import agents, optionally using an owner's async-native write bridge."""
         result = {
             "success": False,
             "added_count": 0,
@@ -682,7 +779,9 @@ class AgentsConfig:
             if remote_agent_map:
                 final_config["remote_agents"] = list(remote_agent_map.values())
 
-            self.write(AgentsFileConfig.from_dict(final_config))
+            written = AgentsFileConfig.from_dict(final_config)
+            written.cursor_agents = list(current_config.cursor_agents)
+            (config_writer or self.write)(written)
 
             result["success"] = True
             logger.info(

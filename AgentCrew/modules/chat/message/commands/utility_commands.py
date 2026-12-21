@@ -127,6 +127,84 @@ class UtilityCommands:
             )
         return CommandResult(handled=True, clear_flag=True)
 
+    def handle_think_delegated(self, user_input: str) -> CommandResult:
+        """Set or show session-only reasoning for local delegated clones."""
+        from AgentCrew.modules.agents.local_agent import LocalAgent
+        from AgentCrew.modules.llm.reasoning_selection import (
+            DELEGATED_COMMAND_LEVELS,
+            format_delegated_reasoning_status,
+            split_think_delegated_command,
+        )
+
+        parsed = split_think_delegated_command(user_input)
+        if parsed is None:
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=(
+                    "Usage: /think_delegated [none|low|medium|high|xhigh] [agent]"
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        level, agent_name = parsed
+        manager = self.message_handler.agent_manager
+        if level is None:
+            message = format_delegated_reasoning_status(
+                manager, getattr(self.message_handler, "agent", None)
+            )
+            self.message_handler.bus.emit_sync(
+                AppEvents.SYSTEM_MESSAGE, message=message
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        if level not in DELEGATED_COMMAND_LEVELS:
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=(
+                    f"Invalid delegated reasoning level '{level}'. "
+                    "Use one of: none, low, medium, high, xhigh."
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        if not agent_name:
+            manager.set_delegated_reasoning_global(level)
+            self.message_handler.bus.emit_sync(
+                AppEvents.SYSTEM_MESSAGE,
+                message=(
+                    f"Delegated reasoning set to {level} for all local agents. "
+                    "Per-agent overrides cleared."
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        agent = manager.get_agent(agent_name)
+        if agent is None:
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=f"Unknown agent '{agent_name}'.",
+            )
+            return CommandResult(handled=True, clear_flag=True)
+        if not isinstance(agent, LocalAgent):
+            self.message_handler.bus.emit_sync(
+                AppEvents.ERROR,
+                message=(
+                    "This setting applies only to local agents. "
+                    f"'{agent_name}' is not a local agent."
+                ),
+            )
+            return CommandResult(handled=True, clear_flag=True)
+
+        manager.set_delegated_reasoning_agent(agent_name, level)
+        self.message_handler.bus.emit_sync(
+            AppEvents.SYSTEM_MESSAGE,
+            message=(
+                f"Delegated reasoning for '{agent_name}' set to {level}. "
+                "This override wins over the global delegated level."
+            ),
+        )
+        return CommandResult(handled=True, clear_flag=True)
+
     @staticmethod
     def _format_usage_percent(value: Any) -> str:
         if value is None:
@@ -360,17 +438,91 @@ class UtilityCommands:
         lines.append(f"  Cost: {cls._format_cost(totals.cost)}")
         return "\n".join(lines)
 
-    def handle_stats(self, user_input: str) -> CommandResult:
-        """Handle the /stats command: per-agent token usage and cost.
+    @staticmethod
+    def _format_llm_services(services: dict, primary=None, memory=None) -> str:
+        from AgentCrew.modules.llm.service_manager import ServiceManager
 
-        Reports cumulative per-agent token/cost usage for the active
-        conversation, per-local-agent context-window occupancy/remaining, and
-        the aggregate current-conversation total.
+        lines = ["LLM-backed service roles (instantiated local services):"]
+        for row in ServiceManager.describe_service_roles(
+            services, primary=primary, memory=memory
+        ):
+            if row["status"] in ("disabled", "not configured"):
+                lines.append(f"  {row['role']}: {row['status']}")
+                continue
+            identity = (
+                f"provider={row['provider']} | service={row['service_family']} "
+                f"({row['service_class']}) | model={row['qualified_model']}"
+            )
+            suffix = " | same as primary" if row["status"] == "same as primary" else ""
+            lines.append(f"  {row['role']}: {identity}{suffix}")
+        return "\n".join(lines)
+
+    def _format_mcp_servers(self) -> str:
+        """Format the live MCP service's read-only discovery-status snapshot."""
+        heading = "MCP servers:"
+        try:
+            manager = getattr(self.message_handler, "mcp_manager", None)
+            service = getattr(manager, "mcp_service", None)
+            if service is None:
+                return f"{heading}\n  Status unavailable."
+            statuses = service.get_server_statuses()
+            if not statuses:
+                return f"{heading}\n  No MCP servers configured."
+            return "\n".join(
+                [heading, *(f"  {name}: {status}" for name, status in statuses.items())]
+            )
+        except Exception:
+            return f"{heading}\n  Status unavailable."
+
+    def handle_memopad(self, user_input: str) -> CommandResult:
+        """Inspect local database-wide collection counts without querying the LLM."""
+        from AgentCrew.modules.memory.memopad import format_memopad_stats
+
+        event = AppEvents.SYSTEM_MESSAGE
+        if user_input.lower().split() != ["/memopad", "stats"]:
+            message = "Usage: /memopad stats (local database-wide aggregates only)"
+        else:
+            service = getattr(self.message_handler, "memory_service", None)
+            try:
+                if service is None:
+                    raise NotImplementedError("Memory service is not available.")
+                message = format_memopad_stats(service.get_memopad_stats())
+            except NotImplementedError as exc:
+                message = str(exc)
+                event = AppEvents.ERROR
+            except Exception:
+                message = "Could not read memopad statistics. No data was changed."
+                event = AppEvents.ERROR
+        self.message_handler.bus.emit_sync(event, message=message)
+        return CommandResult(handled=True, clear_flag=True)
+
+    def handle_stats(self, user_input: str) -> CommandResult:
+        """Handle /stats: LLM identities, usage, cost and MCP discovery status.
+
+        Reports service roles and cumulative per-agent token/cost usage for the active
+        conversation, per-local-agent context-window occupancy/remaining,
+        the aggregate current-conversation total, and cached MCP discovery status.
         """
         agent_manager = self.message_handler.agent_manager
         agents = getattr(agent_manager, "agents", None) or {}
         current_agent_name = getattr(self.message_handler.agent, "name", "")
-        message = self._format_stats_message(agents, current_agent_name)
+        services = (
+            getattr(self.message_handler.agent, "services", None)
+            or getattr(agent_manager, "cursor_services", None)
+            or {}
+        )
+        llm_status = self._format_llm_services(
+            services,
+            primary=getattr(self.message_handler.agent, "llm", None),
+            memory=getattr(self.message_handler, "memory_service", None),
+        )
+        message = (
+            llm_status
+            + "\n\n"
+            + self._format_stats_message(agents, current_agent_name)
+            + "\n\n"
+            + self._format_mcp_servers()
+        )
         self.message_handler.bus.emit_sync(AppEvents.SYSTEM_MESSAGE, message=message)
         return CommandResult(handled=True, clear_flag=True)
 

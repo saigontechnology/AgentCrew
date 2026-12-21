@@ -51,6 +51,10 @@ stay in control, orchestrating the team from one interface.
 
 ### 1. Install (10 seconds)
 
+Standard prebuilt installation on macOS requires **macOS 15 or later** because of
+HTML-to-Markdown 3.x and Tree-sitter language pack wheels. Source builds on older
+macOS versions are unverified.
+
 **macOS / Linux**
 
 ```bash
@@ -84,10 +88,27 @@ agentcrew chat --provider opencode_go
 agentcrew chatgpt-auth
 agentcrew chat --provider openai_codex
 
+# xAI Subscription (supported for eligible accounts)
+agentcrew xai-auth
+agentcrew chat --provider xai --model-id grok-4.7
+# Other curated subscription models
+agentcrew chat --provider xai --model-id grok-build-0.1
+agentcrew chat --provider xai --model-id grok-4.3
+# Local sign-out/reset (does not revoke the remote xAI session)
+agentcrew xai-auth --logout
+
 # GitHub Copilot subscribers
 agentcrew copilot-auth
 agentcrew chat --provider github_copilot
 ```
+
+> xAI Subscription uses AgentCrew's built-in OAuth device login and the direct
+> xAI Responses API. Availability and model access depend on your current xAI
+> plan and account entitlement. Allowances, overages, and billing are controlled
+> by xAI; a displayed token cost of 0.0 does **not** mean requests are free.
+> Grok Build 0.1 uses the model's default reasoning because it does not expose
+> selectable reasoning effort through this integration. `xai-auth --logout`
+> deletes local tokens only; it cannot revoke them remotely.
 
 **Pay-as-you-go API keys:**
 
@@ -123,11 +144,13 @@ schema, llama.cpp configuration, model capabilities, and sampling options.
 | **DeepInfra**    | Pay-as-you-go, low cost    | Open models (LLaMA, Qwen, etc.)        |
 | **Together AI**  | Pay-as-you-go              | Open models, fine-tuning               |
 | **Fireworks**    | Pay-as-you-go              | Fast open model inference              |
+| **Refuseless**   | See provider for pricing   | OpenAI-compatible abliterated models   |
 | OpenAI           | Per-token pricing          | GPT-4o, broad ecosystem                |
 | Anthropic        | Per-token pricing          | Claude family                          |
 | Google Gemini    | Free tier available        | Budget-friendly, strong reasoning      |
 | GitHub Copilot   | Included with subscription | Coding-focused, no extra cost          |
 | ChatGPT Codex    | Included with Plus/Pro sub | No extra cost for subscribers          |
+| xAI Subscription | Included with eligible plan | Grok models through OAuth device login |
 | Custom           | Free (local)               | Fully offline (Ollama, llama.cpp...)   |
 
 > **Which provider should I pick?**
@@ -139,6 +162,7 @@ schema, llama.cpp configuration, model capabilities, and sampling options.
 > | Have a Command Code subscription    | **Command Code**                     |
 > | Have ChatGPT Plus / Pro             | `openai_codex` — no extra cost       |
 > | Have GitHub Copilot                 | `github_copilot` — no extra cost     |
+> | Have an eligible xAI subscription   | `xai` — OAuth device login           |
 > | Want a free tier to start           | **Google Gemini**                    |
 > | Need fully offline / air-gapped     | **Custom** (Ollama, llama.cpp, etc.) |
 
@@ -171,6 +195,31 @@ system_prompt = """You are an expert software engineer.
 Focus on code quality, security, and maintainability.
 Today is {current_date}."""
 ```
+
+### Use Cursor Agent
+
+Cursor Agent is a supported AgentCrew agent type for repository editing and
+coding tasks. The standard AgentCrew installation includes the Cursor SDK; the
+Cursor IDE and CLI are not required. Set your Cursor API key, then add a
+`[[cursor_agents]]` entry:
+
+```bash
+export CURSOR_API_KEY="your-cursor-api-key"
+```
+
+```toml
+[[cursor_agents]]
+name = "CursorCoder"
+description = "Edits the current repository with Cursor Agent."
+model_id = "composer-2.5"
+cwd = "."
+tools = ["memory"]
+```
+
+Files stay on your machine while inference is hosted by Cursor. Start AgentCrew
+and select the agent with `/agent CursorCoder`. See
+[Cursor Agent configuration](CONFIGURATION.md#cursor-agents) for all fields and
+model-selection options.
 
 ### 5. Start working
 
@@ -221,7 +270,7 @@ agentcrew a2a-server --host 0.0.0.0 --port 41241
 | `file_editing`      | Write/modify files (search-replace blocks, backups)  | Coding and documentation agents               |
 | `web_search`        | Search the web via Tavily                            | Research and fact-checking agents             |
 | `fetch_webpage`     | Extract content from a URL                           | Research agents                               |
-| `browser`           | Full browser automation (navigate, click, form fill) | QA, web scraping, form-filling agents         |
+| `browser`           | Full browser automation (navigate, click, form fill); supports external Chromium via [`--browser-cdp-url`](CONFIGURATION.md#browser-cdp-connection) | QA, web scraping, form-filling agents         |
 | `command_execution` | Run shell commands (rate limits, audit logs)         | DevOps, code execution agents                 |
 | `memory`            | Store and retrieve conversation context              | Almost every agent                            |
 | `clipboard`         | Read/write system clipboard                          | Agents that interact with other apps          |
@@ -317,6 +366,15 @@ url = "http://server-b:41241"
   for common scenarios with decision trees and best practices.
 - **[CONFIGURATION.md](CONFIGURATION.md)** — Deep dive into providers, agents,
   MCP servers, themes, and plugins.
+- **[Project Trust](docs/project-trust.md)** — First-run consent, saved exact-path
+  grants, explicit launch overrides, and local revocation.
+- **[SQLite ActionTrace](docs/action-trace.md)** — Bounded runtime action evidence,
+  on-demand memory hydration, legacy-backend behavior, and validation results.
+- **[Explicit memory selection](docs/memory-explicit-selection.md)** — Historical source
+  hydration, per-ID availability, and current-session replacement notices.
+- **[Project Skills](docs/skills.md)** — Trust, three-skill FIFO activation, and
+  reusable Python/Bash/PowerShell/JavaScript project scripts, with preferred Linux
+  atomic publication and a portable recoverable create/update backend.
 - **[PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)** — Build plugins with
   EventBus subscriptions and hooks.
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — How to build, test, and contribute.

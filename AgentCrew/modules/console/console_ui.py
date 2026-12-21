@@ -22,6 +22,7 @@ from rich.text import Text
 from AgentCrew.modules.chat.agent_evaluation import parse_agent_evaluation
 from AgentCrew.modules.events import AppEvents, EventBus
 from AgentCrew.modules.llm.token_usage import TokenUsage
+from AgentCrew.modules.runtime import InteractiveAsyncRuntime
 
 from .constants import (
     PROMPT_CHAR,
@@ -42,7 +43,13 @@ class ConsoleUI:
     A console-based UI for the interactive chat that receives EventBus updates.
     """
 
-    def __init__(self, message_handler: MessageHandler, swap_enter: bool = False):
+    def __init__(
+        self,
+        message_handler: MessageHandler,
+        swap_enter: bool = False,
+        *,
+        runtime: InteractiveAsyncRuntime,
+    ):
         """
         Initialize the ConsoleUI.
 
@@ -59,6 +66,9 @@ class ConsoleUI:
         from .ui_effects import UIEffects
 
         self.message_handler = message_handler
+        self.runtime = runtime
+        self._turn_lock = asyncio.Lock()
+        self._closing = threading.Event()
         self.bus = EventBus.get_instance()
         self._subscriptions: list[Any] = []
         self._stream_cancel_pending = False
@@ -80,6 +90,43 @@ class ConsoleUI:
         self._token_usage = TokenUsage()
         self._total_cost = 0
 
+    def run_exclusive(self, operation):
+        """Serialize top-level session mutations, not nested evolution callbacks."""
+        if self._closing.is_set():
+            raise RuntimeError("Console is shutting down")
+
+        async def execute():
+            async with self._turn_lock:
+                return await operation()
+
+        return self.runtime.run(execute())
+
+    async def _process_turn(self, user_input: str):
+        animate = not user_input.startswith("/") or user_input.startswith(
+            ("/file ", "/consolidate ", "/agent ", "/model ", "/learn", "/retry")
+        )
+        timer = self.ui_effects.begin_turn() if animate else None
+        try:
+            if animate:
+                self.start_loading_animation()
+            should_exit, was_cleared = await self.message_handler.process_user_input(
+                user_input
+            )
+            if should_exit or was_cleared or not self.message_handler.agent.history:
+                return should_exit, True, None, TokenUsage()
+            response, usage = await self.message_handler.get_assistant_response()
+            return False, False, response, usage
+        finally:
+            if timer is not None:
+                self.ui_effects.finish_turn(timer)
+                self.stop_loading_animation()
+
+    def load_conversation(self, conversation_id: str):
+        """Load history and select its agent on the session's runtime."""
+        return self.run_exclusive(
+            lambda: self.message_handler.load_conversation_async(conversation_id)
+        )
+
     def _set_voice_processing_state(self, is_processing: bool):
         voice_service = self.message_handler.voice_service
         if voice_service and hasattr(voice_service, "audio_handler"):
@@ -96,21 +143,17 @@ class ConsoleUI:
 
     def _process_voice_activation(self, transcript: str):
         assistant_response = None
+        turn_delegated_cost = 0.0
 
         try:
             self._stream_cancel_pending = False
             self.input_handler.is_message_processing = True
-            should_exit, was_cleared = asyncio.run(
-                self.message_handler.process_user_input(transcript)
+            should_exit, was_cleared, assistant_response, token_usage = (
+                self.run_exclusive(lambda: self._process_turn(transcript))
             )
-
-            if should_exit or was_cleared or not self.message_handler.agent.history:
+            if should_exit or was_cleared:
                 return
-
-            assistant_response, token_usage = asyncio.run(
-                self.message_handler.get_assistant_response()
-            )
-            self._token_usage = self._token_usage.merge(token_usage)
+            turn_delegated_cost = self._merge_turn_usage(token_usage)
         except Exception as e:
             self.message_handler.bus.emit_sync(
                 AppEvents.ERROR, message=f"Voice activation failed: {e!s}"
@@ -120,7 +163,7 @@ class ConsoleUI:
             self._clear_pending_input_queue()
             self._set_voice_processing_state(False)
 
-        self._calculate_token_usage(self._token_usage)
+        self._calculate_token_usage(self._token_usage, turn_delegated_cost)
 
         if assistant_response:
             self.display_token_usage(
@@ -474,20 +517,24 @@ class ConsoleUI:
             default="accept",
         )
         if choice == "accept":
-            asyncio.run(self.message_handler.submit_pending_evolution_review("accept"))
+            self.runtime.run(
+                self.message_handler.submit_pending_evolution_review("accept")
+            )
         elif choice == "edit":
             edited = self.input_handler.get_prompt_input(
                 f"Edit approved summary {self.input_handler.prompt_submit_hint}:",
                 default=data.get("user_editable_summary", ""),
             )
             action = "edit" if edited.strip() else "decline"
-            asyncio.run(
+            self.runtime.run(
                 self.message_handler.submit_pending_evolution_review(
                     action, edited.strip()
                 )
             )
         else:
-            asyncio.run(self.message_handler.submit_pending_evolution_review("decline"))
+            self.runtime.run(
+                self.message_handler.submit_pending_evolution_review("decline")
+            )
         self.input_handler._start_input_thread()
 
     def _on_evolution_questions(self, **data):
@@ -505,7 +552,7 @@ class ConsoleUI:
             if ans.strip():
                 answers[key] = ans.strip()
         # If user skipped all questions, pass empty dict
-        if questions_id:
+        if questions_id is not None:
             self.message_handler.resolve_evolution_questions(questions_id, answers)
         self.input_handler._start_input_thread()
 
@@ -808,13 +855,22 @@ class ConsoleUI:
         """Display token usage and cost information."""
         self.display_handlers.display_token_usage(token_usage, total_cost, session_cost)
 
-    def _calculate_token_usage(self, token_usage: TokenUsage):
+    def _merge_turn_usage(self, token_usage: TokenUsage) -> float:
+        """Merge one turn and return only that turn's delegated cost."""
+        delegated_cost = token_usage.delegated_cost
+        self._token_usage = self._token_usage.merge(token_usage)
+        return delegated_cost
+
+    def _calculate_token_usage(
+        self, token_usage: TokenUsage, delegated_cost: float = 0.0
+    ):
         """Calculate token usage and update session cost."""
         self._total_cost = self.message_handler.agent.calculate_usage_cost(
             token_usage.input_tokens,
             token_usage.output_tokens,
             token_usage.cached_tokens,
         )
+        self._total_cost += delegated_cost
         self.session_cost += self._total_cost
 
     def _set_terminal_title(self) -> None:
@@ -1087,22 +1143,11 @@ class ConsoleUI:
                             )
                         continue
 
-                    # Start loading animation while waiting for response
-                    if not user_input.startswith("/") or user_input.startswith(
-                        (
-                            "/file ",
-                            "/consolidate ",
-                            "/agent ",
-                            "/model ",
-                            "/learn",
-                            "/retry",
-                        )
-                    ):
-                        self.start_loading_animation()
-
                     # Process user input and commands
-                    should_exit, was_cleared = asyncio.run(
-                        self.message_handler.process_user_input(user_input)
+                    should_exit, was_cleared, assistant_response, token_usage = (
+                        self.run_exclusive(
+                            lambda text=user_input: self._process_turn(text)
+                        )
                     )
 
                     if should_exit:
@@ -1112,24 +1157,17 @@ class ConsoleUI:
                     if was_cleared:
                         continue
 
-                    # Skip to next iteration if no messages to process
-                    if not self.message_handler.agent.history:
-                        continue
-
-                    # Get assistant response
-                    assistant_response, token_usage = asyncio.run(
-                        self.message_handler.get_assistant_response()
-                    )
-
                     self._is_resizing = False
-                    self._token_usage = self._token_usage.merge(token_usage)
+                    turn_delegated_cost = self._merge_turn_usage(token_usage)
 
                     # Ensure loading animation is stopped
                     self.stop_loading_animation()
 
                     if assistant_response:
                         # Calculate and display token usage
-                        self._calculate_token_usage(self._token_usage)
+                        self._calculate_token_usage(
+                            self._token_usage, turn_delegated_cost
+                        )
                         self.display_token_usage(
                             self._token_usage,
                             self._total_cost,
@@ -1139,6 +1177,8 @@ class ConsoleUI:
                     self._handle_keyboard_interrupt()
                     continue  # Continue the loop instead of breaking
         finally:
+            self._closing.set()
+            self.message_handler.request_stop_stream()
             # Clean up input thread when exiting
             self.input_handler.stop()
             self.ui_effects.cleanup()

@@ -55,9 +55,7 @@ ENV PYTHONUNBUFFERED=1 \
   AGENTCREW_PERSISTENCE_DIR="/home/agentcrew/.AgentCrew/persistents" \
   AGENTCREW_CONFIG_PATH="/home/agentcrew/.AgentCrew/config.json" \
   AGENTCREW_DOCKER="true" \
-  AGENTCREW_DISABLE_GUI="true" \
-  # Chromium headless configuration
-  CHROME_BIN=/usr/bin/chromium
+  AGENTCREW_DISABLE_GUI="true"
 
 # Install system dependencies needed for runtime
 RUN apt-get update && apt-get install -y \
@@ -69,19 +67,6 @@ RUN apt-get update && apt-get install -y \
   xz-utils \
   libglib2.0-0 \
   libgl1 \
-  # Chromium for headless browser automation
-  chromium \
-  # Minimal dependencies for headless Chrome
-  libnss3 \
-  libatk-bridge2.0-0 \
-  libdrm2 \
-  libxkbcommon0 \
-  libxcomposite1 \
-  libxdamage1 \
-  libxrandr2 \
-  libgbm1 \
-  libxss1 \
-  libasound2 \
   && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir uv
@@ -94,7 +79,7 @@ RUN cd /opt \
   && rm node-${node_version}-linux-x64.tar.xz
 ENV PATH=/opt/node-${node_version}-linux-x64/bin:${PATH}
 
-RUN mkdir -p /root/.AgentCrew/{logs,memorydb,persistents,chrome_user_data}
+RUN mkdir -p /root/.AgentCrew/{logs,memorydb,persistents}
 
 # Create non-root user
 RUN groupadd -r agentcrew && useradd -r -g agentcrew -m -d /home/agentcrew agentcrew
@@ -107,7 +92,7 @@ COPY --from=builder /root/.cache/tree-sitter-language-pack /home/agentcrew/.cach
 
 COPY --from=builder /root/.cache/tree-sitter-language-pack /root/.cache/tree-sitter-language-pack
 
-# Create AgentCrew config directory and Chrome user data directory
+# Create AgentCrew config directory
 RUN mkdir -p /home/agentcrew/.AgentCrew/ && \
   chown -R agentcrew:agentcrew /home/agentcrew/.AgentCrew && \
   chown -R agentcrew:agentcrew /home/agentcrew/.cache

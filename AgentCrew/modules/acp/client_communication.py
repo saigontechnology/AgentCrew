@@ -21,21 +21,22 @@ class ClientCommunication:
         self._conn = value
 
     async def send_agent_message(self, session_id: str, text: str):
-        from acp import update_agent_message_text
+        from acp.schema import AgentMessageChunk, TextContentBlock
 
         if self._conn is not None:
-            await self._conn.session_update(session_id, update_agent_message_text(text))
+            await self._conn.session_update(
+                session_id, AgentMessageChunk(content=TextContentBlock(text=text))
+            )
 
     async def send_thought_chunk(self, session_id: str, text: str):
-        from acp import text_block
-        from acp.schema import AgentThoughtChunk
+        from acp.schema import AgentThoughtChunk, TextContentBlock
 
         if self._conn is not None and text.strip():
             await self._conn.session_update(
                 session_id,
                 AgentThoughtChunk(
                     session_update="agent_thought_chunk",
-                    content=text_block(text),
+                    content=TextContentBlock(text=text),
                 ),
             )
 
@@ -91,14 +92,14 @@ class ClientCommunication:
             )
 
     async def send_tool_started(self, session_id: str, tool_use: dict[str, Any]):
-        from acp import start_tool_call
+        from acp.schema import ToolCallStart
 
         if self._conn is not None:
             await self._conn.session_update(
                 session_id,
-                start_tool_call(
-                    tool_use["id"],
-                    self.tool_title(tool_use),
+                ToolCallStart(
+                    tool_call_id=tool_use["id"],
+                    title=self.tool_title(tool_use),
                     kind=classify_tool_kind(tool_use.get("name", "")),
                     status="in_progress",
                     raw_input=tool_use.get("input", {}),
@@ -112,8 +113,11 @@ class ClientCommunication:
         tool_result: Any,
         is_error: bool,
     ):
-        from acp import text_block, tool_content
-        from acp.schema import ToolCallProgress
+        from acp.schema import (
+            ContentToolCallContent,
+            TextContentBlock,
+            ToolCallProgress,
+        )
 
         if self._conn is not None:
             await self._conn.session_update(
@@ -122,7 +126,11 @@ class ClientCommunication:
                     tool_call_id=tool_use["id"],
                     session_update="tool_call_update",
                     status="failed" if is_error else "completed",
-                    content=[tool_content(text_block(str(tool_result)))],
+                    content=[
+                        ContentToolCallContent(
+                            content=TextContentBlock(text=str(tool_result))
+                        )
+                    ],
                     raw_output=tool_result,
                 ),
             )

@@ -29,8 +29,19 @@ from loguru import logger
 
 from AgentCrew.modules.agents import LocalAgent
 from AgentCrew.modules.agents.base import MessageType
+from AgentCrew.modules.agents.delegation_usage import (
+    bind_delegated_usage,
+    drain_delegated_usage,
+    reset_delegated_usage,
+)
+from AgentCrew.modules.agents.tool_loop_guard import (
+    ToolLoopError,
+    ToolLoopGuard,
+    ToolLoopRound,
+)
 from AgentCrew.modules.llm.token_usage import TokenUsage
 
+from .adapters import convert_agent_response_to_a2a_message
 from .exceptions import TaskCanceledException
 from .session_store import AgentCrewSessionStore, _owner_key
 
@@ -107,10 +118,28 @@ class AgentCrewA2AExecutor(AgentExecutor):
         cancel_event = await self._get_cancel_event(task_id)
         cancel_event.clear()
         from AgentCrew.modules.agents.tool_result_summary import bind_inference_scope
+        from AgentCrew.modules.memory.base_service import (
+            bind_memory_session,
+            reset_memory_session,
+        )
 
         scope_token = bind_inference_scope(f"a2a:{owner}:{context_id}")
+        memory_token = bind_memory_session(context_id)
+        task_established = context.current_task is not None
 
         try:
+            if not task_established:
+                initial_task = Task(
+                    id=task_id,
+                    context_id=context_id,
+                    status=TaskStatus(
+                        state=TaskState.TASK_STATE_SUBMITTED,
+                        timestamp=self._now_timestamp(),
+                    ),
+                )
+                await event_queue.enqueue_event(initial_task)
+                task_established = True
+
             history, pending = await asyncio.gather(
                 self.session_store.get_history(context_id, owner),
                 self.session_store.get_pending_tools(
@@ -119,6 +148,9 @@ class AgentCrewA2AExecutor(AgentExecutor):
             )
 
             if pending:
+                from AgentCrew.modules.memory.resources import seed_resource_data
+
+                seed_resource_data(pending.get("resources", ()))
                 await self._resume_from_input_required(
                     context, event_queue, task_id, context_id, history, pending
                 )
@@ -130,17 +162,6 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 user_message = await self._process_attachments(user_message)
                 history.append(user_message)
                 await self.session_store.append_history(context_id, user_message, owner)
-
-            # Enqueue initial Task (required by v1 streaming spec)
-            initial_task = Task(
-                id=task_id,
-                context_id=context_id,
-                status=TaskStatus(
-                    state=TaskState.TASK_STATE_SUBMITTED,
-                    timestamp=self._now_timestamp(),
-                ),
-            )
-            await event_queue.enqueue_event(initial_task)
 
             # Create answer artifact state — passed through recursion
             answer_state = AnswerArtifactState(artifact_id=f"answer_{task_id}")
@@ -154,7 +175,15 @@ class AgentCrewA2AExecutor(AgentExecutor):
             logger.info(f"Task {task_id} asyncio task cancelled externally")
             raise
         except Exception as e:
-            logger.exception(f"Task {task_id} failed: {e}")
+            if not task_established:
+                raise
+            if isinstance(e, ToolLoopError):
+                logger.error("Task {} failed: {}", task_id, e)
+                await self.session_store.clear_pending_tools(
+                    task_id, _owner_key(context.call_context), self._agent_namespace
+                )
+            else:
+                logger.exception(f"Task {task_id} failed: {e}")
             if not cancel_event.is_set():
                 await event_queue.enqueue_event(
                     TaskStatusUpdateEvent(
@@ -163,6 +192,11 @@ class AgentCrewA2AExecutor(AgentExecutor):
                         status=TaskStatus(
                             state=TaskState.TASK_STATE_FAILED,
                             timestamp=self._now_timestamp(),
+                            message=(
+                                convert_agent_response_to_a2a_message(str(e))
+                                if isinstance(e, ToolLoopError)
+                                else None
+                            ),
                         ),
                     )
                 )
@@ -171,6 +205,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 reset_inference_scope,
             )
 
+            reset_memory_session(memory_token)
             reset_inference_scope(scope_token)
             await self._cleanup_cancel(task_id)
 
@@ -288,15 +323,20 @@ class AgentCrewA2AExecutor(AgentExecutor):
         context_id: str,
         history: list[dict[str, Any]],
         answer_state: AnswerArtifactState,
-    ) -> None:
+        tool_loop_guard: ToolLoopGuard | None = None,
+        token_usage: TokenUsage | None = None,
+    ) -> tuple[str, TokenUsage] | None:
+        tool_loop_guard = tool_loop_guard or ToolLoopGuard()
         agent = self.agent
         artifacts: list[Any] = []
-        token_usage = TokenUsage()
+        if token_usage is None:
+            token_usage = TokenUsage()
         retried_count = [0]
         cancel_event = await self._get_cancel_event(task_id)
+        delegation_binding = bind_delegated_usage()
 
         try:
-            await self._process_task(
+            return await self._process_task(
                 context,
                 event_queue,
                 task_id,
@@ -307,6 +347,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 token_usage,
                 retried_count,
                 answer_state,
+                tool_loop_guard,
             )
         except TaskCanceledException:
             logger.info(f"Task {task_id} canceled during processing")
@@ -314,7 +355,13 @@ class AgentCrewA2AExecutor(AgentExecutor):
             logger.info(f"Task {task_id} asyncio task cancelled externally")
             raise
         except Exception as e:
-            logger.exception(f"Task {task_id} failed: {e}")
+            if isinstance(e, ToolLoopError):
+                logger.error("Task {} failed: {}", task_id, e)
+                await self.session_store.clear_pending_tools(
+                    task_id, _owner_key(context.call_context), self._agent_namespace
+                )
+            else:
+                logger.exception(f"Task {task_id} failed: {e}")
             if not cancel_event.is_set():
                 await event_queue.enqueue_event(
                     TaskStatusUpdateEvent(
@@ -323,9 +370,16 @@ class AgentCrewA2AExecutor(AgentExecutor):
                         status=TaskStatus(
                             state=TaskState.TASK_STATE_FAILED,
                             timestamp=self._now_timestamp(),
+                            message=(
+                                convert_agent_response_to_a2a_message(str(e))
+                                if isinstance(e, ToolLoopError)
+                                else None
+                            ),
                         ),
                     )
                 )
+        finally:
+            reset_delegated_usage(delegation_binding)
 
     async def _process_task(
         self,
@@ -339,7 +393,9 @@ class AgentCrewA2AExecutor(AgentExecutor):
         token_usage: TokenUsage,
         retried_count: list[int],
         answer_state: AnswerArtifactState,
+        tool_loop_guard: ToolLoopGuard | None = None,
     ) -> tuple[str, TokenUsage]:
+        tool_loop_guard = tool_loop_guard or ToolLoopGuard()
         cancel_event = await self._get_cancel_event(task_id)
         owner = _owner_key(context.call_context)
         current_response = ""
@@ -358,6 +414,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
         # Per-turn chunk accumulator: token chunks are buffered and flushed
         # every 100ms as one batch event, so the SDK task-store persistence
         # runs once per batch instead of once per token.
+        tools_enabled = tool_loop_guard.start_request()
         buffer = _TurnChunkBuffer(event_queue, task_id, context_id, answer_state)
         flush_task = asyncio.create_task(buffer.flush_loop())
         working_emitted = False
@@ -383,8 +440,13 @@ class AgentCrewA2AExecutor(AgentExecutor):
                 else:
                     raise
 
-        stream = agent.process_messages(history, callback=process_result)
+        stream = None
         try:
+            stream = agent.process_messages(
+                tool_loop_guard.request_history(history),
+                callback=process_result,
+                tools_enabled=tools_enabled,
+            )
             async for (
                 response_message,
                 chunk_text,
@@ -457,54 +519,71 @@ class AgentCrewA2AExecutor(AgentExecutor):
             await buffer.flush()
             await stop_flush_task()
 
+            tool_loop_guard.acknowledge_response()
+            tool_loop_guard.validate_response(current_response, tool_uses)
             thinking_data = (
                 (thinking_content, thinking_signature) if thinking_content else None
             )
 
             if tool_uses:
-                from .adapters import convert_agent_response_to_a2a_artifact
+                tool_uses, tool_round = tool_loop_guard.check_round(
+                    tool_uses
+                ).omit_blocked_calls(tool_uses)
+                if not tool_round.discard_assistant:
+                    from .adapters import convert_agent_response_to_a2a_artifact
 
-                tool_artifact_id = f"tool_{task_id}"
-                if answer_state.turn > 0:
-                    tool_artifact_id = f"tool_{task_id}_turn_{answer_state.turn}"
-                tool_artifact = convert_agent_response_to_a2a_artifact(
-                    "",
-                    artifact_id=tool_artifact_id,
-                    tool_uses=tool_uses,
-                )
-                if tool_artifact:
-                    await event_queue.enqueue_event(
-                        TaskArtifactUpdateEvent(
-                            task_id=task_id,
-                            context_id=context_id,
-                            artifact=tool_artifact,
+                    tool_artifact_id = f"tool_{task_id}"
+                    if answer_state.turn > 0:
+                        tool_artifact_id = f"tool_{task_id}_turn_{answer_state.turn}"
+                    tool_artifact = convert_agent_response_to_a2a_artifact(
+                        "",
+                        artifact_id=tool_artifact_id,
+                        tool_uses=tool_uses,
+                    )
+                    if tool_artifact and tool_uses:
+                        await event_queue.enqueue_event(
+                            TaskArtifactUpdateEvent(
+                                task_id=task_id,
+                                context_id=context_id,
+                                artifact=tool_artifact,
+                            )
                         )
+
+                    assistant_message = stream.format_assistant_message(
+                        current_response,
+                        thinking=thinking_data,
+                        tool_uses=[
+                            t
+                            for index, t in enumerate(tool_uses)
+                            if t.get("name", "") != "transfer"
+                            or tool_round.errors[index]
+                        ],
                     )
+                    if assistant_message:
+                        await self.session_store.append_history(
+                            context_id, assistant_message, owner
+                        )
+                        history.append(assistant_message)
 
-                assistant_message = stream.format_assistant_message(
-                    current_response,
-                    thinking=thinking_data,
-                    tool_uses=[t for t in tool_uses if t.get("name", "") != "transfer"],
-                )
-                if assistant_message:
-                    await self.session_store.append_history(
-                        context_id, assistant_message, owner
-                    )
-                    history.append(assistant_message)
+                    try:
+                        result = await self._execute_tool_calls(
+                            agent,
+                            task_id,
+                            context_id,
+                            tool_uses,
+                            history,
+                            event_queue,
+                            owner,
+                            tool_round,
+                        )
+                    finally:
+                        token_usage = drain_delegated_usage(token_usage)
 
-                result = await self._execute_tool_calls(
-                    agent,
-                    task_id,
-                    context_id,
-                    tool_uses,
-                    history,
-                    event_queue,
-                    owner,
-                )
-
-                if result == ToolCallResult.INPUT_REQUIRED:
-                    return "", token_usage
-
+                    if result == ToolCallResult.INPUT_REQUIRED:
+                        await self._persist_delegated_rollup(
+                            task_id, owner, token_usage
+                        )
+                        return "", token_usage
                 # Recurse with a fresh state for the next turn so each LLM/tool
                 # round streams into its own per-turn artifact
                 next_turn = answer_state.turn + 1
@@ -512,6 +591,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                     artifact_id=f"answer_{task_id}_turn_{next_turn}",
                     turn=next_turn,
                 )
+                token_usage = drain_delegated_usage(token_usage)
                 return await self._process_task(
                     context,
                     event_queue,
@@ -523,9 +603,11 @@ class AgentCrewA2AExecutor(AgentExecutor):
                     token_usage,
                     retried_count,
                     next_answer_state,
+                    tool_loop_guard,
                 )
 
             # Finalize — mark last chunk
+            token_usage = drain_delegated_usage(token_usage)
             await self._finalize_task(
                 context,
                 event_queue,
@@ -547,7 +629,8 @@ class AgentCrewA2AExecutor(AgentExecutor):
             from openai import APIError
 
             if (
-                isinstance(e, APIError)
+                tool_loop_guard.tools_enabled
+                and isinstance(e, APIError)
                 and (
                     hasattr(e, "code")
                     and e.code
@@ -571,6 +654,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
                     # starts with a clean buffer and no overlapping timers.
                     await buffer.flush()
                     await stop_flush_task()
+                    token_usage = drain_delegated_usage(token_usage)
                     return await self._process_task(
                         context,
                         event_queue,
@@ -582,10 +666,13 @@ class AgentCrewA2AExecutor(AgentExecutor):
                         token_usage,
                         retried_count,
                         answer_state,
+                        tool_loop_guard,
                     )
             raise
         finally:
             await stop_flush_task(suppress_errors=True)
+            if stream is not None:
+                await stream.aclose()
 
     async def _execute_tool_calls(
         self,
@@ -596,6 +683,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
         history: list[dict[str, Any]],
         event_queue: EventQueue,
         owner: str,
+        tool_round: ToolLoopRound | None = None,
     ) -> str:
         """Execute tool calls - compatibility wrapper for tests."""
         tool_executor = self._get_tool_executor()
@@ -608,6 +696,7 @@ class AgentCrewA2AExecutor(AgentExecutor):
             event_queue,
             owner,
             self._get_cancel_event,
+            tool_round,
         )
 
     async def _execute_single_tool(
@@ -706,7 +795,44 @@ class AgentCrewA2AExecutor(AgentExecutor):
             owner,
         )
 
+    async def _persist_delegated_rollup(
+        self, task_id: str, owner: str, token_usage: TokenUsage
+    ) -> None:
+        """Rewrite the current pending record with only the delegated rollup."""
+        pending = await self.session_store.get_pending_tools(
+            task_id, owner, self._agent_namespace
+        )
+        if not pending:
+            return
+        await self.session_store.save_pending_tools(
+            task_id,
+            pending["ask_tool_use"],
+            pending.get("remaining_tools") or [],
+            owner,
+            self._agent_namespace,
+            resources=pending.get("resources") or (),
+            delegated_tokens=token_usage.delegated_tokens,
+            delegated_cost=token_usage.delegated_cost,
+        )
+
     async def _resume_from_input_required(
+        self,
+        context: RequestContext,
+        event_queue: EventQueue,
+        task_id: str,
+        context_id: str,
+        history: list[dict[str, Any]],
+        pending: dict,
+    ) -> None:
+        delegation_binding = bind_delegated_usage()
+        try:
+            await self._resume_input_required_bound(
+                context, event_queue, task_id, context_id, history, pending
+            )
+        finally:
+            reset_delegated_usage(delegation_binding)
+
+    async def _resume_input_required_bound(
         self,
         context: RequestContext,
         event_queue: EventQueue,
@@ -720,6 +846,10 @@ class AgentCrewA2AExecutor(AgentExecutor):
 
         ask_tool_use = pending["ask_tool_use"]
         remaining_tools = pending["remaining_tools"]
+        seeded = TokenUsage(
+            delegated_tokens=int(pending.get("delegated_tokens") or 0),
+            delegated_cost=float(pending.get("delegated_cost") or 0.0),
+        )
 
         tool_result_msg = self.agent.format_message(
             MessageType.ToolResult,
@@ -731,31 +861,39 @@ class AgentCrewA2AExecutor(AgentExecutor):
 
         answer_state = self._build_answer_state(context, task_id)
 
+        tool_loop_guard = ToolLoopGuard()
         if remaining_tools:
-            for remaining_tool in remaining_tools:
-                result = await self._execute_single_tool(
+            try:
+                result = await self._execute_tool_calls(
                     self.agent,
                     task_id,
                     context_id,
-                    remaining_tool,
+                    remaining_tools,
                     history,
                     event_queue,
                     owner,
+                    tool_loop_guard.check_round(remaining_tools),
                 )
-                if result == ToolCallResult.INPUT_REQUIRED:
-                    return
+            finally:
+                seeded = drain_delegated_usage(seeded)
+            if result == ToolCallResult.INPUT_REQUIRED:
+                await self._persist_delegated_rollup(task_id, owner, seeded)
+                return
 
-        await self.session_store.clear_pending_tools(
-            task_id, owner, self._agent_namespace
-        )
-        await self._run_agent_loop(
+        result = await self._run_agent_loop(
             context,
             event_queue,
             task_id,
             context_id,
             history,
             answer_state,
+            tool_loop_guard,
+            token_usage=seeded,
         )
+        if result and result[0].strip():
+            await self.session_store.clear_pending_tools(
+                task_id, owner, self._agent_namespace
+            )
 
     async def _finalize_task(
         self,
@@ -774,10 +912,13 @@ class AgentCrewA2AExecutor(AgentExecutor):
         owner = _owner_key(context.call_context)
         if token_usage is None:
             token_usage = TokenUsage()
-        session_cost = agent.calculate_usage_cost(
-            token_usage.input_tokens,
-            token_usage.output_tokens,
-            token_usage.cached_tokens,
+        session_cost = (
+            agent.calculate_usage_cost(
+                token_usage.input_tokens,
+                token_usage.output_tokens,
+                token_usage.cached_tokens,
+            )
+            + token_usage.delegated_cost
         )
 
         if current_response.strip():

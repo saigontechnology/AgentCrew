@@ -2,13 +2,22 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from . import provenance
 from .base_service import BaseMemoryService
-from .memory_worker import MemoryWorker
+from .memory_worker import ChromaMemoryPersistence, MemoryWorker
+from .types import (
+    CandidateSource,
+    ConfidenceBand,
+    MatchReason,
+    MemoryQuery,
+    MemorySearchHit,
+    MemorySearchResult,
+)
 
 if TYPE_CHECKING:
     from chromadb import Collection
@@ -28,37 +37,14 @@ class ChromaMemoryService(BaseMemoryService):
         llm_service: BaseLLMService | None = None,
     ):
         self.db_path = os.getenv("MEMORYDB_PATH", MEMORY_DB_PATH)
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        os.makedirs(self.db_path, exist_ok=True)
 
         self.llm_service = llm_service
-        if self.llm_service:
-            if self.llm_service.provider_name == "google":
-                self.llm_service.model = "gemini-2.5-flash-lite"
-            elif self.llm_service.provider_name == "claude":
-                self.llm_service.model = "claude-3-5-haiku-latest"
-            elif self.llm_service.provider_name == "openai":
-                self.llm_service.model = "gpt-5.4-mini"
-            elif self.llm_service.provider_name == "deepinfra":
-                self.llm_service.model = "google/gemma-4-31B-it"
-            elif self.llm_service.provider_name == "fireworks":
-                self.llm_service.model = "accounts/fireworks/models/gemma-4-31b-it"
-            elif self.llm_service.provider_name == "github_copilot":
-                self.llm_service.model = "claude-haiku-4.5"
-            elif (
-                self.llm_service.provider_name == "copilot_response"
-                or self.llm_service.provider_name == "openai_codex"
-            ):
-                self.llm_service.model = "gpt-6-luna"
-            elif self.llm_service.provider_name == "together":
-                self.llm_service.model = "Qwen/Qwen3.5-9B"
-            elif self.llm_service.provider_name == "opencode_go":
-                self.llm_service.model = "deepseek-v4-flash"
-            elif self.llm_service.provider_name == "commandcode":
-                self.llm_service.model = "deepseek/deepseek-v4-flash"
-
         self._collection = None
         self.collection_name = collection_name
-        self._worker: MemoryWorker = MemoryWorker(llm_service=self.llm_service)
+        self._worker: MemoryWorker = MemoryWorker(
+            llm_service=self.llm_service, persistence=ChromaMemoryPersistence()
+        )
         self._worker.start()
 
     def ensure_initialized(self) -> None:
@@ -128,15 +114,19 @@ class ChromaMemoryService(BaseMemoryService):
     ) -> list[str]:
         self._initialize_collection()
 
+        from .resources import snapshot_resources
+
         operation_id = str(uuid.uuid4())
         operation_data = {
             "type": "store_conversation",
+            "resources": snapshot_resources(),
             "operation_id": operation_id,
             "user_message": user_message,
             "assistant_messages": assistant_messages,
             "agent_name": agent_name,
-            "session_id": session_id or self.session_id,
+            "session_id": self.session_id if session_id is None else session_id,
             "timestamp": datetime.now(UTC).isoformat(),
+            "cwd": os.getcwd(),
         }
 
         if self._worker.queue_store(operation_data):
@@ -144,20 +134,27 @@ class ChromaMemoryService(BaseMemoryService):
         return []
 
     def clear_conversation_context(self):
-        self._worker.current_conversation_context = {}
+        self._worker.clear_context()
         self._worker.context_embedding = []
 
     def load_conversation_context(self, session_id: str, agent_name: str = "None"):
         collection = self._initialize_collection()
         latest_memory = collection.get(
-            where={
-                "session_id": session_id,
-            },
+            where={"$and": [{"session_id": session_id}, {"agent": agent_name}]}
         )
-        if latest_memory["documents"]:
-            self._worker.current_conversation_context[session_id] = latest_memory[
-                "documents"
-            ][-1]
+        active = [
+            document
+            for document, metadata in zip(
+                latest_memory["documents"], latest_memory["metadatas"]
+            )
+            if provenance.is_active(metadata or {})
+        ]
+        if len(active) > 1:
+            raise provenance.MemoryFamilyError("Multiple active session contexts")
+        if active:
+            self._worker.current_conversation_context[(agent_name, session_id)] = (
+                active[0]
+            )
 
     def list_memory_headers(
         self,
@@ -189,7 +186,7 @@ class ChromaMemoryService(BaseMemoryService):
         headers = []
         if list_memory and list_memory["metadatas"]:
             for metadata in list_memory["metadatas"]:
-                if metadata.get("header", None):
+                if provenance.is_active(metadata) and metadata.get("header", None):
                     timestamp = float(metadata.get("date", 0))  # type: ignore
                     headers.append(
                         f"{metadata.get('header')} ({datetime.fromtimestamp(timestamp, tz=UTC).strftime('%Y-%m-%d %H:%M')})"
@@ -218,14 +215,20 @@ class ChromaMemoryService(BaseMemoryService):
         if to_date:
             and_conditions.append({"date": {"$lte": to_date}})
 
-        results = collection.query(
-            query_texts=[keywords],
-            n_results=10,
-            where={"$and": and_conditions}
+        where = (
+            {"$and": and_conditions}
             if len(and_conditions) >= 2
             else and_conditions[0]
             if and_conditions
-            else None,
+            else None
+        )
+        budget = provenance.chroma_query_budget(collection, where, 10)
+        if not budget:
+            return "No relevant memories found."
+        results = collection.query(
+            query_texts=[keywords],
+            n_results=budget,
+            where=where,
         )
 
         if not results["documents"] or not results["documents"][0]:
@@ -235,6 +238,8 @@ class ChromaMemoryService(BaseMemoryService):
         for i, (id, doc, metadata) in enumerate(
             zip(results["ids"][0], results["documents"][0], results["metadatas"][0])  # type:ignore
         ):
+            if not provenance.is_active(metadata or {}):
+                continue
             conversation_chunks.append(
                 {
                     "id": id,
@@ -273,29 +278,212 @@ class ChromaMemoryService(BaseMemoryService):
         memories = "\n\n".join(output)
         return memories
 
-    def cleanup_old_memories(self, months: int = 1) -> int:
+    def search_structured(self, query: MemoryQuery) -> MemorySearchResult:
+        """Structured Chroma search with server-side scope and bounded results."""
         collection = self._initialize_collection()
-        cutoff_date = datetime.now(UTC) - timedelta(days=30 * months)
 
-        all_memories = collection.get()
+        and_conditions: list[dict[str, Any]] = []
+        if self.session_id.strip():
+            and_conditions.append({"session_id": {"$ne": self.session_id}})
+        if query.agent_name.strip():
+            and_conditions.append({"agent": query.agent_name})
+        if query.from_date is not None:
+            and_conditions.append(
+                {
+                    "date": {
+                        "$gte": int(
+                            datetime.combine(query.from_date, time.min).timestamp()
+                        )
+                    }
+                }
+            )
+        if query.to_date is not None:
+            and_conditions.append(
+                {
+                    "date": {
+                        "$lte": int(
+                            datetime.combine(query.to_date, time.min).timestamp()
+                        )
+                        + 86_399
+                    }
+                }
+            )
+        where = (
+            {"$and": and_conditions}
+            if len(and_conditions) >= 2
+            else and_conditions[0]
+            if and_conditions
+            else None
+        )
 
-        ids_to_remove = []
-        if all_memories["metadatas"]:
-            for i, metadata in enumerate(all_memories["metadatas"]):
-                timestamp_str = str(
-                    metadata.get("timestamp", datetime.now(UTC).isoformat())
+        if query.memory_ids:
+            requested = list(dict.fromkeys(query.memory_ids))
+            fetched = collection.get(
+                ids=requested,
+                where=where,
+                include=["documents", "metadatas"],
+            )
+            documents = dict(zip(fetched["ids"], fetched["documents"]))
+            metadatas = dict(zip(fetched["ids"], fetched["metadatas"]))
+            hits = [
+                self._structured_hit(
+                    memory_id,
+                    documents[memory_id],
+                    metadatas.get(memory_id) or {},
+                    None,
                 )
-                try:
-                    timestamp_dt = datetime.fromisoformat(timestamp_str)
-                    if timestamp_dt < cutoff_date:
-                        ids_to_remove.append(all_memories["ids"][i])
-                except ValueError:
-                    ids_to_remove.append(all_memories["ids"][i])
+                for memory_id in requested
+                if memory_id in documents
+                and provenance.is_active(metadatas.get(memory_id) or {})
+            ]
+            return MemorySearchResult(tuple(hits[: query.limit]))
 
-        if ids_to_remove:
-            collection.delete(ids=ids_to_remove)
+        desired_active_results = max(10, min(query.limit, 20))
+        budget = provenance.chroma_query_budget(
+            collection, where, desired_active_results
+        )
+        if not budget:
+            return MemorySearchResult(())
+        results = collection.query(
+            query_texts=[query.query],
+            n_results=budget,
+            where=where,
+        )
+        hits = []
+        for memory_id, document, metadata, distance in zip(
+            results["ids"][0],
+            results["documents"][0],
+            results["metadatas"][0],
+            results["distances"][0],
+        ):
+            if (
+                not provenance.is_active(metadata or {})
+                or distance is None
+                or distance > self.relevant_threshold
+            ):
+                continue
+            hits.append(
+                self._structured_hit(memory_id, document, metadata or {}, distance)
+            )
+        hits = hits[:desired_active_results]
+        kind_hints = {kind.lower() for kind in query.kinds}
+        if kind_hints:
+            hits.sort(key=lambda hit: hit.kind.lower() not in kind_hints)
+        return MemorySearchResult(tuple(hits[: query.limit]))
 
-        return len(ids_to_remove)
+    def _structured_hit(
+        self,
+        memory_id: str,
+        document: str,
+        metadata: dict[str, Any],
+        distance: float | None,
+    ) -> MemorySearchHit:
+        kind = str(metadata.get("type") or "memory")
+        timestamp = metadata.get("date")
+        try:
+            date_text = (
+                datetime.fromtimestamp(timestamp, tz=UTC).date().isoformat()
+                if isinstance(timestamp, (int, float))
+                else str(timestamp or "unknown")
+            )
+        except Exception:
+            date_text = "unknown"
+        if distance is None:
+            reasons = (
+                MatchReason(CandidateSource.MEMORY_ID, 0, "exact memory id lookup"),
+            )
+            confidence = ConfidenceBand.HIGH
+            score = 1.0
+        else:
+            reasons = (
+                MatchReason(
+                    CandidateSource.SEMANTIC,
+                    0,
+                    f"vector similarity {1 - distance:.2f}",
+                    distance,
+                ),
+            )
+            confidence = (
+                ConfidenceBand.HIGH
+                if distance <= self.relevant_threshold * 0.5
+                else ConfidenceBand.MEDIUM
+                if distance <= self.relevant_threshold * 0.8
+                else ConfidenceBand.LOW
+            )
+            score = 1.0 - distance
+        header = metadata.get("header")
+        return MemorySearchHit(
+            memory_id=str(memory_id),
+            unit_id=kind,
+            date=date_text,
+            cwd=None,
+            kind=kind,
+            headline=str(header)[:180] if header else None,
+            excerpt=(document or "")[:360],
+            reasons=reasons,
+            confidence=confidence,
+            score=score,
+        )
+
+    def get_memory_documents(
+        self,
+        memory_ids: list[str],
+        agent_name: str = "None",
+    ) -> dict[str, str]:
+        """Return full documents for known memory IDs, scoped to one agent."""
+        collection = self._initialize_collection()
+        requested = [
+            str(memory_id)
+            for memory_id in dict.fromkeys(memory_ids)
+            if str(memory_id).strip()
+        ]
+        if not requested:
+            return {}
+        fetched = collection.get(
+            ids=requested,
+            where={"agent": agent_name} if agent_name.strip() else None,
+            include=["documents"],
+        )
+        return {
+            str(memory_id): document
+            for memory_id, document in zip(fetched["ids"], fetched["documents"])
+        }
+
+    def _selection_agents(
+        self, conversation_id: str | None = None
+    ) -> dict[str, list[str]]:
+        records = self._initialize_collection().get(
+            where={"session_id": conversation_id}
+            if conversation_id is not None
+            else None,
+            include=["metadatas"],
+            limit=provenance.MAX_MEMORY_FAMILY_SCAN_RECORDS + 1,
+        )
+        if len(records["ids"]) > provenance.MAX_MEMORY_FAMILY_SCAN_RECORDS or len(
+            records["ids"]
+        ) != len(records["metadatas"]):
+            raise provenance.MemoryFamilyError(
+                "Memory lifecycle selection limit or shape invalid"
+            )
+        selected = {}
+        for key, metadata in zip(records["ids"], records["metadatas"]):
+            agent = (metadata or {}).get("agent")
+            if not isinstance(agent, str) or not agent.strip():
+                raise provenance.MemoryFamilyError("Missing lifecycle agent scope")
+            selected.setdefault(agent, []).append(key)
+        return selected
+
+    def cleanup_old_memories(self, months: int = 1) -> int:
+        try:
+            selected = self._selection_agents()
+            cutoff = (datetime.now(UTC) - timedelta(days=30 * months)).timestamp()
+            removed = self._worker._persistence.delete_families(selected, cutoff=cutoff)
+            if removed:
+                self.clear_conversation_context()
+            return removed
+        except provenance.MemoryFamilyError:
+            logger.warning("Retention skipped unsafe memory lifecycle selection")
+            return 0
 
     def get_agent_memory_corpus(
         self,
@@ -327,7 +515,7 @@ class ChromaMemoryService(BaseMemoryService):
         corpus: list[dict[str, Any]] = []
         for item_id, document, metadata in zip(ids, documents, metadatas):
             metadata = metadata or {}
-            if metadata.get("evolved_at"):
+            if not provenance.is_active(metadata) or metadata.get("evolved_at"):
                 continue
             sort_key = metadata.get("date") or metadata.get("timestamp") or ""
             corpus.append(
@@ -366,10 +554,15 @@ class ChromaMemoryService(BaseMemoryService):
             include=["documents", "metadatas", "embeddings"],
         )
 
+        index = self._worker._persistence.family_snapshot(agent_name)
         for i, mid in enumerate(existing["ids"]):
             if existing["metadatas"]:
                 meta = dict(existing["metadatas"][i] or {})
-                if meta.get("agent") != agent_name:
+                if meta.get("agent") != agent_name or not provenance.is_active(meta):
+                    continue
+                try:
+                    index.require_roots([mid])
+                except provenance.MemoryFamilyError:
                     continue
                 meta["evolved_at"] = timestamp
                 collection.update(
@@ -420,13 +613,16 @@ class ChromaMemoryService(BaseMemoryService):
 
             ids_to_remove = results["ids"][0]
 
-            if ids_to_remove:
-                collection.delete(ids=ids_to_remove)
+            removed = self._worker._persistence.delete_families(
+                {agent_name: ids_to_remove}
+            )
+            if removed:
+                self.clear_conversation_context()
 
             return {
                 "success": True,
-                "message": f"Successfully removed {len(ids_to_remove)} memory chunks related to '{topic}'",
-                "count": len(ids_to_remove),
+                "message": f"Successfully removed {removed} memory chunks related to '{topic}'",
+                "count": removed,
             }
 
         except Exception as e:
@@ -437,53 +633,40 @@ class ChromaMemoryService(BaseMemoryService):
             }
 
     def forget_ids(self, ids: list[str], agent_name: str = "None") -> dict[str, Any]:
-        collection = self._initialize_collection()
-        collection.delete(ids=ids, where={"agent": agent_name})
-
-        return {
-            "success": True,
-            "message": f"Successfully removed {len(ids)} memory chunks from {agent_name}",
-            "count": len(ids),
-        }
+        self._initialize_collection()
+        try:
+            removed = self._worker._persistence.delete_families({agent_name: ids})
+            if removed:
+                self.clear_conversation_context()
+            return {
+                "success": True,
+                "message": f"Successfully removed {removed} memory chunks",
+                "count": removed,
+            }
+        except provenance.MemoryFamilyError:
+            return {
+                "success": False,
+                "message": "Unsafe memory family deletion refused",
+                "count": 0,
+            }
 
     def delete_by_conversation_id(self, conversation_id: str) -> dict[str, Any]:
         try:
-            collection = self._initialize_collection()
-
-            results = collection.get(
-                where={"session_id": conversation_id},
-                include=["metadatas"],
+            removed = self._worker._persistence.delete_families(
+                self._selection_agents(conversation_id)
             )
-
-            if not results["ids"]:
-                return {
-                    "success": True,
-                    "message": f"No memories found for conversation {conversation_id}",
-                    "count": 0,
-                }
-
-            ids_to_remove = results["ids"]
-            collection.delete(ids=ids_to_remove)
-
-            if conversation_id in self._worker.current_conversation_context:
-                del self._worker.current_conversation_context[conversation_id]
-
-            logger.info(
-                f"Deleted {len(ids_to_remove)} memories for conversation {conversation_id}"
-            )
-
+            if removed:
+                self.clear_conversation_context()
             return {
                 "success": True,
-                "message": f"Successfully removed {len(ids_to_remove)} memories for conversation {conversation_id}",
-                "count": len(ids_to_remove),
+                "message": f"Successfully removed {removed} memories for conversation",
+                "count": removed,
             }
-        except Exception as e:
-            logger.error(
-                f"Error deleting memories for conversation {conversation_id}: {e}"
-            )
+        except Exception:
+            logger.warning("Memory conversation family deletion failed")
             return {
                 "success": False,
-                "message": f"Error deleting memories: {e!s}",
+                "message": "Memory family deletion failed",
                 "count": 0,
             }
 

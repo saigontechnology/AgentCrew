@@ -1,24 +1,31 @@
+"""Queue-backed memory store worker with backend-neutral record building.
+
+The builder owns extraction (MEM-501); a persistence backend owns storage;
+this worker owns queue/thread lifecycle and the bounded consolidation flow.
+"""
+
 from __future__ import annotations
 
 import asyncio
 import queue
 from datetime import UTC, datetime
 from threading import Event, Thread
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import xmltodict
 from loguru import logger
 
-from AgentCrew.modules.prompts.constants import (
-    CONSOLIDATION_PROMPT,
-    FIRST_TURN_INSTRUCTIONS,
-    MERGE_INSTRUCTIONS,
-    PRE_ANALYZE_PROMPT,
+from AgentCrew.modules.prompts.constants import CONSOLIDATION_PROMPT
+
+from . import provenance
+from .memory_record_builder import (
+    BuiltMemoryRecord,
+    MemoryRecordBuilder,
+    build_consolidation_query,
+    parse_xml_block,
 )
 
 if TYPE_CHECKING:
-    from typing import Any
-
     from chromadb import Collection, EmbeddingFunction
 
     from AgentCrew.modules.llm.base import BaseLLMService
@@ -27,53 +34,300 @@ DEFAULT_QUEUE_TIMEOUT = 5.0
 MAX_QUEUE_SIZE = 1000
 WORKER_THREAD_NAME = "ChromaMemoryWorker"
 CONSOLIDATION_EVERY_N = 5
+CONSOLIDATION_CANDIDATE_LIMIT = 5
+
+
+class ChromaMemoryPersistence:
+    """Chroma storage adapter: embeddings, metadata and vector candidates."""
+
+    def __init__(self):
+        self._collection: Collection | None = None
+        self._embedding_function: EmbeddingFunction | None = None
+        self._relevant_threashold: float = 1
+        self.context_embedding: list = []
+
+    def set_collection(self, collection: Collection):
+        self._collection = collection
+
+    def set_embedding_fn(self, embedding_fn: EmbeddingFunction):
+        self._embedding_function = embedding_fn
+
+    def set_relevant_threshold(self, relevant_threashold: float):
+        self._relevant_threashold = relevant_threashold
+
+    def readiness_error(self) -> str | None:
+        if self._collection is None:
+            return "Memory worker: collection not set"
+        if self._embedding_function is None:
+            return "Cannot find embedding_function"
+        return None
+
+    def _metadata(
+        self, operation_data: dict[str, Any], built: BuiltMemoryRecord
+    ) -> dict[str, Any]:
+        metadata = {
+            "date": built.timestamp,
+            "session_id": operation_data["session_id"],
+            "agent": operation_data["agent_name"],
+            "type": "conversation",
+        }
+        if built.header:
+            metadata["header"] = built.header
+        cwd = operation_data.get("cwd")
+        if cwd:
+            metadata["cwd"] = cwd
+        return metadata
+
+    def family_snapshot(self, agent_name: str) -> provenance.FamilyIndex:
+        fetched = self._collection.get(
+            where={"agent": agent_name},
+            include=["metadatas"],
+            limit=provenance.MAX_MEMORY_FAMILY_SCAN_RECORDS + 1,
+        )
+        if len(fetched["ids"]) != len(fetched["metadatas"]):
+            raise provenance.MemoryFamilyError("Incomplete family snapshot")
+        rows = []
+        for key, metadata in zip(fetched["ids"], fetched["metadatas"]):
+            metadata = metadata or {}
+            rows.append(
+                provenance.FamilyRecord(
+                    key,
+                    metadata.get("agent"),
+                    metadata.get("session_id"),
+                    metadata,
+                    provenance.timestamp(
+                        metadata.get(
+                            "updated_at",
+                            metadata.get("date", metadata.get("timestamp")),
+                        )
+                    ),
+                )
+            )
+        return provenance.FamilyIndex(rows, agent_name)
+
+    def persist(self, operation_data: dict[str, Any], built: BuiltMemoryRecord) -> str:
+        agent, session = operation_data["agent_name"], operation_data["session_id"]
+        fetched = self._collection.get(
+            where={"$and": [{"agent": agent}, {"session_id": session}]},
+            include=["metadatas"],
+            limit=provenance.MAX_MEMORY_FAMILY_SCAN_RECORDS + 1,
+        )
+        if len(fetched["ids"]) > provenance.MAX_MEMORY_FAMILY_SCAN_RECORDS or len(
+            fetched["ids"]
+        ) != len(fetched["metadatas"]):
+            raise provenance.MemoryFamilyError(
+                "Persistence identity scan limit or shape invalid"
+            )
+        records = [
+            provenance.FamilyRecord(
+                key,
+                (meta or {}).get("agent"),
+                (meta or {}).get("session_id"),
+                meta or {},
+            )
+            for key, meta in zip(fetched["ids"], fetched["metadatas"])
+        ]
+        native = f"{session}_{agent}"
+        memory_id = provenance.choose_identity(
+            native, operation_data["operation_id"], agent, session, records
+        )
+        collision = self._collection.get(ids=[memory_id], include=["metadatas"])
+        if collision["ids"]:
+            meta = collision["metadatas"][0] or {}
+            if (
+                meta.get("agent") != agent
+                or meta.get("session_id") != session
+                or not provenance.is_active(meta)
+            ):
+                raise provenance.MemoryFamilyError("Persistence identity collision")
+        existing = next((row for row in records if row.id == memory_id), None)
+        metadata = provenance.merge_metadata(
+            existing.metadata if existing else {}, self._metadata(operation_data, built)
+        )
+        metadata.update(status="active", updated_at=built.timestamp)
+        conversation_embedding = self._embedding_function([built.document])
+        self._collection.upsert(
+            ids=[memory_id],
+            documents=[built.document],
+            embeddings=conversation_embedding,
+            metadatas=[metadata],
+        )
+        self.context_embedding.append(conversation_embedding)
+        if len(self.context_embedding) > 5:
+            self.context_embedding.pop(0)
+        return memory_id
+
+    def delete_families(
+        self, seeds: dict[str, list[str]], cutoff: float | None = None
+    ) -> int:
+        resolved = set()
+        for agent, ids in seeds.items():
+            if cutoff is None and (
+                not ids
+                or not self._collection.get(
+                    ids=list(dict.fromkeys(ids)),
+                    where={"agent": agent},
+                    include=["metadatas"],
+                )["ids"]
+            ):
+                continue
+            try:
+                index = self.family_snapshot(agent)
+                found = (
+                    index.expired(cutoff) if cutoff is not None else index.resolve(ids)
+                )
+            except provenance.MemoryFamilyError:
+                if cutoff is None:
+                    raise
+                logger.warning("Retention skipped invalid or oversized agent snapshot")
+                continue
+            resolved.update(found)
+            if len(resolved) > provenance.MAX_MEMORY_FAMILY_MEMBERS:
+                raise provenance.MemoryFamilyError("Memory deletion set limit exceeded")
+        if resolved:
+            self._collection.delete(ids=sorted(resolved))
+        return len(resolved)
+
+    def consolidation_candidates(
+        self,
+        operation_data: dict[str, Any],
+        built: BuiltMemoryRecord,
+        memory_id: str,
+    ) -> list[dict[str, Any]]:
+        current_session_id = operation_data["session_id"]
+        agent_name = operation_data["agent_name"]
+        where_filter: dict[str, Any] = {
+            "$and": [
+                {"agent": agent_name},
+                {"session_id": {"$ne": current_session_id}},
+            ]
+        }
+        search_query = build_consolidation_query(built.memory_data) or built.document
+        budget = provenance.chroma_query_budget(
+            self._collection, where_filter, CONSOLIDATION_CANDIDATE_LIMIT
+        )
+        if not budget:
+            return []
+        results = self._collection.query(
+            query_texts=[search_query],
+            n_results=budget,
+            where=where_filter,
+        )
+        if not results["ids"] or not results["ids"][0]:
+            return []
+        candidates = []
+        index = self.family_snapshot(agent_name)
+        for i in range(len(results["ids"][0])):
+            dist = results["distances"][0][i] if results["distances"] else 99
+            if dist <= self._relevant_threashold:
+                metadata = results["metadatas"][0][i] or {}
+                if (
+                    not provenance.is_active(metadata)
+                    or results["ids"][0][i] == memory_id
+                ):
+                    continue
+                try:
+                    index.require_roots([results["ids"][0][i]])
+                except provenance.MemoryFamilyError:
+                    continue
+                candidates.append(
+                    {
+                        "id": results["ids"][0][i],
+                        "document": results["documents"][0][i],
+                        "header": metadata.get("header"),
+                    }
+                )
+        return candidates[:CONSOLIDATION_CANDIDATE_LIMIT]
+
+    def apply_consolidation(
+        self,
+        operation_data: dict[str, Any],
+        built: BuiltMemoryRecord,
+        memory_id: str,
+        merged_document: str | None,
+        ids_to_supersede: list[str],
+    ):
+        if not ids_to_supersede:
+            return
+        index = self.family_snapshot(operation_data["agent_name"])
+        metadata = provenance.consolidation_metadata(index, memory_id, ids_to_supersede)
+        metadata.update(status="active", updated_at=datetime.now(UTC).timestamp())
+        if merged_document is None:
+            self._collection.update(ids=[memory_id], metadatas=[metadata])
+        else:
+            embedding = self._embedding_function([merged_document])
+            self._collection.upsert(
+                ids=[memory_id],
+                documents=[merged_document],
+                embeddings=embedding,
+                metadatas=[metadata],
+            )
+        for source in ids_to_supersede:
+            self._collection.update(
+                ids=[source],
+                metadatas=[
+                    {
+                        **index.records[source].metadata,
+                        "status": "superseded",
+                        "superseded_by": memory_id,
+                    }
+                ],
+            )
 
 
 class MemoryWorker:
     def __init__(
         self,
-        embedding_fn: EmbeddingFunction | None = None,
         llm_service: BaseLLMService | None = None,
-        relevant_threashold: float = 1,
+        persistence: Any | None = None,
+        thread_name: str = WORKER_THREAD_NAME,
     ):
-        self._embedding_function = embedding_fn
         self.llm_service = llm_service
-        self._collection: Collection | None = None
-        self._relevant_threashold = relevant_threashold
+        self._persistence = persistence
+        self._builder = MemoryRecordBuilder(llm_service)
+        self._thread_name = thread_name
 
-        self.context_embedding: list = []
-        self.current_conversation_context: dict[str, Any] = {}
-        self._store_count_by_session: dict[str, int] = {}
+        self.current_conversation_context: dict[tuple[str, str], Any] = {}
+        self._store_count_by_session: dict[tuple[str, str], int] = {}
 
         self._conversation_queue: queue.Queue = queue.Queue(maxsize=MAX_QUEUE_SIZE)
         self._memory_thread: Thread | None = None
         self._memory_stop_event = Event()
 
-    def set_collection(self, collection: Collection):
-        self._collection = collection
+    def clear_context(
+        self, agent_name: str | None = None, session_id: str | None = None
+    ) -> None:
+        """Invalidate extraction state and counters within the requested scope."""
+        for state in (self.current_conversation_context, self._store_count_by_session):
+            for key in list(state):
+                if (agent_name is None or key[0] == agent_name) and (
+                    session_id is None or key[1] == session_id
+                ):
+                    state.pop(key, None)
 
-    def set_relevant_threshold(self, relevant_threashold: float):
-        self._relevant_threashold = relevant_threashold
+    @property
+    def context_embedding(self) -> list:
+        return getattr(self._persistence, "context_embedding", [])
+
+    @context_embedding.setter
+    def context_embedding(self, value: list) -> None:
+        if hasattr(self._persistence, "context_embedding"):
+            self._persistence.context_embedding = value
+
+    def set_collection(self, collection: Collection):
+        self._persistence.set_collection(collection)
 
     def set_embedding_fn(self, embedding_fn: EmbeddingFunction):
-        self._embedding_function = embedding_fn
+        self._persistence.set_embedding_fn(embedding_fn)
 
-    def _parse_xml_block(self, text: str, tag_name: str) -> dict[str, Any] | None:
-        open_tag = f"<{tag_name}>"
-        close_tag = f"</{tag_name}>"
-        if open_tag not in text or close_tag not in text:
-            return None
-        start = text.index(open_tag)
-        end = text.index(close_tag) + len(close_tag)
-        xml_block = text[start:end]
-        xml_block = xml_block.replace("&", "&amp;")
-        return xmltodict.parse(xml_block)
+    def set_relevant_threshold(self, relevant_threashold: float):
+        self._persistence.set_relevant_threshold(relevant_threashold)
 
     def start(self):
         if self._memory_thread is None or not self._memory_thread.is_alive():
             self._memory_stop_event.clear()
             self._memory_thread = Thread(
-                target=self._worker_loop, name=WORKER_THREAD_NAME, daemon=True
+                target=self._worker_loop, name=self._thread_name, daemon=True
             )
             self._memory_thread.start()
 
@@ -91,7 +345,10 @@ class MemoryWorker:
 
     def queue_store(self, operation_data: dict) -> bool:
         try:
-            self._conversation_queue.put(operation_data, timeout=1.0)
+            if "action_trace" in operation_data:
+                self._conversation_queue.put_nowait(operation_data)
+            else:
+                self._conversation_queue.put(operation_data, timeout=1.0)
             logger.debug(
                 f"Queued conversation storage: {operation_data.get('operation_id', '')}"
             )
@@ -110,323 +367,146 @@ class MemoryWorker:
         }
 
     def _worker_loop(self):
-        loop = asyncio.new_event_loop()
-        while not self._memory_stop_event.is_set():
-            try:
-                operation_data = self._conversation_queue.get(
-                    timeout=DEFAULT_QUEUE_TIMEOUT
-                )
+        """Finalize worker-owned tasks and async generators before loop teardown."""
+        with asyncio.Runner() as runner:
+            while True:
+                try:
+                    operation_data = self._conversation_queue.get(
+                        timeout=DEFAULT_QUEUE_TIMEOUT
+                    )
 
-                if operation_data.get("type") == "shutdown":
-                    break
+                    if operation_data.get("type") == "shutdown":
+                        break
 
-                loop.run_until_complete(
-                    self._store_conversation_internal(operation_data)
-                )
-                self._conversation_queue.task_done()
+                    runner.run(self._store_conversation_internal(operation_data))
+                    self._conversation_queue.task_done()
 
-            except queue.Empty:
-                continue
-            except Exception as e:
-                logger.error(f"Memory worker error: {e}")
-        loop.close()
+                except queue.Empty:
+                    if self._memory_stop_event.is_set():
+                        break
+                    continue
+                except Exception as e:
+                    logger.error(f"Memory worker error: {e}")
 
     async def _store_conversation_internal(self, operation_data: dict[str, Any]):
+        receipt = operation_data.get("storage_receipt")
+        if receipt is not None:
+            receipt["status"] = "processing"
         try:
-            collection = self._collection
-            if collection is None:
-                logger.error("Memory worker: collection not set")
+            if self._persistence is None:
+                if receipt is not None:
+                    receipt["status"] = "failed"
+                logger.error("Memory worker: persistence backend not set")
+                return
+            readiness = self._persistence.readiness_error()
+            if readiness:
+                if receipt is not None:
+                    receipt["status"] = "failed"
+                logger.error(readiness)
                 return
 
-            if self._embedding_function is None:
-                logger.error("Cannot find embedding_function")
+            context_key = (operation_data["agent_name"], operation_data["session_id"])
+            built = await self._builder.build(
+                operation_data,
+                self.current_conversation_context.get(context_key, ""),
+            )
+            if built is None:
+                if receipt is not None:
+                    receipt["status"] = "skipped"
                 return
-
-            # ── memory.store.before hook ────────────────────────────────
-            from AgentCrew.modules.events.hooks import (
-                HookPoints,
-                HookRegistry,
-            )
-
-            _hooks = HookRegistry.get_instance()
-            _before_ctx = await _hooks.run_before(
-                HookPoints.MEMORY_STORE,
-                operation_data=operation_data,
-            )
-            if _before_ctx is None:
-                logger.info(
-                    "memory.store cancelled by before hook: %s",
-                    operation_data.get("operation_id", ""),
+            memory_id = self._persistence.persist(operation_data, built)
+            if not isinstance(memory_id, str) or not memory_id.strip():
+                raise provenance.MemoryFamilyError(
+                    "Persistence returned no canonical identity"
                 )
-                return
-            operation_data = _before_ctx["operation_data"]
-            # ─────────────────────────────────────────────────────────────
-
-            user_message = operation_data["user_message"]
-            assistant_messages = operation_data.get("assistant_messages") or []
-            assistant_messages = [
-                message.strip()
-                for message in assistant_messages
-                if isinstance(message, str) and message.strip()
-            ]
-            assistant_response_for_memory = "\n\n".join(
-                f"[Assistant message {index}]\n{message}"
-                for index, message in enumerate(assistant_messages, start=1)
-            )
-            agent_name = operation_data["agent_name"]
-            session_id = operation_data["session_id"]
-
-            memory_data = None
-            retried = 0
-            if self.llm_service:
-                while retried < 3:
-                    analyzed_text = None
-                    try:
-                        if self.current_conversation_context.get(session_id, ""):
-                            analyzed_prompt = PRE_ANALYZE_PROMPT.replace(
-                                "{context_instructions}",
-                                MERGE_INSTRUCTIONS,
-                            ).replace(
-                                "{conversation_context}",
-                                f"""<PREVIOUS_CONVERSATION_CONTEXT>
-        {self.current_conversation_context[session_id]}
-        </PREVIOUS_CONVERSATION_CONTEXT>""",
-                            )
-                        else:
-                            analyzed_prompt = PRE_ANALYZE_PROMPT.replace(
-                                "{context_instructions}",
-                                FIRST_TURN_INSTRUCTIONS,
-                            ).replace("{conversation_context}", "")
-                        analyzed_prompt = (
-                            analyzed_prompt.replace(
-                                "{current_date}",
-                                datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
-                            )
-                            .replace("{user_message}", user_message)
-                            .replace(
-                                "{assistant_response}", assistant_response_for_memory
-                            )
-                        )
-                        analyzed_text = await self.llm_service.process_message(
-                            analyzed_prompt
-                        )
-                        if (
-                            "<MEMORY>" not in analyzed_text
-                            or "</MEMORY>" not in analyzed_text
-                        ):
-                            raise ValueError(
-                                "LLM response missing <MEMORY>...</MEMORY> block"
-                            )
-                        memory_data = self._parse_xml_block(analyzed_text, "MEMORY")
-                        if memory_data is None:
-                            raise ValueError("Failed to parse <MEMORY> XML block")
-                        logger.debug(f"Memory data: {memory_data}")
-                        break
-                    except Exception as e:
-                        analyzed_preview = None
-                        if isinstance(analyzed_text, str):
-                            analyzed_preview = analyzed_text[:500]
-                        logger.warning(
-                            f"Error processing conversation with LLM on retry {retried + 1}/3: {e!s} | analyzed_preview={analyzed_preview}",
-                        )
-                        retried += 1
-                        continue
-
-            if memory_data is None:
-                memory_data = {
-                    "MEMORY": {
-                        "DATE": datetime.now(UTC).strftime("%Y-%m-%d"),
-                        "CONVERSATION_NOTES": {
-                            "NOTE": [user_message, assistant_response_for_memory]
-                        },
-                    }
-                }
-
-            # ── memory.store.after hook ─────────────────────────────────
-            # Run immediately after final memory_data creation (LLM or
-            # fallback) and BEFORE deriving any state from it so that
-            # after-hook mutations affect all derived values: header,
-            # serialized document, embedding, cache, and metadata.
-            _after_envelope: dict[str, Any] = {
-                "memory_data": memory_data,
-            }
-            _modified = await _hooks.run_after(
-                HookPoints.MEMORY_STORE,
-                result=_after_envelope,
-                operation_data=operation_data,
-            )
-            if isinstance(_modified, dict) and isinstance(
-                _modified.get("memory_data"), dict
-            ):
-                memory_data = _modified["memory_data"]
-            # ─────────────────────────────────────────────────────────────
-
-            timestamp = datetime.now(UTC).timestamp()
-
-            memory_header = memory_data["MEMORY"].get("HEAD", None)
-            conversation_document = xmltodict.unparse(
-                memory_data, pretty=True, full_document=False
-            )
-            self.current_conversation_context[session_id] = conversation_document
-
-            conversation_embedding = self._embedding_function([conversation_document])
-            self.context_embedding.append(conversation_embedding)
-            if len(self.context_embedding) > 5:
-                self.context_embedding.pop(0)
-
-            metadata = {
-                "date": timestamp,
-                "session_id": session_id,
-                "agent": agent_name,
-                "type": "conversation",
-            }
-            if memory_header:
-                metadata["header"] = memory_header
-
-            collection.upsert(
-                ids=[f"{session_id}_{agent_name}"],
-                documents=[conversation_document],
-                embeddings=conversation_embedding,
-                metadatas=[metadata],
-            )
+            if receipt is not None:
+                receipt["status"] = "stored"
+                receipt["memory_id"] = memory_id
+            self.current_conversation_context[context_key] = built.document
 
             logger.debug(f"Stored conversation: {operation_data['operation_id']}")
 
-            if session_id not in self._store_count_by_session:
-                self._store_count_by_session[session_id] = 0
-            count = self._store_count_by_session[session_id]
+            count = self._store_count_by_session.get(context_key, 0)
             if count % CONSOLIDATION_EVERY_N == 0:
                 await self._consolidate_related_memories(
-                    current_document=conversation_document,
-                    current_id=f"{session_id}_{agent_name}",
-                    current_metadata=metadata,
-                    agent_name=agent_name,
-                    collection=collection,
+                    operation_data, built, memory_id
                 )
-            self._store_count_by_session[session_id] += 1
+            self._store_count_by_session[context_key] = count + 1
 
         except Exception as e:
+            if receipt is not None:
+                receipt["status"] = "failed"
             logger.error(
-                f"Failed to store conversation {operation_data['operation_id']}: {e}"
+                f"Failed to store conversation {operation_data.get('operation_id')}: {e}"
             )
 
     async def _consolidate_related_memories(
         self,
-        current_document: str,
-        current_id: str,
-        current_metadata: dict[str, Any],
-        agent_name: str,
-        collection: Collection,
+        operation_data: dict[str, Any],
+        built: BuiltMemoryRecord,
+        memory_id: str,
     ):
         try:
-            current_session_id = current_metadata.get("session_id", "")
-            where_filter: dict[str, Any] = {
-                "$and": [
-                    {"agent": agent_name},
-                    {"session_id": {"$ne": current_session_id}},
-                ]
-            }
-
-            search_query = current_document
-            try:
-                mem_dict = xmltodict.parse(current_document)
-                mem = mem_dict.get("MEMORY", {})
-                query_parts = []
-                if mem.get("HEAD"):
-                    query_parts.append(mem["HEAD"])
-                flow = mem.get("FLOW", {})
-                if isinstance(flow, dict):
-                    for flow_field in ("INTENT", "EXPLORATION", "OUTCOME"):
-                        if flow.get(flow_field):
-                            query_parts.append(flow[flow_field])
-                elif isinstance(flow, str) and flow:
-                    query_parts.append(flow)
-                context = mem.get("CONTEXT")
-                if context and not query_parts:
-                    query_parts.append(context)
-                entities = mem.get("ENTITIES", {}) or {}
-                entity_list = entities.get("ENTITY", [])
-                if isinstance(entity_list, dict):
-                    entity_list = [entity_list]
-                for entity in entity_list:
-                    if isinstance(entity, dict) and entity.get("NAME"):
-                        query_parts.append(entity["NAME"])
-                if query_parts:
-                    search_query = " ".join(query_parts)
-            except Exception:
-                logger.debug("Failed to build search query from entities")
-
-            results = collection.query(
-                query_texts=[search_query],
-                n_results=5,
-                where=where_filter,
+            candidates = self._persistence.consolidation_candidates(
+                operation_data, built, memory_id
             )
-
-            if not results["ids"] or not results["ids"][0]:
-                return
-
-            candidates = []
-            for i in range(len(results["ids"][0])):
-                dist = results["distances"][0][i] if results["distances"] else 99
-                if dist <= self._relevant_threashold:
-                    candidates.append(
-                        {
-                            "id": results["ids"][0][i],
-                            "document": results["documents"][0][i],  # type: ignore
-                            "metadata": results["metadatas"][0][i],  # type: ignore
-                            "distance": dist,
-                        }
-                    )
-
             if not candidates:
                 return
 
-            current_headline = current_metadata.get("header", "<no headline>")
-            candidate_labels = [
-                f'"{c["metadata"].get("header", "<no headline>")}" ({c["id"]})'
-                for c in candidates
-            ]
-            logger.info(
-                f"Consolidation candidates for {agent_name}: "
-                f'current="{current_headline}" -> comparing against '
-                f"{len(candidates)} memories: [{', '.join(candidate_labels)}]"
-            )
+            logger.info("Consolidation comparing {} candidates", len(candidates))
 
-            await self._merge_with_candidates(
-                current_document,
-                current_id,
-                current_metadata,
-                candidates,
-                agent_name,
-                collection,
+            merged_document, ids_to_supersede = await self._merge_with_candidates(
+                operation_data, built, candidates, memory_id
             )
-        except Exception as e:
-            logger.warning(f"Consolidation failed (non-fatal): {e}")
+            if merged_document is not None or ids_to_supersede:
+                from .resources import enforce_resources
+
+                merged_document = enforce_resources(
+                    merged_document or built.document,
+                    (),
+                    (
+                        built.document,
+                        *(
+                            candidate["document"]
+                            for candidate in candidates
+                            if candidate["id"] in ids_to_supersede
+                        ),
+                    ),
+                )
+                self._persistence.apply_consolidation(
+                    operation_data, built, memory_id, merged_document, ids_to_supersede
+                )
+            if merged_document is not None:
+                context_key = (
+                    operation_data["agent_name"],
+                    operation_data["session_id"],
+                )
+                self.current_conversation_context[context_key] = merged_document
+        except Exception:
+            logger.warning("Consolidation failed (non-fatal)")
 
     async def _merge_with_candidates(
         self,
-        current_document: str,
-        current_id: str,
-        current_metadata: dict[str, Any],
+        operation_data: dict[str, Any],
+        built: BuiltMemoryRecord,
         candidates: list[dict[str, Any]],
-        agent_name: str,
-        collection: Collection,
-    ):
+        memory_id: str,
+    ) -> tuple[str | None, list[str]]:
         if not self.llm_service:
-            return
+            return None, []
 
         candidates_xml = "\n".join(
-            f'<EXISTING_MEMORY id="{c["id"]}">\n{c["document"]}\n</EXISTING_MEMORY>'
-            for c in candidates
+            f'<EXISTING_MEMORY id="{candidate["id"]}">\n{candidate["document"]}\n</EXISTING_MEMORY>'
+            for candidate in candidates
         )
 
         prompt = (
             CONSOLIDATION_PROMPT.replace(
                 "{current_date}", datetime.now(UTC).strftime("%Y-%m-%d")
             )
-            .replace("{current_memory}", current_document)
+            .replace("{current_memory}", built.document)
             .replace("{existing_memories}", candidates_xml)
-            .replace("{agent_name}", agent_name)
+            .replace("{agent_name}", operation_data["agent_name"])
         )
 
         result_text = None
@@ -436,113 +516,91 @@ class MemoryWorker:
                 if "<CONSOLIDATION_RESULT>" not in result_text:
                     raise ValueError("Missing <CONSOLIDATION_RESULT> block")
                 break
-            except Exception as e:
-                logger.warning(f"Consolidation LLM attempt {attempt + 1}/3 failed: {e}")
+            except Exception:
+                logger.warning("Consolidation LLM attempt {}/3 failed", attempt + 1)
                 continue
 
         if not result_text or "<CONSOLIDATION_RESULT>" not in result_text:
-            return
+            return None, []
 
-        await self._apply_consolidation(
-            result_text,
-            current_id,
-            current_metadata,
-            candidates,
-            agent_name,
-            collection,
+        return self._parse_consolidation_result(
+            result_text, candidates, operation_data["agent_name"], memory_id
         )
 
-    async def _apply_consolidation(
+    def _parse_consolidation_result(
         self,
         result_text: str,
-        current_id: str,
-        current_metadata: dict[str, Any],
         candidates: list[dict[str, Any]],
         agent_name: str,
-        collection: Collection,
-    ):
-
-        if self._embedding_function is None:
-            logger.error("Cannot find embedding_function")
-            return
-
+        memory_id: str,
+    ) -> tuple[str | None, list[str]]:
         try:
-            parsed = self._parse_xml_block(result_text, "CONSOLIDATION_RESULT")
-            if parsed is None:
-                logger.warning("Failed to parse <CONSOLIDATION_RESULT> XML block")
-                return
-
-            actions = parsed["CONSOLIDATION_RESULT"].get("ACTION", [])
-            if isinstance(actions, dict):
-                actions = [actions]
-
-            merged_memories = parsed["CONSOLIDATION_RESULT"].get("MERGED_MEMORY", [])
-            if isinstance(merged_memories, dict):
-                merged_memories = [merged_memories]
-
-            ids_to_delete = []
-            merge_count = 0
-            discard_count = 0
-            keep_count = 0
-            final_merged_doc = None
-            candidate_headers = {
-                c["id"]: c["metadata"].get("header", "<no headline>")
-                for c in candidates
-            }
-            decision_labels = []
-
-            for action in actions:
-                action_id = action.get("@id", "")
-                action_type = action.get("@type", "KEEP").upper()
-
-                if action_type == "DISCARD":
-                    ids_to_delete.append(action_id)
-                    discard_count += 1
-                    decision_labels.append(
-                        f'DISCARD "{candidate_headers.get(action_id, action_id)}"'
-                    )
-                elif action_type == "MERGE":
-                    ids_to_delete.append(action_id)
-                    merge_count += 1
-                    decision_labels.append(
-                        f'MERGE "{candidate_headers.get(action_id, action_id)}"'
-                    )
-                    for merged in merged_memories:
-                        if merged.get("@for") == action_id:
-                            final_merged_doc = xmltodict.unparse(
-                                {"MEMORY": merged["MEMORY"]},
-                                pretty=True,
-                                full_document=False,
-                            )
-                            break
-                else:
-                    keep_count += 1
-                    decision_labels.append(
-                        f'KEEP "{candidate_headers.get(action_id, action_id)}"'
-                    )
-
-            if decision_labels:
-                logger.info(f"Consolidation decisions: {', '.join(decision_labels)}")
-
-            if final_merged_doc is not None:
-                logger.info(f"Consolidated memory preview: {final_merged_doc[:300]}...")
-                merged_embedding = self._embedding_function([final_merged_doc])
-                collection.upsert(
-                    ids=[current_id],
-                    documents=[final_merged_doc],
-                    embeddings=merged_embedding,
-                    metadatas=[current_metadata],
+            parsed = parse_xml_block(result_text, "CONSOLIDATION_RESULT")
+            if not parsed or not isinstance(parsed.get("CONSOLIDATION_RESULT"), dict):
+                raise ValueError("Malformed consolidation result")
+            result = parsed["CONSOLIDATION_RESULT"]
+            if set(result) - {"ACTION", "MERGED_MEMORY"}:
+                raise ValueError("Unexpected consolidation result fields")
+            actions = result.get("ACTION") or []
+            actions = [actions] if isinstance(actions, dict) else actions
+            merged = result.get("MERGED_MEMORY") or []
+            merged = [merged] if isinstance(merged, dict) else merged
+            valid = {candidate["id"] for candidate in candidates}
+            if (
+                len(valid) != len(candidates)
+                or memory_id in valid
+                or not isinstance(actions, list)
+                or not isinstance(merged, list)
+            ):
+                raise ValueError("Invalid consolidation candidates or actions")
+            seen = set()
+            supersede = []
+            final_document = None
+            merge_ids = set()
+            documents = {}
+            for item in merged:
+                if (
+                    not isinstance(item, dict)
+                    or set(item) != {"@for", "MEMORY"}
+                    or item.get("@for") not in valid
+                    or item.get("@for") in documents
+                ):
+                    raise ValueError("Invalid merged memory identity")
+                memory = item.get("MEMORY")
+                if (
+                    not isinstance(memory, dict)
+                    or not isinstance(memory.get("HEAD"), str)
+                    or not memory["HEAD"].strip()
+                ):
+                    raise ValueError("Invalid merged memory document")
+                documents[item["@for"]] = xmltodict.unparse(
+                    {"MEMORY": memory}, pretty=True, full_document=False
                 )
-                session_id = current_metadata.get("session_id", "")
-                if session_id:
-                    self.current_conversation_context[session_id] = final_merged_doc
-
-            if ids_to_delete:
-                collection.delete(ids=ids_to_delete)
-
-            logger.info(
-                f"Consolidation for {agent_name}: "
-                f"merged {merge_count}, discarded {discard_count}, kept {keep_count}"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to apply consolidation (non-fatal): {e}")
+            for action in actions:
+                if not isinstance(action, dict):
+                    raise TypeError("Malformed consolidation action")
+                if set(action) != {"@id", "@type"}:
+                    raise ValueError("Unexpected consolidation action fields")
+                key, kind = action.get("@id"), action.get("@type")
+                if (
+                    key not in valid
+                    or key in seen
+                    or kind not in {"KEEP", "MERGE", "DISCARD"}
+                ):
+                    raise ValueError("Invalid or conflicting consolidation action")
+                seen.add(key)
+                if kind == "MERGE":
+                    if merge_ids:
+                        raise ValueError("Multiple merge actions are not supported")
+                    if key not in documents:
+                        raise ValueError("Merge action has no valid document")
+                    merge_ids.add(key)
+                    final_document = documents[key]
+                if kind != "KEEP":
+                    supersede.append(key)
+            if set(documents) != merge_ids:
+                raise ValueError("Unmatched merged memory document")
+            return final_document, supersede
+        except Exception:
+            logger.warning("Invalid consolidation result skipped without mutation")
+            return None, []

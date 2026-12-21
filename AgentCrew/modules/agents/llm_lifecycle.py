@@ -175,8 +175,8 @@ class AgentLLMLifecycle:
 
         Preserves forced selections (``/think``, CLI ``--reason-effort``) and
         agent-config reasoning; otherwise falls back to the new model's
-        ``default_reasoning``. Lenient: if the new model cannot apply the
-        level, reasoning is left disabled rather than aborting the switch.
+        ``default_reasoning``. Services may opt into strict validation when
+        a selected reasoning level is unsupported.
         """
         from AgentCrew.modules.llm.reasoning_selection import (
             ReasoningSelection,

@@ -11,6 +11,9 @@ you will have a working team of specialists that can hand off work to each other
 ## Prerequisites
 
 - A computer running macOS, Linux, or Windows (with Python 3.12 or later)
+- For standard prebuilt installation on macOS: **macOS 15 or later**, required by
+  HTML-to-Markdown 3.x and Tree-sitter language pack wheels. Source builds on older
+  macOS versions are unverified.
 - About 30 minutes
 - One of the following:
   - An **OpenCode Go subscription** (curated open-source models, no API key needed)
@@ -72,8 +75,12 @@ agentcrew chatgpt-auth
 agentcrew chat --provider openai_codex
 ```
 
-The `chatgpt-auth` command opens a browser for you to log in to your OpenAI
-account. After that, AgentCrew uses your subscription directly.
+The `chatgpt-auth` command prints a verification URL and one-time code. Open
+the URL in any browser, sign in to your ChatGPT account, and enter the code.
+Keep the command running until authorization completes (up to 15 minutes).
+AgentCrew saves credentials to `~/.codex/auth.json` and uses your subscription
+for the `openai_codex` provider. Treat this file like a password. Device-code
+login may need to be enabled in your ChatGPT workspace settings.
 
 ### Option C: GitHub Copilot subscription
 
@@ -153,7 +160,7 @@ Today is {current_date}."""
 ```
 
 > **What each agent field does:**
-> - **`name`** — used in commands like `/agent Architect` or `@Coding task`
+> - **`name`** — used in commands like `/agent Architect` or `@Coding task`. Names can contain spaces and Unicode, for example `Research Team`, `Trợ lý Việt`, or `研究 助手`.
 > - **`description`** — helps other agents decide when to hand off work
 > - **`tools`** — the capabilities this agent can use (code analysis, web
 >   search, file editing, etc.)

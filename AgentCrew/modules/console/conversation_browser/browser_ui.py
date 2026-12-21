@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -51,6 +52,7 @@ class ConversationBrowserUI:
         self._layout: Layout | None = None
         self._search_query: str = ""
         self._search_mode: bool = False
+        self._search_timer: asyncio.TimerHandle | None = None
 
     @property
     def max_list_items(self) -> int:
@@ -58,6 +60,7 @@ class ConversationBrowserUI:
 
     def set_conversations(self, conversations: list[dict[str, Any]]):
         """Set the conversations list to browse."""
+        self._cancel_pending_search()
         self._all_conversations = list(conversations)
         self.conversations = list(conversations)
         self.selected_index = 0
@@ -84,11 +87,14 @@ class ConversationBrowserUI:
         """Exit search mode."""
         self._search_mode = False
         if clear_filter:
+            self._cancel_pending_search()
             self._search_query = ""
             self.conversations = list(self._all_conversations)
             self.selected_index = 0
             self.scroll_offset = 0
             self.selected_items.clear()
+        elif self._search_timer is not None:
+            self._filter_conversations()
 
     def update_search_query(self, query: str):
         """Update search query and filter conversations."""
@@ -98,16 +104,41 @@ class ConversationBrowserUI:
     def append_search_char(self, char: str):
         """Append a character to search query."""
         self._search_query += char
-        self._filter_conversations()
+        self._schedule_search()
 
     def backspace_search(self):
         """Remove last character from search query."""
         if self._search_query:
             self._search_query = self._search_query[:-1]
+        self._schedule_search()
+
+    def _cancel_pending_search(self):
+        """Cancel any search waiting for the user to finish typing."""
+        if self._search_timer is not None:
+            self._search_timer.cancel()
+            self._search_timer = None
+
+    def _schedule_search(self):
+        """Debounce typed queries while resetting an empty query immediately."""
+        self._cancel_pending_search()
+        if not self._search_query:
+            self._filter_conversations()
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._filter_conversations()
+            return
+        self._search_timer = loop.call_later(0.3, self._apply_pending_search)
+
+    def _apply_pending_search(self):
+        """Apply the latest query and redraw after the typing pause."""
         self._filter_conversations()
+        self.render()
 
     def _filter_conversations(self):
         """Filter conversations based on search query."""
+        self._cancel_pending_search()
         self.conversations = self._search_index.filter(
             self._all_conversations,
             self._search_query,
@@ -657,6 +688,7 @@ class ConversationBrowserUI:
 
     def stop_live(self):
         """Stop live display mode."""
+        self._cancel_pending_search()
         if self._live:
             self._live.stop()
             self._live = None

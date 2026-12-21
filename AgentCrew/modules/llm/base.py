@@ -15,6 +15,14 @@ if TYPE_CHECKING:
     from typing import Any
 
 
+class LLMResponseError(RuntimeError):
+    """Provider-neutral terminal failure with bounded, non-content metadata."""
+
+    def __init__(self, message: str, *, output_truncated: bool = False):
+        super().__init__(message)
+        self.output_truncated = output_truncated
+
+
 def read_text_file(file_path):
     """Read and return the contents of a text file."""
     try:
@@ -73,6 +81,8 @@ class AsyncIterator:
 
 class BaseLLMService(ABC):
     """Base interface for LLM services."""
+
+    _service_family: str | None = None
 
     @property
     def provider_name(self) -> str:
@@ -241,8 +251,10 @@ class BaseLLMService(ABC):
         """Handle the /file command and return message content."""
 
     @abstractmethod
-    async def stream_assistant_response(self, messages: list[dict[str, Any]]) -> Any:
-        """Stream the assistant's response."""
+    async def stream_assistant_response(
+        self, messages: list[dict[str, Any]], *, tools_enabled: bool = True
+    ) -> Any:
+        """Stream a response; omit tool definitions for this request when disabled."""
 
     @abstractmethod
     def register_tool(self, tool_definition, handler_function):

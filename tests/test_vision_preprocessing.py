@@ -3,6 +3,9 @@ import pytest
 from AgentCrew.modules.llm.model_registry import ModelRegistry
 from AgentCrew.modules.llm.types import Model
 from AgentCrew.modules.utils.vision_preprocessing import (
+    BROWSER_VISUAL_GROUNDING_PROMPT,
+    BROWSER_VISUAL_OMITTED_TEXT,
+    VISION_DESCRIPTION_PROMPT,
     VisionDescriptionCache,
     VisionPreprocessingUtils,
     build_vision_cache_key,
@@ -114,3 +117,105 @@ async def test_preprocess_replaces_image_and_uses_current_llm_service_cache(tmp_
     assert "A detailed generated description." in messages[0]["content"][1]["text"]
     assert llm.describe_calls == 1
     assert llm.seen_model_ids == ["vision-model"]
+
+
+class PromptStub(StubLLM):
+    def __init__(self):
+        super().__init__()
+        self.prompts: list[object] = []
+
+    async def process_message(self, prompt, temperature=0, model_id=None):
+        self.prompts.append(prompt)
+        self.describe_calls += 1
+        self.seen_model_ids.append(model_id)
+        return "grid points"
+
+
+def _prompt_text(prompt: object) -> str:
+    if not isinstance(prompt, list):
+        return str(prompt)
+    chunks: list[str] = []
+    for message in prompt:
+        content = message.get("content", [])
+        if isinstance(content, list):
+            chunks.extend(
+                part.get("text", "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+    return "\n".join(chunks)
+
+
+def _image_part(role: str | None = None) -> dict:
+    part = {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,aGVsbG8="},
+    }
+    if role:
+        part["agentcrew_image_role"] = role
+    return part
+
+
+@pytest.mark.asyncio
+async def test_browser_visual_image_uses_grounding_prompt_and_strips_role(tmp_path):
+    llm = PromptStub()
+    cache = VisionDescriptionCache(base_path=tmp_path)
+    messages = [{"role": "tool", "content": [_image_part("browser_visual")]}]
+
+    await VisionPreprocessingUtils.preprocess_messages(messages, llm, cache)
+
+    replacement = messages[0]["content"][0]
+    assert replacement["type"] == "text"
+    assert "agentcrew_image_role" not in replacement
+    assert BROWSER_VISUAL_GROUNDING_PROMPT in _prompt_text(llm.prompts[0])
+    assert VISION_DESCRIPTION_PROMPT not in _prompt_text(llm.prompts[0])
+
+
+@pytest.mark.asyncio
+async def test_generic_image_still_uses_description_prompt(tmp_path):
+    llm = PromptStub()
+    cache = VisionDescriptionCache(base_path=tmp_path)
+    messages = [{"role": "user", "content": [_image_part()]}]
+
+    await VisionPreprocessingUtils.preprocess_messages(messages, llm, cache)
+
+    assert VISION_DESCRIPTION_PROMPT in _prompt_text(llm.prompts[0])
+    assert BROWSER_VISUAL_GROUNDING_PROMPT not in _prompt_text(llm.prompts[0])
+
+
+@pytest.mark.asyncio
+async def test_browser_visual_without_companion_is_omitted():
+    registry = ModelRegistry.get_instance()
+    registry.register_model(
+        Model(
+            id="blind-model",
+            provider="test_provider",
+            name="Blind",
+            description="No vision companion",
+            capabilities=["stream"],
+        )
+    )
+    llm = PromptStub()
+    llm.model = "blind-model"
+    messages = [{"role": "tool", "content": [_image_part("browser_visual")]}]
+
+    await VisionPreprocessingUtils.preprocess_messages(messages, llm)
+
+    assert messages[0]["content"][0]["text"] == BROWSER_VISUAL_OMITTED_TEXT
+    assert llm.prompts == []
+
+
+def test_browser_visual_purpose_changes_cache_key():
+    plain = build_vision_cache_key(
+        image_fingerprint="sha256:image",
+        provider="provider",
+        vision_model="vision-a",
+    )
+    grounded = build_vision_cache_key(
+        image_fingerprint="sha256:image",
+        provider="provider",
+        vision_model="vision-a",
+        purpose="browser_visual",
+    )
+
+    assert plain != grounded

@@ -1,14 +1,16 @@
 import asyncio
 import copy
-import logging
 import uuid
 from collections.abc import Callable
 from typing import Any
 
-from AgentCrew.modules.agents import AgentManager, run_agent_loop
-from AgentCrew.modules.events import AppEvents, EventBus
+from loguru import logger
 
-logger = logging.getLogger(__name__)
+from AgentCrew.modules.agents import AgentManager, run_agent_loop
+from AgentCrew.modules.agents.delegation_usage import record_delegated_usage
+from AgentCrew.modules.events import AppEvents, EventBus
+from AgentCrew.modules.llm.token_usage import TokenUsage
+
 DELEGATE_CLEANUP_TIMEOUT = 1.0
 DELEGATE_PROGRESS_TIMEOUT = 0.25
 
@@ -94,6 +96,23 @@ def _log_background_cleanup(task: asyncio.Task) -> None:
             logger.warning("Delegate cleanup task failed: %s", error)
 
 
+def _log_cursor_cleanup_failure(task: asyncio.Task) -> None:
+    """Observe late cleanup failures without logging SDK errors or credentials."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("Cursor delegate cancellation cleanup failed")
+
+
+async def _wait_cursor_cleanup(task: asyncio.Task, label: str) -> None:
+    """Bound a cleanup wait; the worker retains its cwd lease until it exits."""
+    task.add_done_callback(_log_cursor_cleanup_failure)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=DELEGATE_CLEANUP_TIMEOUT)
+        if not done:
+            logger.warning("Cursor delegate {} cleanup timed out", label)
+    except asyncio.CancelledError:
+        logger.warning("Cursor delegate {} cleanup wait cancelled", label)
+
+
 async def _bounded_delegate_cleanup(label: str, operation: Any) -> None:
     """Give each owned cleanup operation at most one second."""
     task = asyncio.create_task(operation)
@@ -102,14 +121,14 @@ async def _bounded_delegate_cleanup(label: str, operation: Any) -> None:
         task.add_done_callback(_log_background_cleanup)
         task.cancel()
         logger.warning(
-            "Delegate %s cleanup timed out after %s seconds",
+            "Delegate {} cleanup timed out after {} seconds",
             label,
             DELEGATE_CLEANUP_TIMEOUT,
         )
     elif task.cancelled():
-        logger.warning("Delegate %s cleanup was cancelled", label)
+        logger.warning("Delegate {} cleanup was cancelled", label)
     elif error := task.exception():
-        logger.warning("Delegate %s cleanup failed: %s", label, error)
+        logger.warning("Delegate {} cleanup failed: {}", label, error)
 
 
 class _ParentClarificationSession:
@@ -180,6 +199,8 @@ class _ParentClarificationSession:
                 "say so explicitly; do not ask the user."
             )
             message = {"role": "user", "content": [{"type": "text", "text": request}]}
+            if hasattr(self.source_agent.llm, "reasoning_effort"):
+                self.llm.reasoning_effort = self.source_agent.llm.reasoning_effort
             response = await self.llm.process_message([*self.messages, message])
             if not isinstance(response, str) or not response.strip():
                 raise ValueError("Source agent returned no clarification")
@@ -281,6 +302,52 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
         if target_agent_name == from_agent_name:
             raise ValueError("Error: Cannot delegate to yourself")
 
+        target_agent = agent_manager.agents[target_agent_name]
+        from AgentCrew.modules.agents.cursor_agent import (
+            CursorAgent,
+            _delegate_to_cursor,
+        )
+
+        if isinstance(target_agent, CursorAgent):
+            import threading
+
+            cancelled = threading.Event()
+            run_holder: dict[str, Any] = {}
+            publisher = _DelegateProgressPublisher(
+                EventBus.get_instance(),
+                uuid.uuid4().hex,
+                target_agent_name,
+                DELEGATE_PROGRESS_TIMEOUT,
+            )
+            publisher.enqueue("start", task_description)
+            worker = asyncio.create_task(
+                asyncio.to_thread(
+                    _delegate_to_cursor,
+                    from_agent_name,
+                    target_agent,
+                    task_description,
+                    context,
+                    cancelled,
+                    run_holder,
+                )
+            )
+            try:
+                result = await asyncio.shield(worker)
+                publisher.enqueue("response", result)
+                return result
+            except asyncio.CancelledError:
+                cancelled.set()
+                cancel_task = asyncio.create_task(
+                    asyncio.to_thread(CursorAgent._cancel_run, run_holder.get("run"))
+                )
+                try:
+                    await _wait_cursor_cleanup(cancel_task, "run cancel")
+                    await _wait_cursor_cleanup(worker, "worker")
+                except Exception:
+                    logger.warning("Cursor delegate cancellation cleanup failed")
+                raise
+            finally:
+                publisher.enqueue("finish", "")
         target_agent = agent_manager.get_local_agent(target_agent_name)
         if not target_agent:
             raise ValueError(
@@ -314,8 +381,20 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
         )
         fresh_llm = llm_manager.initialize_standalone_service(service_name)
         fresh_llm.model = target_agent.llm.model
+        from AgentCrew.modules.llm.reasoning_selection import (
+            apply_delegated_clone_reasoning,
+        )
+
+        delegated_reasoning = apply_delegated_clone_reasoning(
+            fresh_llm,
+            agent_manager=agent_manager,
+            target_agent=target_agent,
+            source_agent=agent_manager.current_agent,
+        )
 
         clone = None
+        summed_usage = TokenUsage()
+        recorded_rollup = False
         run_id = uuid.uuid4().hex
         publisher = _DelegateProgressPublisher(
             EventBus.get_instance(),
@@ -344,9 +423,44 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
                         try:
                             await _bounded_delegate_cleanup(label, operation())
                         except Exception:
-                            logger.exception("Delegate %s cleanup failed", label)
+                            logger.exception("Delegate {} cleanup failed", label)
             finally:
                 publisher.enqueue("finish", "")
+
+        def _capture_request_usage(usage: TokenUsage) -> None:
+            target_agent.record_conversation_usage(usage)
+            summed_usage.input_tokens += usage.input_tokens
+            summed_usage.output_tokens += usage.output_tokens
+            summed_usage.cached_tokens += usage.cached_tokens
+            summed_usage.cache_creation_tokens += usage.cache_creation_tokens
+
+        def _record_delegated_rollup() -> None:
+            nonlocal recorded_rollup
+            if recorded_rollup or clone is None:
+                return
+            recorded_rollup = True
+            delegated_tokens = (
+                summed_usage.input_tokens
+                + summed_usage.output_tokens
+                + summed_usage.cached_tokens
+                + summed_usage.cache_creation_tokens
+            )
+            if delegated_tokens == 0:
+                return
+            cost = clone.calculate_usage_cost(
+                summed_usage.input_tokens,
+                summed_usage.output_tokens,
+                summed_usage.cached_tokens,
+            )
+            record_delegated_usage(
+                TokenUsage(
+                    input_tokens=summed_usage.input_tokens,
+                    output_tokens=summed_usage.output_tokens,
+                    cached_tokens=summed_usage.cached_tokens,
+                    cache_creation_tokens=summed_usage.cache_creation_tokens,
+                ),
+                cost,
+            )
 
         try:
             clone = LocalAgent(
@@ -359,6 +473,7 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
                 excluded_tools={"delegate", "transfer"},
                 ask_responder=parent_session.answer,
             )
+            clone.reasoning_selection = delegated_reasoning
             clone.set_system_prompt(target_agent.system_prompt or "")
             if target_agent.custom_system_prompt:
                 clone.set_custom_system_prompt(target_agent.custom_system_prompt)
@@ -374,13 +489,17 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
             response, _ = await run_agent_loop(
                 agent=clone,
                 history=delegate_history,
-                request_usage_callback=target_agent.record_conversation_usage,
+                request_usage_callback=_capture_request_usage,
                 progress_callback=progress,
             )
 
             return f"## Result from {target_agent_name}:\n\n{response}"
 
         finally:
+            try:
+                _record_delegated_rollup()
+            except Exception:
+                logger.exception("Failed to roll up delegated usage")
             cleanup_task = asyncio.create_task(cleanup())
             cleanup_task.add_done_callback(_log_background_cleanup)
             await asyncio.shield(cleanup_task)

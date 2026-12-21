@@ -13,6 +13,7 @@ from AgentCrew.modules.chat.message.commands import (
     VoiceCommands,
 )
 from AgentCrew.modules.events import AppEvents
+from AgentCrew.modules.llm.reasoning_selection import is_think_delegated_command
 
 if TYPE_CHECKING:
     from AgentCrew.modules.chat.message import MessageHandler
@@ -45,10 +46,14 @@ class CommandProcessor:
             return await self.utility_commands.handle_copy(user_input)
         elif user_input.lower().startswith("/debug"):
             return self.utility_commands.handle_debug(user_input)
+        elif is_think_delegated_command(user_input):
+            return self.utility_commands.handle_think_delegated(user_input)
         elif user_input.lower().startswith("/think"):
             return self.utility_commands.handle_think(user_input)
         elif user_input.lower().startswith("/usage"):
             return await self.utility_commands.handle_usage(user_input)
+        elif user_input.lower().split(maxsplit=1)[0:1] == ["/memopad"]:
+            return self.utility_commands.handle_memopad(user_input)
         elif user_input.lower().startswith("/stats"):
             return self.utility_commands.handle_stats(user_input)
         elif user_input.lower().startswith("/clean_behaviors"):

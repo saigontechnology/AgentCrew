@@ -18,17 +18,19 @@ Covers:
 from __future__ import annotations
 
 import pathlib
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any
 
 import pytest
 
 from AgentCrew.modules.agents.agent_response_stream import AgentResponseStream
+from AgentCrew.modules.agents.context_manager import AgentContextManager
 from AgentCrew.modules.agents.local_agent import LocalAgent
 from AgentCrew.modules.agents.message_metadata import (
     METADATA_FIELD,
     get_responses_provider_state,
 )
+from AgentCrew.modules.anthropic.service import AnthropicService
 from AgentCrew.modules.openai.response_service import OpenAIResponseService
 
 ENCRYPTED = "gAAAAABstream-encrypted-reasoning-blob=="
@@ -60,6 +62,7 @@ class _ResponsesStubLLM:
 
     def __init__(self, chunk_lists: list[list[SimpleNamespace]]):
         self._chunk_lists = [list(chunks) for chunks in chunk_lists]
+        self.tool_policies = []
         self._provider_name = "openai"
         self.provider_name = "openai"
         self.model = "gpt-5.4"
@@ -81,7 +84,10 @@ class _ResponsesStubLLM:
     def create_stream_state(self) -> dict[str, Any]:
         return self._responses.create_stream_state()
 
-    async def stream_assistant_response(self, messages) -> _StreamContext:
+    async def stream_assistant_response(
+        self, messages, *, tools_enabled: bool = True
+    ) -> _StreamContext:
+        self.tool_policies.append(tools_enabled)
         chunks = self._chunk_lists.pop(0) if self._chunk_lists else []
         return _StreamContext(chunks)
 
@@ -108,11 +114,11 @@ def _reasoning_item(item_id: str = "rs_stream") -> SimpleNamespace:
     )
 
 
-def _completed_event() -> SimpleNamespace:
+def _completed_event(input_tokens=10, cached_tokens=0) -> SimpleNamespace:
     usage = SimpleNamespace(
-        input_tokens=10,
+        input_tokens=input_tokens,
         output_tokens=5,
-        input_tokens_details=SimpleNamespace(cached_tokens=0),
+        input_tokens_details=SimpleNamespace(cached_tokens=cached_tokens),
         output_tokens_details=None,
     )
     return _event("response.completed", response=SimpleNamespace(usage=usage))
@@ -198,6 +204,11 @@ async def test_process_messages_owns_state_and_finalizes_with_metadata():
     assert state["provider"] == "openai"
     assert state["model"] == "gpt-5.4"
     assert state["output_items"][0]["encrypted_content"] == ENCRYPTED
+    assert message["_metadata"]["context_usage"] == {
+        "prompt_tokens": 10,
+        "provider": "openai",
+        "model": "gpt-5.4",
+    }
     assert len(_thinking_blocks(message)) == 1
 
 
@@ -330,7 +341,8 @@ async def test_concurrent_streams_do_not_mix_reasoning_items():
             item=_reasoning_item(item_id="rs_a"),
             output_index=0,
         ),
-        *_text_events("answer a"),
+        _event("response.output_text.delta", delta="answer a", output_index=1),
+        _completed_event(input_tokens=31, cached_tokens=21),
     ]
     chunks_b = [
         _event(
@@ -338,7 +350,8 @@ async def test_concurrent_streams_do_not_mix_reasoning_items():
             item=_reasoning_item(item_id="rs_b"),
             output_index=0,
         ),
-        *_text_events("answer b"),
+        _event("response.output_text.delta", delta="answer b", output_index=1),
+        _completed_event(input_tokens=57, cached_tokens=7),
     ]
     agent = _make_agent([chunks_a, chunks_b])
     history: list[dict[str, Any]] = [
@@ -367,6 +380,60 @@ async def test_concurrent_streams_do_not_mix_reasoning_items():
     assert state_a is not None and state_b is not None
     assert state_a["output_items"][0]["id"] == "rs_a"
     assert state_b["output_items"][0]["id"] == "rs_b"
+    assert msg_a["_metadata"]["context_usage"]["prompt_tokens"] == 31
+    assert msg_b["_metadata"]["context_usage"]["prompt_tokens"] == 57
+
+
+@pytest.mark.asyncio
+async def test_anthropic_cache_creation_counts_in_snapshot_and_shrink_gate(monkeypatch):
+    chunks = [
+        _event(
+            "message_start",
+            message=SimpleNamespace(
+                usage=SimpleNamespace(
+                    input_tokens=20,
+                    cache_read_input_tokens=10,
+                    cache_creation_input_tokens=60,
+                )
+            ),
+        ),
+        _event("content_block_delta", delta=SimpleNamespace(text="answer")),
+        _event("message_delta", usage=SimpleNamespace(output_tokens=5)),
+    ]
+    agent = _make_agent([chunks])
+    agent.llm._provider_name = "anthropic"
+    agent.llm.model = "claude-test"
+    agent.llm.process_stream_chunk = MethodType(
+        AnthropicService.process_stream_chunk, agent.llm
+    )
+    stream = agent.process_messages(
+        [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    )
+    await _drain(stream)
+    message = stream.format_assistant_message("answer")
+    assert message["_metadata"]["context_usage"] == {
+        "prompt_tokens": 90,
+        "provider": "anthropic",
+        "model": "claude-test",
+    }
+    assert agent.token_usage.input_tokens == 20
+    assert agent.token_usage.cached_tokens == 10
+    assert agent.token_usage.cache_creation_tokens == 60
+    assert agent.token_usage.total_input_tokens == 90
+    assert agent.token_usage.total_tokens == 95
+
+    agent.services["agent_manager"] = SimpleNamespace(
+        context_shrink_enabled=True, shrink_excluded_list=[]
+    )
+    monkeypatch.setenv("AGENTCREW_DEFAULT_MAX_CONTEXT", "100")
+    history = [
+        {"role": "assistant", "tool_calls": [{"id": "old", "name": "read_file"}]},
+        {"role": "tool", "tool_call_id": "old", "content": "old result"},
+        *[{"role": "user", "content": "recent"} for _ in range(10)],
+    ]
+    AgentContextManager(agent).shrink_tool_results(history)
+    assert history[1]["role"] == "user"
+    assert "was truncated" in history[1]["content"][0]["text"]
 
 
 # ---------------------------------------------------------------------------
@@ -427,3 +494,48 @@ def test_consumers_have_no_stream_state_plumbing():
             f"{path} still imports attach_stream_metadata"
         )
         assert "stream_state=" not in source, f"{path} still threads stream_state"
+
+
+@pytest.mark.asyncio
+async def test_tools_disabled_flag_is_stream_local_and_preserves_reasoning_and_usage():
+    import asyncio
+
+    chunks = [
+        _event("response.output_item.done", item=_reasoning_item(), output_index=0),
+        *_text_events("Final answer"),
+    ]
+    agent = _make_agent([chunks, _text_events("normal")])
+    history = [{"role": "user", "content": [{"type": "text", "text": "work"}]}]
+    disabled = agent.process_messages(history, tools_enabled=False)
+    enabled = agent.process_messages(history)
+    results = await asyncio.gather(_drain(disabled), _drain(enabled))
+    assert results[0][-1][0] == "Final answer"
+    assert results[1][-1][0] == "normal"
+    assert agent.llm.tool_policies == [False, True]
+    message = disabled.format_assistant_message(
+        "Final answer", thinking=("step one", None)
+    )
+    assert get_responses_provider_state(message)["output_items"][0]["id"] == "rs_stream"
+    assert message["_metadata"]["context_usage"]["prompt_tokens"] == 10
+
+
+@pytest.mark.asyncio
+async def test_disabled_stream_does_not_hide_parsed_invalid_tool_calls():
+    from unittest.mock import AsyncMock, MagicMock
+
+    agent = _make_agent([_text_events("answer")])
+    agent._message_formatter.filter_invalid_tool_uses = MagicMock(return_value=[])
+    original = agent.llm.process_stream_chunk
+
+    def anomalous_chunk(*args):
+        response, _, usage, text, thinking = original(*args)
+        return response, [{"invalid": True}], usage, text, thinking
+
+    agent.llm.process_stream_chunk = anomalous_chunk
+    callback = MagicMock()
+    agent.pre_process_message = AsyncMock(
+        return_value=[{"role": "user", "content": "work"}]
+    )
+    await _drain(agent.process_messages(callback=callback, tools_enabled=False))
+    assert callback.call_args.args[0] == [{"invalid": True}]
+    agent._message_formatter.filter_invalid_tool_uses.assert_not_called()

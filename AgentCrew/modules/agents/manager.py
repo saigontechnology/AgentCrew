@@ -1,12 +1,50 @@
 import json
+import os
 import tomllib as toml
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
 from .base import BaseAgent
 from .local_agent import LocalAgent
+
+
+def _resolve_system_prompt(agent: dict[str, Any]) -> str:
+    """Load local-agent prompt refs from the process working directory."""
+    inline_prompt = agent.get("system_prompt", "")
+    refs = agent.get("system_prompt_ref", [])
+    if not isinstance(refs, list):
+        logger.warning(
+            "Invalid system_prompt_ref for agent {!r}: expected a list",
+            agent.get("name"),
+        )
+        return inline_prompt
+
+    sections = []
+    for ref in refs:
+        if not isinstance(ref, str) or not ref:
+            logger.warning(
+                "Skipping invalid system_prompt_ref {!r} for agent {!r}",
+                ref,
+                agent.get("name"),
+            )
+            continue
+        try:
+            with Path(ref).open("r", encoding="utf-8", newline="") as prompt_file:
+                content = prompt_file.read()
+        except (OSError, UnicodeError, ValueError) as exc:
+            logger.warning(
+                "Skipping system_prompt_ref {!r} for agent {!r}: {}",
+                ref,
+                agent.get("name"),
+                exc,
+            )
+            continue
+        closing_boundary = "" if content.endswith(("\n", "\r")) else "\n"
+        sections.append(f"<{ref}>\n{content}{closing_boundary}</{ref}>")
+    return "\n\n".join(sections) if sections else inline_prompt
 
 
 class AgentMode(str, Enum):
@@ -40,9 +78,8 @@ class AgentManager:
             list of agent dictionaries.
         """
 
+        remote_config = config_uri.startswith(("@hub/", "http://", "https://"))
         if config_uri.startswith("@hub/"):
-            import os
-
             hub_host = os.environ.get("AGENTCREW_HUB_HOST", "https://agentplace.cloud")
             config_uri = hub_host.rstrip("/") + "/" + config_uri[5:]
 
@@ -88,24 +125,57 @@ class AgentManager:
         local_agents = [
             agent for agent in config.get("agents", []) if agent.get("enabled", True)
         ]
+        for agent in local_agents:
+            if remote_config and agent.get("system_prompt_ref"):
+                logger.warning(
+                    "Remote agent config for {!r} references local prompt files; "
+                    "their contents may be sent to the configured LLM",
+                    agent.get("name"),
+                )
+            agent["system_prompt"] = _resolve_system_prompt(agent)
         remote_agents = [
             agent
             for agent in config.get("remote_agents", [])
             if agent.get("enabled", True)
         ]
+        seen_names = {
+            agent.get("name")
+            for agent in local_agents + remote_agents
+            if agent.get("name")
+        }
+        cursor_agents = []
+        for agent in config.get("cursor_agents", []):
+            if not agent.get("enabled", True):
+                continue
+            name = agent.get("name")
+            if not name:
+                logger.warning("Skipping cursor agent with no name")
+                continue
+            if name in seen_names:
+                logger.warning(f"Skipping cursor agent '{name}': name is already used")
+                continue
+            seen_names.add(name)
+            resolved = {**agent, "agent_type": "cursor"}
+            resolved["cwd"] = os.path.abspath(
+                os.path.expanduser(agent.get("cwd") or ".")
+            )
+            cursor_agents.append(resolved)
 
-        return local_agents + remote_agents
+        return local_agents + remote_agents + cursor_agents
 
     def __init__(self):
         """Initialize the agent manager."""
         if not self._initialized:
             self.agents: dict[str, BaseAgent] = {}
             self.current_agent: BaseAgent | None = None
+            self.cursor_services: dict[str, Any] | None = None
             self.agent_mode: AgentMode = AgentMode.TRANSFER
             self.one_turn_process: bool = False
             self.context_shrink_enabled: bool = True
             self.shrink_excluded_list: list[str] = []
             self._defered_transfer: str = ""
+            self.delegated_reasoning_override: str | None = None
+            self.delegated_reasoning_agent_overrides: dict[str, str] = {}
             self._initialized = True
 
     @property
@@ -146,7 +216,21 @@ class AgentManager:
         agent = self.agents[agent_name]
         if isinstance(agent, LocalAgent):
             agent.release_llm()
+        self.clear_delegated_reasoning_agent(agent_name)
         del self.agents[agent_name]
+
+    def set_delegated_reasoning_global(self, level: str) -> None:
+        """Set the session-only level for every local delegation target."""
+        self.delegated_reasoning_override = level
+        self.delegated_reasoning_agent_overrides.clear()
+
+    def set_delegated_reasoning_agent(self, agent_name: str, level: str) -> None:
+        """Set a session-only per-agent delegated reasoning override."""
+        self.delegated_reasoning_agent_overrides[agent_name] = level
+
+    def clear_delegated_reasoning_agent(self, agent_name: str) -> None:
+        """Drop a per-agent delegated reasoning override, if present."""
+        self.delegated_reasoning_agent_overrides.pop(agent_name, None)
 
     def select_agent(self, agent_name: str) -> bool:
         """
@@ -273,7 +357,11 @@ class AgentManager:
         self._defered_transfer = value
 
     def clean_agents_messages(self):
+        from AgentCrew.modules.agents.cursor_agent import CursorAgent
+
         for agent in self.agents.values():
+            if isinstance(agent, CursorAgent):
+                agent.dispose_sdk_agent()
             agent.history = []
             agent.shared_context_pool = {}
 
@@ -764,3 +852,15 @@ When system access is requested:
                     await agent.close()
                 except Exception:
                     logger.exception(f"Error closing remote agent {agent.name}")
+
+    async def close_all_cursor_agents(self) -> None:
+        """Dispose Cursor SDK agents so shutdown does not leave their runs open."""
+        from AgentCrew.modules.agents.cursor_agent import CursorAgent
+
+        for agent in list(self.agents.values()):
+            if not isinstance(agent, CursorAgent):
+                continue
+            try:
+                agent.dispose_sdk_agent()
+            except Exception:
+                logger.exception(f"Error closing Cursor agent {agent.name}")

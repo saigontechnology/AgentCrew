@@ -303,10 +303,13 @@ class ChatWindow(QMainWindow):
     def _update_cost_info(self, token_usage: TokenUsage):
         """Update cost statistic."""
         # Calculate cost
-        total_cost = self.message_handler.agent.calculate_usage_cost(
-            token_usage.input_tokens,
-            token_usage.output_tokens,
-            token_usage.cached_tokens,
+        total_cost = (
+            self.message_handler.agent.calculate_usage_cost(
+                token_usage.input_tokens,
+                token_usage.output_tokens,
+                token_usage.cached_tokens,
+            )
+            + token_usage.delegated_cost
         )
 
         # Update token usage
@@ -314,7 +317,8 @@ class ChatWindow(QMainWindow):
             {
                 "input_tokens": token_usage.input_tokens,
                 "output_tokens": token_usage.output_tokens,
-                "total_input_tokens": token_usage.total_input_tokens,
+                "total_input_tokens": token_usage.total_input_tokens
+                + token_usage.delegated_tokens,
                 "cached_tokens": token_usage.cached_tokens,
                 "cache_creation_tokens": token_usage.cache_creation_tokens,
                 "total_cost": total_cost,
@@ -787,15 +791,18 @@ class ChatWindow(QMainWindow):
         token_usage = data.get("token_usage")
         if token_usage is not None:
             self.session_cost = 0.0
-            total_cost = self.message_handler.agent.calculate_usage_cost(
-                token_usage.input_tokens,
-                token_usage.output_tokens,
-                token_usage.cached_tokens,
+            total_cost = (
+                self.message_handler.agent.calculate_usage_cost(
+                    token_usage.input_tokens,
+                    token_usage.output_tokens,
+                    token_usage.cached_tokens,
+                )
+                + token_usage.delegated_cost
             )
             self.token_usage.update_token_info(
                 token_usage.input_tokens,
                 token_usage.output_tokens,
-                token_usage.total_input_tokens,
+                token_usage.total_input_tokens + token_usage.delegated_tokens,
                 total_cost,
                 0.0,
                 token_usage.cached_tokens,

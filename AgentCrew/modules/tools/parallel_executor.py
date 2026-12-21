@@ -5,8 +5,35 @@ from typing import Any
 
 from AgentCrew.modules.events.hooks import CancelOperation
 
+_trace_collector: Any = None
+
+
 SEQUENTIAL_TOOLS = frozenset(
-    {"transfer", "ask", "create_worktree", "close_worktree", "list_worktree"}
+    {
+        "transfer",
+        "ask",
+        "create_worktree",
+        "close_worktree",
+        "list_worktree",
+        "activate_skill",
+        "craft_skill",
+        "chain_browser_actions",
+        "list_browser_targets",
+        "open_browser_target",
+        "connect_browser_target",
+        "close_browser_target",
+        "open_browser_url",
+        "perform_browser_mouse_action",
+        "get_browser_visual_context",
+        "perform_browser_visual_action",
+        "get_browser_content",
+        "perform_browser_keyboard_action",
+        "get_browser_elements_by_text",
+        "refresh_browser_content",
+        "execute_browser_script",
+        "view_browser_console_log",
+        "get_browser_element_xpath",
+    }
 )
 SEQUENTIAL_PREFIXES = ("browser_",)
 
@@ -32,6 +59,18 @@ async def execute_tools_in_parallel(
     tool_uses: list[dict[str, Any]],
     executor: Callable[[dict], Awaitable[Any]],
 ) -> list[ToolResult]:
+    if _trace_collector is not None:
+        collector = _trace_collector
+        batch = collector.next_batch()
+        executions = [
+            collector.execute_in_batch(
+                lambda tool: _safe_execute(executor, tool), tool, batch, ordinal
+            )
+            for ordinal, tool in enumerate(tool_uses)
+        ]
+        if len(executions) == 1:
+            return [await executions[0]]
+        return list(await asyncio.gather(*executions))
     if len(tool_uses) == 1:
         return [await _safe_execute(executor, tool_uses[0])]
 
@@ -43,6 +82,16 @@ async def execute_tool_tasks_in_parallel(
     tool_uses: list[dict[str, Any]],
     executor: Callable[[dict[str, Any]], Awaitable[ToolResult]],
 ) -> list[ToolResult]:
+    if _trace_collector is not None:
+        collector = _trace_collector
+        batch = collector.next_batch()
+        executions = [
+            collector.execute_in_batch(executor, tool, batch, ordinal)
+            for ordinal, tool in enumerate(tool_uses)
+        ]
+        if len(executions) == 1:
+            return [await executions[0]]
+        return list(await asyncio.gather(*executions))
     if len(tool_uses) == 1:
         return [await executor(tool_uses[0])]
 

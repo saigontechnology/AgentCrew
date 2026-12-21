@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from AgentCrew.modules.agents.base import MessageType
+from AgentCrew.modules.agents.tool_loop_guard import ToolLoopRound
 from AgentCrew.modules.events.hooks import CancelOperation
 from AgentCrew.modules.tools.parallel_executor import (
     ToolResult,
@@ -56,6 +57,7 @@ class ToolExecutor:
         event_queue: EventQueue,
         owner: str,
         cancel_event_getter: Any,
+        tool_round: ToolLoopRound | None = None,
     ) -> str:
         """Execute tool calls with sequential/parallel ordering."""
         cancel_event = await cancel_event_getter(task_id)
@@ -66,6 +68,22 @@ class ToolExecutor:
                 from AgentCrew.modules.a2a.exceptions import TaskCanceledException
 
                 raise TaskCanceledException(f"Task {task_id} was canceled")
+
+            error = tool_round.errors[i] if tool_round else None
+            if error:
+                if parallel_buffer:
+                    await self.flush_parallel(
+                        agent, task_id, context_id, parallel_buffer, history, owner
+                    )
+                    parallel_buffer = []
+                message = agent.format_message(
+                    MessageType.ToolResult,
+                    {"tool_use": tool_use, "tool_result": error, "is_error": True},
+                )
+                if message:
+                    await self._session_store.append_history(context_id, message, owner)
+                    history.append(message)
+                continue
 
             tool_name = tool_use.get("name")
             if not tool_name:
@@ -91,16 +109,9 @@ class ToolExecutor:
                     event_queue,
                     owner,
                     cancel_event_getter,
+                    remaining_tools=tool_uses[i + 1 :] if tool_name == "ask" else None,
                 )
                 if result == ToolCallResult.INPUT_REQUIRED:
-                    remaining = tool_uses[i + 1 :]
-                    await self._session_store.save_pending_tools(
-                        task_id,
-                        tool_use,
-                        remaining,
-                        owner,
-                        self._agent_namespace,
-                    )
                     return ToolCallResult.INPUT_REQUIRED
             else:
                 parallel_buffer.append(tool_use)
@@ -115,6 +126,8 @@ class ToolExecutor:
                 owner,
             )
 
+        if tool_round:
+            tool_round.raise_if_terminal()
         return ToolCallResult.CONTINUE
 
     async def execute_single_tool(
@@ -127,6 +140,8 @@ class ToolExecutor:
         event_queue: EventQueue,
         owner: str,
         cancel_event_getter: Any,
+        *,
+        remaining_tools: list[dict[str, Any]] | None = None,
     ) -> str:
         """Execute a single tool with validation and error handling."""
         tool_name = tool_use["name"]
@@ -158,6 +173,7 @@ class ToolExecutor:
                 history,
                 event_queue,
                 owner,
+                remaining_tools=remaining_tools,
             )
 
         try:
@@ -260,6 +276,8 @@ class ToolExecutor:
         history: list[dict[str, Any]],
         event_queue: EventQueue,
         owner: str,
+        *,
+        remaining_tools: list[dict[str, Any]] | None = None,
     ) -> str:
         """Handle ask tool with pending tool persistence and INPUT_REQUIRED event."""
         from .adapters import create_ask_message
@@ -268,9 +286,16 @@ class ToolExecutor:
         if not questions or not isinstance(questions, list):
             questions = []
 
+        from AgentCrew.modules.memory.resources import snapshot_resource_data
+
         ask_msg = create_ask_message(questions)
         await self._session_store.save_pending_tools(
-            task_id, tool_use, [], owner, self._agent_namespace
+            task_id,
+            tool_use,
+            remaining_tools or [],
+            owner,
+            self._agent_namespace,
+            resources=snapshot_resource_data(),
         )
 
         ts = self._now_timestamp()

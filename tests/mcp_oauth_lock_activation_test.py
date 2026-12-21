@@ -74,7 +74,7 @@ class _BlockedDiscoveryManager:
     def __init__(self):
         self.release = threading.Event()
 
-    def discover_mcps_for_agent_background(self, agent_name):
+    def discover_mcps_for_agent_background(self, agent_name, *, agent=None):
         future = Future()
         release = self.release
 
@@ -85,7 +85,7 @@ class _BlockedDiscoveryManager:
         threading.Thread(target=_worker, daemon=True).start()
         return future
 
-    async def deregister_tools_for_agent(self, agent_name=None):
+    async def deregister_tools_for_agent(self, agent_name=None, *, agent=None):
         return None
 
 
@@ -94,10 +94,10 @@ class _NeverSettlingManager:
 
     initialized = True
 
-    def discover_mcps_for_agent_background(self, agent_name):
+    def discover_mcps_for_agent_background(self, agent_name, *, agent=None):
         return Future()
 
-    async def deregister_tools_for_agent(self, agent_name=None):
+    async def deregister_tools_for_agent(self, agent_name=None, *, agent=None):
         return None
 
 
@@ -106,7 +106,7 @@ class _FailingDiscoveryManager:
 
     initialized = True
 
-    def discover_mcps_for_agent_background(self, agent_name):
+    def discover_mcps_for_agent_background(self, agent_name, *, agent=None):
         future = Future()
 
         def _worker():
@@ -115,7 +115,7 @@ class _FailingDiscoveryManager:
         threading.Thread(target=_worker, daemon=True).start()
         return future
 
-    async def deregister_tools_for_agent(self, agent_name=None):
+    async def deregister_tools_for_agent(self, agent_name=None, *, agent=None):
         return None
 
 
@@ -124,12 +124,12 @@ class _DoneDiscoveryManager:
 
     initialized = True
 
-    def discover_mcps_for_agent_background(self, agent_name):
+    def discover_mcps_for_agent_background(self, agent_name, *, agent=None):
         future = Future()
         future.set_result(None)
         return future
 
-    async def deregister_tools_for_agent(self, agent_name=None):
+    async def deregister_tools_for_agent(self, agent_name=None, *, agent=None):
         return None
 
 
@@ -207,12 +207,13 @@ class TestActivateAsyncDiscovery:
         class FakeManager:
             initialized = True
 
-            def discover_mcps_for_agent_background(self, agent_name):
+            def discover_mcps_for_agent_background(self, agent_name, *, agent=None):
                 future = Future()
 
                 def _worker():
                     captured["thread"] = threading.current_thread()
                     captured["agent_name"] = agent_name
+                    captured["agent"] = agent
                     release.wait(timeout=5)
                     future.set_result(None)
 
@@ -240,6 +241,7 @@ class TestActivateAsyncDiscovery:
         release.set()
         assert agent._mcp_discovery_future.result(timeout=5) is None
         assert captured["agent_name"] == "TestAgent"
+        assert captured["agent"] is agent
         assert captured["thread"] is not threading.main_thread()
 
     def test_activate_async_without_initialized_manager(self, monkeypatch):

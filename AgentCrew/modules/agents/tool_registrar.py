@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from AgentCrew.modules.prompts.constants import TOOL_USE_GUIDANCE
 from AgentCrew.modules.tools.utils import extract_tool_name
 
 if TYPE_CHECKING:
@@ -135,6 +136,10 @@ class AgentToolRegistrar:
             from AgentCrew.modules.skills.tool import register as register_skills
 
             register_skills(skills_service, agent)
+        elif "craft_skill" in agent.tool_definitions:
+            from AgentCrew.modules.skills.tool import sync_craft_skill_registration
+
+            sync_craft_skill_registration(skills_service, agent)
 
         if agent.services.get("agent_manager"):
             from AgentCrew.modules.agents import AgentMode
@@ -222,6 +227,8 @@ class AgentToolRegistrar:
             handler_factory,
             service_instance,
         )
+        if TOOL_USE_GUIDANCE not in self._agent.tool_prompts:
+            self._agent.tool_prompts.append(TOOL_USE_GUIDANCE)
 
     def get_tool_definition(self, tool_name: str) -> dict[str, Any] | None:
         """Resolve and return the full tool definition dict for *tool_name*.
@@ -240,17 +247,36 @@ class AgentToolRegistrar:
 
     def sync_to_llm(self) -> None:
         """Push all registered tool definitions to the LLM service."""
+        from AgentCrew.modules.skills.tool import (
+            can_register_craft_skill,
+            craft_skill_instruction_prompt,
+            sync_craft_skill_registration,
+        )
+
         agent = self._agent
+        craft_prompt = craft_skill_instruction_prompt()
+        defer_craft = sync_craft_skill_registration(agent.services.get("skills"), agent)
         if not agent.llm:
             return
 
         self._clear_from_llm()
+        tool_entries = list(agent.tool_definitions.items())
+        if defer_craft:
+            tool_entries.sort(key=lambda item: item[0] == "craft_skill")
 
         for tool_name, (
             definition_func,
             handler_factory,
             service_instance,
-        ) in agent.tool_definitions.items():
+        ) in tool_entries:
+            if (
+                defer_craft
+                and tool_name == "craft_skill"
+                and not can_register_craft_skill(
+                    agent.services.get("skills"), agent, agent.registered_tools
+                )
+            ):
+                continue
             try:
                 if callable(definition_func):
                     tool_def = definition_func()
@@ -270,6 +296,25 @@ class AgentToolRegistrar:
                 agent.registered_tools.add(tool_name)
             except Exception as e:
                 logger.error(f"Error registering tool {tool_name}: {e}")
+
+        if craft_prompt is not None and "craft_skill" not in agent.registered_tools:
+            agent.tool_prompts[:] = [
+                item for item in agent.tool_prompts if item != craft_prompt
+            ]
+
+        if agent.is_active and (agent.registered_tools or craft_prompt is not None):
+            system_prompt = agent.llm.get_system_prompt()
+            updated_prompt = system_prompt
+            if craft_prompt is not None:
+                if craft_prompt in agent.tool_prompts:
+                    if craft_prompt not in updated_prompt:
+                        updated_prompt = f"{updated_prompt}\n\n{craft_prompt}"
+                else:
+                    updated_prompt = updated_prompt.replace(craft_prompt, "")
+            if agent.registered_tools and TOOL_USE_GUIDANCE not in updated_prompt:
+                updated_prompt = f"{updated_prompt}\n\n{TOOL_USE_GUIDANCE}"
+            if updated_prompt != system_prompt:
+                agent.llm.set_system_prompt(updated_prompt)
 
     def _clear_from_llm(self) -> None:
         """Remove all tool registrations from the LLM service."""
