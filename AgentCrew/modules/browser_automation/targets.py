@@ -29,6 +29,7 @@ class BrowserPageSession:
     connected: bool = False
     adopted: bool = False
     discovered_descendant: bool = False
+    document_id: int | None = None
 
     @property
     def owned(self) -> bool:

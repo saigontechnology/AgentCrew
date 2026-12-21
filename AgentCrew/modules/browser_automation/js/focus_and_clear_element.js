@@ -1,72 +1,53 @@
-/**
- * Focus the target element and clear any existing content.
- *
- * @param {string} xpath - XPath selector for the element
- * @returns {Object} Result object with success status and message
- */
-function focusAndClearElement(xpath) {
-  const result = document.evaluate(
-    xpath,
-    document,
-    null,
-    XPathResult.FIRST_ORDERED_NODE_TYPE,
-    null,
-  );
-  const element = result.singleNodeValue;
-
-  if (!element) {
-    return { success: false, error: "Element not found" };
-  }
-
-  // Check if element is visible and enabled
-  const style = window.getComputedStyle(element);
-  if (style.display === "none" || style.visibility === "hidden") {
-    return { success: false, error: "Element is not visible" };
-  }
-
-  if (element.disabled) {
-    return { success: false, error: "Element is disabled" };
-  }
-
-  // Check if element is a valid input type
-  const tagName = element.tagName.toLowerCase();
-
-  // Scroll element into view and focus
-  element.scrollIntoView({ behavior: "instant", block: "center" });
-  element.focus();
-
-  if (
-    !["input", "textarea"].includes(tagName) &&
-    !element.hasAttribute("contenteditable")
-  ) {
-    return {
-      success: true,
-      canSimulateTyping: false,
-      message: "Element focused but not an input, textarea, or contenteditable",
-    };
-  }
-
-  // Clear existing content - select all and then we'll type over it
-  if (tagName === "input" || tagName === "textarea") {
-    element.select();
-  } else if (element.hasAttribute("contenteditable")) {
-    // For contenteditable, select all text
+function focusAndClearElement(element) {
+  const kind = domKind(element);
+  if (!["text", "select", "number"].includes(kind)) return domFailure("unsupported");
+  element.focus({ preventScroll: true });
+  if (kind !== "text") return domFocused(element)
+    ? { success: true, canSimulateTyping: false } : domFailure("focus_lost");
+  if (element.isContentEditable) {
     const range = document.createRange();
     range.selectNodeContents(element);
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
+  } else {
+    element.select();
   }
-
-  return {
-    success: true,
-    canSimulateTyping: true,
-    message: "Element focused and selected for typing",
-  };
+  return domFocused(element) ? { success: true, canSimulateTyping: true } : domFailure("focus_lost");
 }
 
-// Export the function - when used in browser automation, wrap with IIFE and pass xpath
-// (() => {
-//     const xpath = '{XPATH_PLACEHOLDER}';
-//     return focusAndClearElement(xpath);
-// })();
+function domNumberValid(element, value) {
+  if (typeof value !== "string") return false;
+  const probe = document.createElement("input");
+  probe.type = "number";
+  for (const name of ["min", "max", "step", "value"]) {
+    const attribute = element.getAttribute(name);
+    if (attribute !== null) probe.setAttribute(name, attribute);
+  }
+  probe.required = element.required;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  setter.call(probe, value);
+  return probe.value === value && probe.validity.valid &&
+    (value === "" || Number.isFinite(probe.valueAsNumber));
+}
+
+function setNumberValue(element, xpath, value) {
+  if (!domNumberValid(element, value)) return domFailure("number");
+  const focused = focusAndClearElement(element);
+  if (!focused.success) return focused;
+  if (!domIdentity(element, xpath)) return domFailure("target_changed");
+  const state = domState(element, "number");
+  if (!state.success) return state;
+  if (!domNumberValid(element, value)) return domFailure("number");
+  const changed = element.value !== value;
+  if (changed) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    setter.call(element, value);
+    if (element.value !== value) return domFailure("verification");
+    const events = triggerInputEvents(element, xpath, true);
+    if (!events.success) return events;
+  }
+  if (!domIdentity(element, xpath)) return domFailure("target_changed");
+  return element.value === value && element.validity.valid
+    ? { success: true, changed } : domFailure("verification");
+}

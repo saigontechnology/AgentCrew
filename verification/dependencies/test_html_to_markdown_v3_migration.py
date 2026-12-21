@@ -37,12 +37,12 @@ def offline(monkeypatch):
 
 @pytest.fixture
 def page(monkeypatch):
-    instance = object.__new__(browser.BrowserAutomationService)
-    instance.uuid_to_xpath_mapping = {}
-    instance.xpath_to_uuid_mapping = {}
-    instance._last_page_content = ""
+    instance = browser.BrowserAutomationService(cdp_url="http://offline.invalid")
+    instance._cdp_url = None
+    instance._is_initialized = True
     instance.cleanup = Mock()
     instance._ensure_chrome_running = Mock()
+    instance._painted_surfaces = Mock(return_value=[])
     monkeypatch.setattr(
         browser.JavaScriptExecutor,
         "filter_hidden_elements",
@@ -60,22 +60,23 @@ def page(monkeypatch):
                 if expression == "window.location.href"
                 else next(values)
             )
-            return None, {"result": {"result": {"value": value}}}
+            matched = {"id": 7, "result": {"result": {"value": value}}}
+            return matched, [{"method": "Page.frameNavigated", "params": {}}, matched]
 
         instance.chrome_interface = SimpleNamespace(
             DOM=SimpleNamespace(
                 getDocument=Mock(
                     return_value=(
-                        None,
-                        [
-                            {
-                                "result": {
-                                    "root": {
-                                        "children": [{"nodeName": "HTML", "nodeId": 1}],
-                                    }
+                        {
+                            "id": 6,
+                            "result": {
+                                "root": {
+                                    "backendNodeId": 42,
+                                    "children": [{"nodeName": "HTML", "nodeId": 1}],
                                 }
-                            }
-                        ],
+                            },
+                        },
+                        [],
                     )
                 ),
                 getOuterHTML=Mock(return_value=({"result": {"outerHTML": html}}, [])),
@@ -232,11 +233,16 @@ def test_native_conversion_failure_is_not_stringified(page, monkeypatch):
     def bounded_convert(html, options):
         return convert(html, replace(options, max_input_size=1))
 
-    monkeypatch.setattr(browser, "convert", bounded_convert)
+    bounded = Mock(side_effect=bounded_convert)
+    monkeypatch.setattr(browser, "convert", bounded)
     result = render("<p>Too large for the synthetic limit.</p>")
-    assert result["success"] is False
-    assert result["error"].startswith("Content extraction error: Input size ")
-    assert "maximum of 1 bytes" in result["error"]
+    bounded.assert_called_once()
+    assert result == {
+        "success": False,
+        "error": page[0]._public_browser_error("content extraction", "page extraction"),
+    }
+    assert "Input size" not in result["error"]
+    assert "maximum of 1 bytes" not in result["error"]
     assert "content" not in result
 
 
@@ -247,7 +253,9 @@ def test_initialization_failure_returns_without_conversion(page):
     )
     assert render("<p>Content</p>") == {
         "success": False,
-        "error": "Content extraction error: Synthetic initialization failure",
+        "error": instance._public_browser_error(
+            "content extraction", "page extraction"
+        ),
     }
     spy.assert_not_called()
 
@@ -293,9 +301,19 @@ def test_tool_preserves_unique_text_blocks_and_cached_content(page):
     instance, render, _ = page
     result = render("<p>Content</p>")
     instance.get_page_content = Mock(return_value=result)
-    instance.capture_screenshot = Mock(return_value={"success": False})
+    instance.capture_screenshot = Mock(
+        return_value={"success": False, "error": "Screenshot capture unavailable."}
+    )
     output = asyncio.run(get_browser_get_content_tool_handler(instance)())
-    assert output == [{"type": "text", "text": f"[UNIQUE]{result['content']}[/UNIQUE]"}]
+    assert output == [
+        {
+            "type": "text",
+            "text": (
+                f"[UNIQUE]{result['content']}[/UNIQUE]"
+                "\nScreenshot unavailable: Screenshot capture unavailable."
+            ),
+        }
+    ]
     assert instance._last_page_content == result["content"]
     instance.capture_screenshot.assert_called_once_with(format="jpeg", quality=70)
 

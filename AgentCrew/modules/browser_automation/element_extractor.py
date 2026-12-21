@@ -5,8 +5,10 @@ Provides functionality to extract clickable elements and page content
 for browser automation operations.
 """
 
+import json
 import re
 from collections.abc import Callable
+from html import escape
 from html.parser import HTMLParser
 from typing import Any
 
@@ -102,106 +104,192 @@ def clean_markdown_images(markdown_content: str) -> str:
 
 
 def filter_hidden_elements(html_content: str) -> str:
-    """Filter out HTML elements that have style='display:none' or aria-hidden='true'."""
+    """Remove hidden content and sensitive attributes, failing closed on parse errors."""
 
     class HiddenElementFilter(HTMLParser):
+        void_tags = frozenset(
+            {
+                "area",
+                "base",
+                "br",
+                "col",
+                "embed",
+                "hr",
+                "img",
+                "input",
+                "link",
+                "meta",
+                "param",
+                "source",
+                "track",
+                "wbr",
+            }
+        )
+
         def __init__(self):
             super().__init__()
-            self.filtered_html = []
-            self.skip_depth = 0
-            self.tag_stack = []
+            self.filtered_html: list[str] = []
+            self.hidden_stack: list[str] = []
 
         def handle_starttag(self, tag, attrs):
+            if self.hidden_stack:
+                if tag not in self.void_tags:
+                    self.hidden_stack.append(tag)
+                return
+
             attr_dict = dict(attrs)
-            should_hide = False
-
-            if self.skip_depth > 0:
-                if tag in self.tag_stack:
-                    self.skip_depth += 1
+            style = re.sub(r"\s+", "", (attr_dict.get("style") or "").lower())
+            hidden = (
+                tag in {"script", "style", "svg", "noscript", "template"}
+                or "hidden" in attr_dict
+                or (attr_dict.get("aria-hidden") or "").lower() == "true"
+                or any(
+                    value in style
+                    for value in (
+                        "display:none",
+                        "display=none",
+                        "visibility:hidden",
+                    )
+                )
+                or (
+                    tag == "input" and (attr_dict.get("type") or "").lower() == "hidden"
+                )
+            )
+            if hidden:
+                if tag not in self.void_tags:
+                    self.hidden_stack.append(tag)
                 return
 
-            if tag.lower() in ["script", "style", "svg"]:
-                should_hide = True
+            if tag == "input" and any(
+                key == "type" and (value or "").strip().lower() == "password"
+                for key, value in attrs
+            ):
+                attrs = [("type", "password")]
+            else:
+                attrs = [
+                    (key, value)
+                    for key, value in attrs
+                    if not key.startswith(("on", "data-"))
+                    and key not in {"srcdoc", "nonce"}
+                ]
+            attributes = " ".join(
+                key if value is None else f'{key}="{escape(value, quote=True)}"'
+                for key, value in attrs
+            )
+            self.filtered_html.append(
+                f"<{tag}{' ' + attributes if attributes else ''}>"
+            )
 
-            style = attr_dict.get("style", "")
-            if style:
-                style_clean = re.sub(r"\s+", "", style.lower())
-                if (
-                    "display:none" in style_clean
-                    or "display=none" in style_clean
-                    or "visibility:hidden" in style_clean
-                ):
-                    should_hide = True
-
-            aria_hidden = attr_dict.get("aria-hidden", "")
-            if aria_hidden and aria_hidden.lower() == "true":
-                should_hide = True
-
-            if should_hide:
-                if tag.lower() in ["img", "input", "br", "hr", "meta", "link"]:
-                    return
-                self.tag_stack.append(tag)
-                self.skip_depth += 1
-                return
-
-            if self.skip_depth == 0:
-                attr_string = " ".join([f'{k}="{v}"' for k, v in attrs])
-                if attr_string:
-                    self.filtered_html.append(f"<{tag} {attr_string}>")
-                else:
-                    self.filtered_html.append(f"<{tag}>")
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+            if tag not in self.void_tags:
+                self.handle_endtag(tag)
 
         def handle_endtag(self, tag):
-            if self.skip_depth > 0 and tag in self.tag_stack:
-                self.skip_depth -= 1
-                if self.skip_depth == 0:
-                    self.tag_stack.remove(tag)
-                return
-
-            if self.skip_depth == 0:
+            if self.hidden_stack:
+                if tag in self.hidden_stack:
+                    index = (
+                        len(self.hidden_stack) - 1 - self.hidden_stack[::-1].index(tag)
+                    )
+                    del self.hidden_stack[index:]
+            elif tag not in self.void_tags:
                 self.filtered_html.append(f"</{tag}>")
 
         def handle_data(self, data):
-            if self.skip_depth == 0:
-                self.filtered_html.append(data)
-
-        def handle_comment(self, data):
-            if self.skip_depth == 0:
-                self.filtered_html.append(f"<!--{data}-->")
-
-        def handle_entityref(self, name):
-            if self.skip_depth == 0:
-                self.filtered_html.append(f"&{name};")
-
-        def handle_charref(self, name):
-            if self.skip_depth == 0:
-                self.filtered_html.append(f"&#{name};")
-
-        def get_filtered_html(self):
-            return "".join(self.filtered_html)
+            if not self.hidden_stack:
+                self.filtered_html.append(escape(data, quote=False))
 
     try:
         parser = HiddenElementFilter()
         parser.feed(html_content)
-        return parser.get_filtered_html()
-    except Exception as e:
-        logger.warning(f"Error filtering hidden elements: {e}")
-        return html_content
+        if parser.rawdata.strip():
+            raise ValueError("Incomplete HTML")
+        parser.close()
+        return "".join(parser.filtered_html)
+    except Exception:
+        logger.warning("Could not filter page HTML safely.")
+        return ""
 
 
-def _extract_runtime_value(result: Any) -> list[dict[str, Any]]:
-    if isinstance(result, tuple) and len(result) >= 2:
-        if isinstance(result[1], dict):
-            return result[1].get("result", {}).get("result", {}).get("value", [])
-        if isinstance(result[1], list) and len(result[1]) > 0:
-            return result[1][0].get("result", {}).get("result", {}).get("value", [])
-    return []
+def _extract_runtime_value(result: Any) -> Any:
+    """Read only the matched command response, never incidental CDP events."""
+    response = result[0] if isinstance(result, tuple) and result else result
+    if not isinstance(response, dict) or "error" in response:
+        raise RuntimeError("Could not extract browser observation.")
+    payload = response.get("result")
+    if not isinstance(payload, dict) or "exceptionDetails" in payload:
+        raise RuntimeError("Could not extract browser observation.")
+    remote_object = payload.get("result", payload)
+    if not isinstance(remote_object, dict) or "value" not in remote_object:
+        raise RuntimeError("Could not extract browser observation.")
+    return remote_object["value"]
+
+
+def _is_password_element(element: dict[str, Any]) -> bool:
+    return (
+        any(
+            str(element.get(key, "")).strip().lower() == "password"
+            for key in ("type", "inputType")
+        )
+        or element.get("isPassword") is True
+    )
 
 
 def _evaluate_elements(chrome_interface, js_code: str) -> list[dict[str, Any]]:
     result = chrome_interface.Runtime.evaluate(expression=js_code, returnByValue=True)
-    elements_data = _extract_runtime_value(result)
-    return elements_data if isinstance(elements_data, list) else []
+    elements = _extract_runtime_value(result)
+    if not isinstance(elements, list) or any(
+        not isinstance(row, dict) for row in elements
+    ):
+        raise RuntimeError("Could not extract browser observation.")
+    return [
+        {
+            "xpath": row.get("xpath", ""),
+            "type": "password",
+            "description": "Password",
+            "name": "",
+            "value": "[REDACTED]",
+            "required": bool(row.get("required")),
+            "disabled": bool(row.get("disabled")),
+        }
+        if _is_password_element(row)
+        else row
+        for row in elements
+    ]
+
+
+def _without_password_matches_js(expression: str) -> str:
+    return f"""(() => {{
+      const elements = {expression};
+      return elements.filter((item) => {{
+        if (String(item.type || item.inputType || '').toLowerCase() === 'password' || item.isPassword) return false;
+        if (!item.xpath) return false;
+        const node = document.evaluate(item.xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        return node && !(node.tagName.toLowerCase() === 'input' && node.type === 'password');
+      }});
+    }})()"""
+
+
+def _table_cell(value: Any) -> str:
+    return " ".join(str(value or "").split()).replace("|", "\\|")
+
+
+def _checked_state(element: dict[str, Any]) -> str:
+    return ("yes" if element["checked"] else "no") if "checked" in element else ""
+
+
+def extract_visible_text(interface) -> str:
+    """Return rendered body text without form-value reads or page mutation."""
+    try:
+        js_code = js_loader.load_js_file("extract_visible_text.js")
+        result = interface.Runtime.evaluate(expression=js_code, returnByValue=True)
+        text = _extract_runtime_value(result)
+        if not isinstance(text, str):
+            raise TypeError("Invalid rendered text")
+        return text
+    except Exception:
+        logger.warning("Could not extract visible page text.")
+        raise RuntimeError("Could not extract visible page text.") from None
 
 
 def extract_clickable_elements(
@@ -230,29 +318,33 @@ def extract_clickable_elements(
         markdown_output = []
         active_xpaths: set[str] = set()
         markdown_output.append(
-            "\n\n## Clickable Elements\nUse browser_click with UUID to click elements.\n"
+            "\n\n## Clickable Elements\nUse perform_browser_mouse_action with action=click and UUID. "
+            "Use action=set_checked and checked=true/false for checkboxes; "
+            "use perform_browser_keyboard_action with action=select_option and a native value for selects.\n"
         )
-        markdown_output.append("| UUID | Type | Text/Alt |\n")
-        markdown_output.append("|------|------|-----------|\n")
+        markdown_output.append("| UUID | Type | Text/Alt | Checked |\n")
+        markdown_output.append("|------|------|----------|---------|\n")
 
         for element in elements_data:
             xpath = element.get("xpath", "")
-            if not xpath:
+            if not xpath or _is_password_element(element):
                 continue
 
             active_xpaths.add(xpath)
-            text = element.get("text", "").strip()
-            element_type = element.get("type", "").strip()
+            text = _table_cell(element.get("text", ""))
+            element_type = _table_cell(element.get("type", ""))
             element_uuid = resolve_uuid(xpath)
-            text = text.replace("|", "\\|")
-            markdown_output.append(f"| `{element_uuid}` | {element_type} | {text} |\n")
+            checked = _checked_state(element)
+            markdown_output.append(
+                f"| `{element_uuid}` | {element_type} | {text} | {checked} |\n"
+            )
 
         return "".join(markdown_output), active_xpaths
 
-    except Exception as e:
-        logger.error(f"Error extracting clickable elements: {e}")
+    except Exception:
+        logger.error("Error extracting clickable elements.")
         return (
-            f"\n\n## Clickable Elements\n\nError extracting clickable elements: {e!s}\n",
+            "\n\n## Clickable Elements\n\nError extracting clickable elements.\n",
             set(),
         )
 
@@ -262,17 +354,24 @@ def extract_elements_by_text(
 ) -> tuple[str, int]:
     """Extract elements containing specified text using XPath."""
     try:
-        js_code = js_loader.get_extract_elements_by_text_js(text)
-        elements_data = _evaluate_elements(chrome_interface, js_code)
+        js_code = js_loader.load_js_file("extract_elements_by_text.js")
+        js_code += "\n" + _without_password_matches_js(
+            f"extractElementsByText({json.dumps(text)})"
+        )
+        elements_data = [
+            element
+            for element in _evaluate_elements(chrome_interface, js_code)
+            if not _is_password_element(element)
+        ]
 
         if not elements_data:
             return (
-                f"\n\n## Elements Containing Text: '{text}'\n\nNo elements found.\n",
+                "\n\n## Elements Containing Text\n\nNo elements found.\n",
                 0,
             )
 
         markdown_output = [
-            f"\n\n## Elements Containing Text: '{text}'\n",
+            "\n\n## Elements Containing Text\n",
             "| UUID | Tag | Text | Class | ID |\n",
             "|------|-----|------|-------|----|\n",
         ]
@@ -284,10 +383,10 @@ def extract_elements_by_text(
                 continue
 
             element_uuid = resolve_uuid(xpath)
-            tag_name = element.get("tagName", "")
-            element_text = element.get("text", "").replace("|", "\\|")[:50]
-            class_name = element.get("className", "").replace("|", "\\|")[:30]
-            element_id = element.get("id", "").replace("|", "\\|")[:20]
+            tag_name = _table_cell(element.get("tagName", ""))
+            element_text = _table_cell(element.get("text", ""))[:50]
+            class_name = _table_cell(element.get("className", ""))[:30]
+            element_id = _table_cell(element.get("id", ""))[:20]
 
             if len(element.get("text", "")) > 50:
                 element_text += "..."
@@ -303,9 +402,12 @@ def extract_elements_by_text(
 
         return "".join(markdown_output), elements_found
 
-    except Exception as e:
-        logger.error(f"Error extracting elements by text: {e}")
-        return f"\n\n## Elements Containing Text: '{text}'\n\nError: {e!s}\n", 0
+    except Exception:
+        logger.error("Error extracting elements by text.")
+        return (
+            "\n\n## Elements Containing Text\n\nError extracting elements by text.\n",
+            0,
+        )
 
 
 def extract_input_elements(
@@ -334,13 +436,15 @@ def extract_input_elements(
         markdown_output = []
         active_xpaths: set[str] = set()
         markdown_output.append(
-            "\n\n## Input Elements\nUse browser_input with UUID and value to fill inputs.\n"
+            "\n\n## Input Elements\nUse perform_browser_keyboard_action with action=input_text, UUID and value; "
+            "use action=select_option with a native value for selects. "
+            "Use perform_browser_mouse_action with action=set_checked, UUID and checked=true/false for checkboxes.\n"
         )
         markdown_output.append(
-            "| UUID | Type | Description | Required | Disabled | Name | Value |\n"
+            "| UUID | Type | Description | Required | Disabled | Name | Value | Checked |\n"
         )
         markdown_output.append(
-            "|------|------|-------------|----------|----------|------|-------|\n"
+            "|------|------|-------------|----------|----------|------|-------|---------|\n"
         )
 
         for element in elements_data:
@@ -349,36 +453,46 @@ def extract_input_elements(
                 continue
 
             active_xpaths.add(xpath)
-            element_type = element.get("type", "")
-            description = element.get("description", "").strip()
+            password = _is_password_element(element)
+            element_type = (
+                "password" if password else _table_cell(element.get("type", ""))
+            )
+            description = (
+                "Password" if password else _table_cell(element.get("description", ""))
+            )
             required = "yes" if element.get("required", False) else "no"
             disabled = "yes" if element.get("disabled", False) else "no"
-            name = element.get("name", "").strip()
-            value = element.get("value", "").strip()
+            name = "" if password else _table_cell(element.get("name", ""))
+            value = "[REDACTED]" if password else _table_cell(element.get("value", ""))
+            checked = "" if password else _checked_state(element)
             element_uuid = resolve_uuid(xpath)
-
-            if description:
-                description = description.replace("|", "\\|")
-            else:
-                description = "_no description_"
-
-            element_type = element_type.replace("|", "\\|")
-            name = name.replace("|", "\\|") if name else ""
-            value = value.replace("|", "\\|") if value else ""
+            description = description or "_no description_"
+            if not password and element.get("type") == "select":
+                options = []
+                for option in element.get("options", []):
+                    native_value = _table_cell(option.get("value", ""))
+                    label = _table_cell(option.get("label", ""))
+                    options.append(
+                        f"{native_value} ({label})"
+                        if label and label != native_value
+                        else native_value
+                    )
+                if options:
+                    description += ". Available values: " + ", ".join(options)
 
             if len(value) > 30:
                 value = value[:27] + "..."
 
             markdown_output.append(
-                f"| `{element_uuid}` | {element_type} | {description} | {required} | {disabled} | {name} | {value} |\n"
+                f"| `{element_uuid}` | {element_type} | {description} | {required} | {disabled} | {name} | {value} | {checked} |\n"
             )
 
         return "".join(markdown_output), active_xpaths
 
-    except Exception as e:
-        logger.error(f"Error extracting input elements: {e}")
+    except Exception:
+        logger.error("Error extracting input elements.")
         return (
-            f"\n\n## Input Elements\n\nError extracting input elements: {e!s}\n",
+            "\n\n## Input Elements\n\nError extracting input elements.\n",
             set(),
         )
 
@@ -397,8 +511,14 @@ def extract_scrollable_elements(
         Tuple of markdown output and the set of active XPaths
     """
     try:
-        js_code = js_loader.get_extract_scrollable_elements_js()
-        elements_data = _evaluate_elements(chrome_interface, js_code)
+        js_code = _without_password_matches_js(
+            js_loader.get_extract_scrollable_elements_js()
+        )
+        elements_data = [
+            element
+            for element in _evaluate_elements(chrome_interface, js_code)
+            if not _is_password_element(element)
+        ]
 
         if not elements_data:
             return (
@@ -409,7 +529,8 @@ def extract_scrollable_elements(
         markdown_output = []
         active_xpaths: set[str] = set()
         markdown_output.append(
-            "\n\n## Scrollable Elements\nUse browser_scroll with UUID and direction to scroll specific elements.\n"
+            "\n\n## Scrollable Elements\nUse perform_browser_mouse_action with action=scroll, direction and optional UUID; "
+            "use action=scroll_to with UUID to reveal an element.\n"
         )
         markdown_output.append("| UUID | Tag | Scroll Direction | Description |\n")
         markdown_output.append("|------|-----|------------------|-------------|\n")
@@ -420,18 +541,12 @@ def extract_scrollable_elements(
                 continue
 
             active_xpaths.add(xpath)
-            tag_name = element.get("tagName", "")
-            scroll_directions = element.get("scrollDirections", "")
-            description = element.get("description", "").strip()
+            tag_name = _table_cell(element.get("tagName", ""))
+            scroll_directions = _table_cell(element.get("scrollDirections", ""))
+            description = _table_cell(element.get("description", ""))
             element_uuid = resolve_uuid(xpath)
 
-            if description:
-                description = description.replace("|", "\\|")
-            else:
-                description = "_no description_"
-
-            tag_name = tag_name.replace("|", "\\|")
-            scroll_directions = scroll_directions.replace("|", "\\|")
+            description = description or "_no description_"
 
             markdown_output.append(
                 f"| `{element_uuid}` | {tag_name} | {scroll_directions} | {description} |\n"
@@ -439,9 +554,9 @@ def extract_scrollable_elements(
 
         return "".join(markdown_output), active_xpaths
 
-    except Exception as e:
-        logger.error(f"Error extracting scrollable elements: {e}")
+    except Exception:
+        logger.error("Error extracting scrollable elements.")
         return (
-            f"\n\n## Scrollable Elements\n\nError extracting scrollable elements: {e!s}\n",
+            "\n\n## Scrollable Elements\n\nError extracting scrollable elements.\n",
             set(),
         )

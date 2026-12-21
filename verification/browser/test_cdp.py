@@ -50,6 +50,18 @@ def offline(monkeypatch):
     monkeypatch.setattr(
         console.websocket, "create_connection", Mock(return_value=Mock())
     )
+    browser.PyChromeDevTools.ChromeInterface.return_value.DOM.getDocument.return_value = (
+        {"result": {"root": {"backendNodeId": 1}}},
+        [],
+    )
+    browser.PyChromeDevTools.ChromeInterface.return_value.Page.navigate.return_value = (
+        {"result": {"frameId": "main"}},
+        [],
+    )
+    browser.PyChromeDevTools.ChromeInterface.return_value.Page.reload.return_value = (
+        {"result": {}},
+        [],
+    )
     browser.PyChromeDevTools.ChromeInterface.return_value.timeout = 5
     browser.requests.put.return_value.json.side_effect = lambda: dict(TARGET)
     browser.PyChromeDevTools.ChromeInterface.return_value.tabs = [{"type": "page"}]
@@ -819,6 +831,8 @@ def test_explicit_target_id_routes_without_changing_active_alias():
     second = Mock()
     first.timeout = 5
     second.timeout = 5
+    first.Page.reload.return_value = ({"result": {}}, [])
+    second.Page.reload.return_value = ({"result": {}}, [])
     browser.PyChromeDevTools.ChromeInterface.side_effect = [first, second]
     pages = [dict(TARGET), _page("second-page", "https://example.com")]
     browser.requests.put.return_value.json.side_effect = lambda: dict(pages.pop(0))
@@ -1007,6 +1021,8 @@ def test_local_listener_stays_pinned_after_second_target(monkeypatch):
     first.tabs = [local_tab]
     first.timeout = 5
     second.timeout = 5
+    first.Page.reload.return_value = ({"result": {}}, [])
+    second.Page.reload.return_value = ({"result": {}}, [])
     browser.PyChromeDevTools.ChromeInterface.side_effect = [first, second]
     browser.requests.put.return_value.json.side_effect = lambda: {
         "id": "local-2",

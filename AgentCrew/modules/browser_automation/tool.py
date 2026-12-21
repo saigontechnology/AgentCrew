@@ -25,13 +25,49 @@ def _target_id_argument() -> dict[str, Any]:
 
 
 def _target_suffix(browser_service: Any, explicit: str | None) -> str:
-    target_id = explicit or None
-    if not target_id:
-        active = getattr(browser_service, "_active_session", None)
-        target_id = getattr(active, "target_id", None)
-    if not target_id:
-        return ""
-    return f"\ntarget_id={target_id}"
+    from .chain import target_suffix
+
+    return target_suffix(browser_service, explicit)
+
+
+def _content_mode_argument() -> dict[str, Any]:
+    return {
+        "type": "string",
+        "enum": ["full", "interactive", "text"],
+        "default": "full",
+        "description": "Defaults to full: page and element tables plus screenshot; interactive: control tables only; text: rendered text only. Lightweight modes skip screenshots.",
+    }
+
+
+def _input_method_argument() -> dict[str, Any]:
+    return {
+        "type": "string",
+        "enum": ["fill", "type"],
+        "description": "input_text only: defaults to fill, which replaces the value; type simulates keyboard entry.",
+    }
+
+
+def _run_standalone_action(
+    browser_service: BrowserAutomationService,
+    step: dict[str, Any],
+    allowed_actions: set[str],
+) -> str | list[dict[str, Any]]:
+    from .chain import format_browser_observation, run_browser_action
+
+    record, observation = run_browser_action(browser_service, step, allowed_actions)
+    if not record["ok"]:
+        raise RuntimeError(
+            f"Browser action failed: {record['error']}\n"
+            f"action={step['action']} {record['detail']}"
+        ) from None
+    if observation is not None:
+        return format_browser_observation(observation)
+    text = f"action={step['action']} {record['detail']}"
+    if not step.get("target_id"):
+        text += _target_suffix(browser_service, None)
+    if step["action"] == "visual":
+        return format_browser_observation({"text": text, "image": record.get("image")})
+    return text
 
 
 if TYPE_CHECKING:
@@ -70,7 +106,10 @@ def browser_instruction_prompt() -> str:
   </Operating_Procedure>
   <Chain_Rules>
     - Text selectors must identify one visible control. Do not guess among duplicates.
-    - Put `get_content` or `get_visual_context` only last, and only when the next decision needs it.
+    - Put `get_content` or `get_visual_context` only last, and only when the next decision needs it. Content mode defaults to full; interactive returns control tables, text returns rendered text, and both lightweight modes skip screenshots.
+    - Prefer bounded `wait_for` conditions over sleeps: text_visible, text_hidden, url_contains use text; element_visible and element_enabled use element_uuid. Fixed waits plus wait_for timeouts share an 8000 ms budget; wait_for defaults to 5000 ms.
+    - Use scroll for directional page or element scrolling, set_checked for an explicit boolean state, select_option for a native option value, and input_text method=fill (default) or type. Standalone actions use UUIDs; chains may resolve one visible label for input, select, and checked controls.
+    - Typed text, key values, and option values are omitted from action reports. Fresh non-password page observations remain visible, even when they match earlier inputs. Verify progress from status or a fresh observation.
     - Visual coordinates still come from an earlier `get_browser_visual_context`. Do not chain a fresh visual capture and then click coordinates that have not been seen.
     - Do not chain target open/close/connect, `execute_browser_script`, console logs, or xpath lookup. Those stay separate tools.
     - `chain_browser_actions` stops on the first failed step and does not change the active target.
@@ -141,24 +180,43 @@ def get_browser_navigate_tool_definition() -> dict[str, Any]:
 
 def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
     tool_description = (
-        "Perform a mouse action on a live browser element using its UUID. "
-        "Use this for interaction and workflow testing on the rendered page: `action=click` clicks the target element, and `action=scroll_to` scrolls that element into view. "
-        "Always get the `element_uuid` from `get_browser_content` or `get_browser_elements_by_text` first. "
+        "Perform a mouse or directional scroll action on a live browser page. "
+        "Actions: click, scroll_to, set_checked (requires boolean checked), and scroll (requires direction up/down/left/right; amount defaults to 500, range 1-10000). scroll optionally targets an element_uuid; omit it to scroll the page. "
+        "click, scroll_to, and set_checked require element_uuid from get_browser_content or get_browser_elements_by_text; only scroll may omit it. "
         'Example: `{"action": "click", "element_uuid": "..."}` or `{"action": "scroll_to", "element_uuid": "..."}`.'
     )
     tool_arguments = {
         "action": {
             "type": "string",
-            "enum": ["click", "scroll_to"],
+            "enum": ["click", "scroll_to", "scroll", "set_checked"],
             "description": "Mouse action to perform on the element.",
         },
         "element_uuid": {
             "type": "string",
-            "description": "UUID of the target element from `get_browser_content` or `get_browser_elements_by_text`.",
+            "description": "Target UUID; required for click, scroll_to, set_checked; optional scroll container.",
         },
         "target_id": _target_id_argument(),
     }
-    tool_required = ["action", "element_uuid"]
+    tool_arguments.update(
+        {
+            "checked": {
+                "type": "boolean",
+                "description": "Required for set_checked; true checks, false unchecks.",
+            },
+            "direction": {
+                "type": "string",
+                "enum": ["up", "down", "left", "right"],
+                "description": "Required for scroll.",
+            },
+            "amount": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000,
+                "description": "Scroll distance in CSS pixels; scroll only, defaults to 500.",
+            },
+        }
+    )
+    tool_required = ["action"]
 
     return {
         "type": "function",
@@ -177,10 +235,13 @@ def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
 def get_browser_get_content_tool_definition() -> dict[str, Any]:
     """Get tool definition for browser content extraction."""
     tool_description = (
-        "Extract live rendered page content as markdown with tables of clickable, input, and scrollable elements. Use this after opening a page when you need interactive element discovery, workflow testing, authenticated or session-specific content, or inspection of rendered output. UUIDs remain stable across repeated calls when the XPath stays the same, but may become invalid after page rerenders or element removal. If the result mentions a painted surface, use `get_browser_visual_context` instead of clicking the canvas UUID. "
+        "Extract live rendered page content. mode=full (default) returns markdown, control tables, and a screenshot; interactive returns control tables only; text returns rendered text only. Both lightweight modes skip screenshots. Use this to discover controls or inspect rendered output. UUIDs may become invalid after page updates. For painted surfaces use get_browser_visual_context. "
         "get_browser_content tool's result is UNIQUE in whole conversation. Remember to summarize important information before calling again."
     )
-    tool_arguments = {"target_id": _target_id_argument()}
+    tool_arguments = {
+        "target_id": _target_id_argument(),
+        "mode": _content_mode_argument(),
+    }
     tool_required = []
 
     return {
@@ -203,32 +264,11 @@ def get_browser_get_content_tool_handler(
     """Get the handler function for the browser content extraction tool."""
 
     async def handle_browser_get_content(**params) -> list[dict[str, Any]] | str:
-        target_id = params.get("target_id")
-        content_kwargs = {"target_id": target_id} if target_id else {}
-        screenshot_kwargs = {"format": "jpeg", "quality": 70}
-        if target_id:
-            screenshot_kwargs["target_id"] = target_id
-        result = browser_service.get_page_content(**content_kwargs)
-        if result.get("success"):
-            browser_service.remember_page_content(result.get("content", ""), target_id)
-        context_image = browser_service.capture_screenshot(**screenshot_kwargs)
-
-        if result["success"]:
-            text = (
-                f"[UNIQUE]{result.get('content', 'Cannot get page content. Please try again.')}[/UNIQUE]"
-                f"{_target_suffix(browser_service, target_id)}"
-            )
-            tool_result = [
-                {
-                    "type": "text",
-                    "text": text,
-                },
-            ]
-            if context_image.get("success", False):
-                tool_result.append(context_image.get("screenshot", {}))
-            return tool_result
-        else:
-            raise RuntimeError(f"Content extraction failed: {result['error']}")
+        return _run_standalone_action(
+            browser_service,
+            {"action": "get_content", **params},
+            {"get_content"},
+        )
 
     return handle_browser_get_content
 
@@ -268,43 +308,11 @@ def get_browser_mouse_action_tool_handler(
     browser_service: BrowserAutomationService,
 ) -> Callable:
     async def handle_browser_mouse_action(**params) -> str:
-        action = params.get("action")
-        element_uuid = params.get("element_uuid")
-
-        if not action:
-            raise RuntimeError("No action provided for browser mouse action.")
-        if not element_uuid:
-            raise RuntimeError("No element_uuid provided for browser mouse action.")
-
-        target_id = params.get("target_id")
-        if action == "click":
-            result = browser_service.click_element(element_uuid, target_id=target_id)
-            if result.get("success", True):
-                return (
-                    f"{result.get('message', 'Success')}\n"
-                    f"action={action} uuid={element_uuid}\n"
-                    f"element={result.get('elementInfo', {}).get('text', 'Unknown')}"
-                    f"{_target_suffix(browser_service, target_id)}"
-                )
-            raise RuntimeError(
-                f"Mouse action failed: {result['error']}\naction={action} uuid={element_uuid}"
-            )
-
-        if action == "scroll_to":
-            result = browser_service.scroll_to_element(
-                element_uuid, target_id=target_id
-            )
-            if result.get("success", True):
-                return (
-                    f"{result.get('message', 'Success')}\n"
-                    f"action={action} uuid={element_uuid}"
-                    f"{_target_suffix(browser_service, target_id)}"
-                )
-            raise RuntimeError(
-                f"Mouse action failed: {result['error']}\nAction: {action}\nUUID: {element_uuid}"
-            )
-
-        raise RuntimeError("Invalid mouse action. Supported actions: click, scroll_to.")
+        return _run_standalone_action(
+            browser_service,
+            params,
+            {"click", "scroll_to", "scroll", "set_checked"},
+        )
 
     return handle_browser_mouse_action
 
@@ -312,24 +320,23 @@ def get_browser_mouse_action_tool_handler(
 def get_browser_keyboard_action_tool_definition() -> dict[str, Any]:
     tool_description = (
         "Perform a keyboard action in the browser for live-page interaction and workflow testing. "
-        "Use `action=input_text` to type text into a specific input element, and use `action=send_key` to send a keyboard key or shortcut to the browser. "
-        "Use the `value` field for both actions: for `input_text`, `value` is the text to type; for `send_key`, `value` is the key name such as `enter`, `escape`, `a`, or `f5`. "
-        "`element_uuid` is required only for `input_text`. `modifiers` are only used with `send_key`. "
+        "Actions: input_text (method=fill by default to replace, or type for keyboard entry), select_option (native option value), and send_key (supported key name or character, with optional modifiers for shortcuts). "
+        "All actions require a string value. input_text and select_option require element_uuid. method is input_text-only; modifiers are send_key-only. Typed text, key values, and option values are omitted from action reports; fresh non-password page observations remain visible. "
         'Examples: `{"action": "input_text", "element_uuid": "...", "value": "hello"}` and `{"action": "send_key", "value": "a", "modifiers": ["ctrl"]}`.'
     )
     tool_arguments = {
         "action": {
             "type": "string",
-            "enum": ["input_text", "send_key"],
+            "enum": ["input_text", "select_option", "send_key"],
             "description": "Keyboard action to perform.",
         },
         "element_uuid": {
             "type": "string",
-            "description": "UUID of the target input element. Required for `input_text`.",
+            "description": "UUID of the input or select control; required for input_text and select_option.",
         },
         "value": {
             "type": "string",
-            "description": "For `input_text`, the text to type. For `send_key`, the key name to send such as `enter`, `escape`, `a`, or `f5`.",
+            "description": "Text for input_text, native option value for select_option, or key name for send_key.",
         },
         "modifiers": {
             "type": "array",
@@ -337,12 +344,12 @@ def get_browser_keyboard_action_tool_definition() -> dict[str, Any]:
                 "type": "string",
                 "enum": ["ctrl", "alt", "shift", "meta"],
             },
-            "description": "Optional modifier keys used only with `send_key`.",
-            "default": [],
+            "description": "Optional modifier keys used only with `send_key`; defaults to none.",
         },
         "target_id": _target_id_argument(),
     }
-    tool_required = ["action"]
+    tool_arguments["method"] = _input_method_argument()
+    tool_required = ["action", "value"]
 
     return {
         "type": "function",
@@ -362,68 +369,10 @@ def get_browser_keyboard_action_tool_handler(
     browser_service: BrowserAutomationService,
 ) -> Callable:
     async def handle_browser_keyboard_action(**params) -> str:
-        action = params.get("action")
-
-        if not action:
-            raise RuntimeError("No action provided for browser keyboard action.")
-
-        if action == "input_text":
-            element_uuid = params.get("element_uuid")
-            value = params.get("value")
-
-            if not element_uuid:
-                raise RuntimeError(
-                    "No element_uuid provided for input_text keyboard action."
-                )
-            if value is None:
-                raise RuntimeError("No value provided for input_text keyboard action.")
-
-            target_id = params.get("target_id")
-            result = browser_service.input_data(
-                element_uuid, str(value), target_id=target_id
-            )
-            if result.get("success", True):
-                return (
-                    f"{result.get('message', 'Success')}\n"
-                    f"action={action} uuid={element_uuid} value={value}"
-                    f"{_target_suffix(browser_service, target_id)}"
-                )
-            raise RuntimeError(
-                f"Keyboard action failed: {result['error']}\n"
-                f"action={action} uuid={element_uuid} value={value}"
-            )
-
-        if action == "send_key":
-            value = params.get("value")
-            modifiers = params.get("modifiers", [])
-
-            if not value:
-                raise RuntimeError("No value provided for send_key keyboard action.")
-
-            target_id = params.get("target_id")
-            result = browser_service.dispatch_key_event(
-                value, modifiers, target_id=target_id
-            )
-            if result.get("success", False):
-                key_info = f"Key: {result.get('key')} (Code: {result.get('key_code')})"
-                modifiers_info = (
-                    f"Modifiers: {result.get('modifiers')}"
-                    if result.get("modifiers")
-                    else ""
-                )
-                success_msg = (
-                    f"{result.get('message', 'Success')} action={action} {key_info}"
-                )
-                if modifiers_info:
-                    success_msg += f" {modifiers_info}"
-                return f"{success_msg}{_target_suffix(browser_service, target_id)}"
-            raise RuntimeError(
-                f"Keyboard action failed: {result.get('error', 'Unknown error')}\n"
-                f"Action: {action}\nValue: {value}"
-            )
-
-        raise RuntimeError(
-            "Invalid keyboard action. Supported actions: input_text, send_key."
+        return _run_standalone_action(
+            browser_service,
+            params,
+            {"input_text", "select_option", "send_key"},
         )
 
     return handle_browser_keyboard_action
@@ -966,27 +915,11 @@ def get_browser_visual_context_tool_handler(
     browser_service: BrowserAutomationService,
 ) -> Callable:
     async def handle_browser_visual_context(**params) -> list[dict[str, Any]]:
-        target_id = params.get("target_id")
-        result = browser_service.get_visual_context(
-            target_id=target_id,
-            x=params.get("x"),
-            y=params.get("y"),
-            width=params.get("width"),
-            height=params.get("height"),
+        return _run_standalone_action(
+            browser_service,
+            {"action": "get_visual_context", **params},
+            {"get_visual_context"},
         )
-        if not result.get("success"):
-            raise RuntimeError(
-                f"Visual context failed: {result.get('error', 'unknown error')}"
-            )
-        text = (
-            f"[UNIQUE]{result.get('text', '')}[/UNIQUE]"
-            f"{_target_suffix(browser_service, target_id)}"
-        )
-        tool_result: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        screenshot = result.get("screenshot")
-        if isinstance(screenshot, dict):
-            tool_result.append(screenshot)
-        return tool_result
 
     return handle_browser_visual_context
 
@@ -1076,38 +1009,8 @@ def get_browser_visual_action_tool_handler(
     browser_service: BrowserAutomationService,
 ) -> Callable:
     async def handle_browser_visual_action(**params) -> list[dict[str, Any]]:
-        action = params.get("action")
-        frame_id = params.get("frame_id")
-        target_id = params.get("target_id")
-        if not action:
-            raise RuntimeError("No action provided for browser visual action.")
-        if not frame_id:
-            raise RuntimeError("No frame_id provided for browser visual action.")
-        result = browser_service.perform_visual_action(
-            action=str(action),
-            frame_id=str(frame_id),
-            target_id=target_id,
-            x=params.get("x"),
-            y=params.get("y"),
-            grid_cell=params.get("grid_cell"),
-            to_x=params.get("to_x"),
-            to_y=params.get("to_y"),
-            to_grid_cell=params.get("to_grid_cell"),
-            delta_x=params.get("delta_x"),
-            delta_y=params.get("delta_y"),
-            text=params.get("text"),
-        )
-        if not result.get("success"):
-            raise RuntimeError(
-                f"Visual action failed: {result.get('error', 'unknown error')}\n"
-                f"action={action} frame_id={frame_id}"
-            )
-        text = f"{result.get('text', 'Success')}{_target_suffix(browser_service, target_id)}"
-        tool_result: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        confirmation = result.get("confirmation")
-        if isinstance(confirmation, dict):
-            tool_result.append(confirmation)
-        return tool_result
+        step = {**params, "action": "visual", "visual_action": params.get("action")}
+        return _run_standalone_action(browser_service, step, {"visual"})
 
     return handle_browser_visual_action
 
@@ -1117,12 +1020,14 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
         "Run 1 to 12 known browser steps in one call. Use chain_browser_actions for a "
         "known sequence of 2 or more steps instead of one browser tool call per step. "
         "Use a single browser tool when the next step depends on reading a new page or "
-        "a new visual frame. Allowed actions are open_url, wait, click, scroll_to, "
-        "input_text, send_key, refresh, visual, and a final get_content or "
+        "a new visual frame. Allowed actions are open_url, wait, wait_for, click, scroll_to, scroll, set_checked, "
+        "input_text, select_option, send_key, refresh, visual, and a final get_content or "
         "get_visual_context. Stops on the first failed step. Does not open, close, "
         "connect, or change the active target. Text must match one visible control. "
         "After open_url or refresh, do not reuse earlier element UUIDs. Visual steps "
-        "require a frame_id already returned by get_browser_visual_context."
+        "require a frame_id already returned by get_browser_visual_context. "
+        "wait_for defaults to 5000 ms; wait and wait_for share an 8000 ms budget. "
+        "Use only action-specific fields; defaults apply at runtime only to their action. Observations must be last."
     )
     step_arguments = {
         "action": {
@@ -1130,9 +1035,13 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
             "enum": [
                 "open_url",
                 "wait",
+                "wait_for",
                 "click",
                 "scroll_to",
+                "scroll",
+                "set_checked",
                 "input_text",
+                "select_option",
                 "send_key",
                 "refresh",
                 "visual",
@@ -1159,11 +1068,11 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
         },
         "text": {
             "type": "string",
-            "description": "Visible control text, or text for a visual type_text step.",
+            "description": "Visible control label; visual type_text input; or text_visible/text_hidden/url_contains wait_for query.",
         },
         "value": {
             "type": "string",
-            "description": "Text to input, or the key name for send_key.",
+            "description": "Text to input, native option value for select_option, or key name for send_key.",
         },
         "modifiers": {
             "type": "array",
@@ -1171,7 +1080,7 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
                 "type": "string",
                 "enum": ["ctrl", "alt", "shift", "meta"],
             },
-            "description": "Optional send_key modifiers.",
+            "description": "Optional send_key modifiers; defaults to none.",
         },
         "visual_action": {
             "type": "string",
@@ -1198,10 +1107,51 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
         "to_grid_cell": {"type": "string", "description": "Drag end grid cell."},
         "delta_x": {"type": "number", "description": "Visual scroll horizontal delta."},
         "delta_y": {"type": "number", "description": "Visual scroll vertical delta."},
-        "width": {"type": "number", "description": "Optional visual-context zoom width."},
-        "height": {"type": "number", "description": "Optional visual-context zoom height."},
+        "width": {
+            "type": "number",
+            "description": "Optional visual-context zoom width.",
+        },
+        "height": {
+            "type": "number",
+            "description": "Optional visual-context zoom height.",
+        },
         "target_id": _target_id_argument(),
+        "mode": _content_mode_argument(),
+        "method": _input_method_argument(),
+        "checked": {"type": "boolean", "description": "Required set_checked state."},
+        "direction": {
+            "type": "string",
+            "enum": ["up", "down", "left", "right"],
+            "description": "Required for scroll.",
+        },
+        "amount": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10000,
+            "default": 500,
+            "description": "scroll distance in CSS pixels; defaults to 500 for scroll.",
+        },
+        "condition": {
+            "type": "string",
+            "enum": [
+                "text_visible",
+                "text_hidden",
+                "url_contains",
+                "element_visible",
+                "element_enabled",
+            ],
+            "description": "wait_for only. Text conditions require text; element conditions require element_uuid, never both.",
+        },
+        "timeout_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8000,
+            "default": 5000,
+            "description": "wait_for only; defaults to 5000, included in the total 8000 ms wait budget.",
+        },
     }
+    for argument in step_arguments.values():
+        argument.pop("default", None)
     return {
         "type": "function",
         "function": {
@@ -1219,6 +1169,7 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
                             "type": "object",
                             "properties": step_arguments,
                             "required": ["action"],
+                            "additionalProperties": False,
                         },
                     },
                     "target_id": _target_id_argument(),

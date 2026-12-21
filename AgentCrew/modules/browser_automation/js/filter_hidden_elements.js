@@ -107,6 +107,20 @@ function filterHiddenElements() {
     const hiddenElements = cloneDoc.querySelectorAll("[data-hidden='true']");
     hiddenElements.forEach((el) => el.remove());
 
+    cloneDoc.querySelectorAll("*").forEach((element) => {
+      if (element.tagName.toLowerCase() === "input" && element.type === "password") {
+        Array.from(element.attributes).forEach((attribute) => element.removeAttribute(attribute.name));
+        element.setAttribute("type", "password");
+      } else {
+        Array.from(element.attributes).forEach((attribute) => {
+          const name = attribute.name.toLowerCase();
+          if (name.startsWith("on") || name.startsWith("data-") || ["srcdoc", "nonce"].includes(name)) {
+            element.removeAttribute(attribute.name);
+          }
+        });
+      }
+    });
+
     const filteredHTML = cloneDoc.documentElement.outerHTML;
 
     return {
@@ -117,8 +131,7 @@ function filterHiddenElements() {
   } catch (error) {
     return {
       success: false,
-      error: error.message,
-      stack: error.stack,
+      error: "Could not filter page HTML safely.",
     };
   }
 }
