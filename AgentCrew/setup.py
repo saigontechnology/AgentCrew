@@ -463,6 +463,7 @@ class ApplicationSetup:
             "REFUSELESS_API_KEY",
             "TAVILY_API_KEY",
             "KEENABLE_API_KEY",
+            "FIRECRAWL_API_KEY",
             "VOYAGE_API_KEY",
             "ELEVENLABS_API_KEY",
             "CURSOR_API_KEY",
@@ -743,10 +744,15 @@ class ApplicationSetup:
         clipboard_service = ClipboardService()
 
         try:
-            if os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower() == "keenable":
+            web_search_provider = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
+            if web_search_provider == "keenable":
                 from AgentCrew.modules.web_search import KeenableSearchService
 
                 search_service = KeenableSearchService()
+            elif web_search_provider == "firecrawl":
+                from AgentCrew.modules.web_search import FirecrawlSearchService
+
+                search_service = FirecrawlSearchService()
             else:
                 from AgentCrew.modules.web_search import TavilySearchService
 
