@@ -67,6 +67,7 @@ nvidia = [
   "docling==2.153.0",
 ]
 redis = ["redis==8.2.0"]
+webrouter = ["webrouter>=0.19,<0.20"]
 gui = ["qtawesome==1.4.2", "pyside6==6.11.2"]
 
 [tool.uv]

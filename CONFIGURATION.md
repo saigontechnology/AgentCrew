@@ -194,7 +194,7 @@ They can also be set directly as environment variables.
 | `FIREWORKS_API_KEY` | Fireworks AI provider credential. |
 | `REFUSELESS_API_KEY` | Refuseless OpenAI-compatible chat provider credential. |
 | `TAVILY_API_KEY` | Tavily web-search feature credential; not an LLM provider credential. |
-| `WEB_SEARCH_PROVIDER` | Set to `keenable` to use [Keenable](https://keenable.ai) for `search_web` and `fetch_webpage` instead of Tavily. Works without a key; `crawl_website` is not available with Keenable. |
+| `WEB_SEARCH_PROVIDER` | Set to `keenable` to use [Keenable](https://keenable.ai), or `webrouter` to use [WebRouter](https://github.com/Nimbleway/webrouter), for `search_web` and `fetch_webpage` instead of Tavily. Both work without a key; `crawl_website` is not available with either. WebRouter needs the optional extra (`pip install 'agentcrew-ai[webrouter]'`) and never reads vendor keys from the environment. Its queries go to Nimble first, then to the next keyless backend in WebRouter's order if Nimble fails or returns nothing. |
 | `KEENABLE_API_KEY` | Optional Keenable key for higher rate limits when `WEB_SEARCH_PROVIDER=keenable`. |
 | `VOYAGE_API_KEY` | Voyage embedding credential for the normal memory path. |
 | `ELEVENLABS_API_KEY` | ElevenLabs voice-synthesis credential. |

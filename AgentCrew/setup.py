@@ -743,10 +743,15 @@ class ApplicationSetup:
         clipboard_service = ClipboardService()
 
         try:
-            if os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower() == "keenable":
+            web_search_provider = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
+            if web_search_provider == "keenable":
                 from AgentCrew.modules.web_search import KeenableSearchService
 
                 search_service = KeenableSearchService()
+            elif web_search_provider == "webrouter":
+                from AgentCrew.modules.web_search import WebRouterSearchService
+
+                search_service = WebRouterSearchService()
             else:
                 from AgentCrew.modules.web_search import TavilySearchService
 
