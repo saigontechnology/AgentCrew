@@ -57,24 +57,33 @@ def browser_instruction_prompt() -> str:
     - Use mouse and keyboard tools for normal user interactions.
     - Use `execute_browser_script` to inspect DOM state, debug page behavior, verify values, and extract structured data from the rendered page.
     - Use browser log view when the page behaves unexpectedly, actions do nothing, content fails to render, or runtime errors may explain failures.
+    - Use `chain_browser_actions` for a known sequence of 2 or more steps instead of one browser tool call per step.
+    - Use a single browser tool when the next step depends on reading a new page or a new visual frame.
   </Tool_Selection>
   <Operating_Procedure>
-    1. Inspect the current page before acting. Identify visible controls, labels, fields, errors, loading states, and likely next steps.
-    2. Choose one action at a time: click, type, submit, navigate, or inspect.
-    3. After every interaction, re-read the page state before the next action. Do not assume prior element references are still valid; page updates can invalidate existing element UUIDs even when stable mappings are preserved where possible.
-    4. If navigation, modal changes, rerendering, or async loading occurs, inspect again before continuing.
-    5. For failed or ambiguous interactions, use `execute_browser_script` to inspect DOM details and use browser logs to diagnose JS/runtime issues.
+    1. Inspect the current page before acting when the next control is not already known. Identify visible controls, labels, fields, errors, loading states, and likely next steps.
+    2. Use `chain_browser_actions` for a known sequence of 2 or more steps instead of one browser tool call per step. Use a single browser tool when the next step depends on reading a new page or a new visual frame.
+    3. Do not assume prior element references are still valid; page updates can invalidate existing element UUIDs even when stable mappings are preserved where possible. After `open_url` or `refresh`, do not reuse UUIDs from before that step.
+    4. If the next step depends on navigation, modal changes, rerendering, or async loading, inspect again before continuing. Do not guess that result inside a chain.
+    5. For failed or ambiguous interactions, use `execute_browser_script` to inspect DOM details and use browser logs to diagnose JS/runtime issues. Do not chain those tools.
     6. For scraping, wait until the target content is rendered, verify the page state, then extract only the needed data in a structured form.
   </Operating_Procedure>
+  <Chain_Rules>
+    - Text selectors must identify one visible control. Do not guess among duplicates.
+    - Put `get_content` or `get_visual_context` only last, and only when the next decision needs it.
+    - Visual coordinates still come from an earlier `get_browser_visual_context`. Do not chain a fresh visual capture and then click coordinates that have not been seen.
+    - Do not chain target open/close/connect, `execute_browser_script`, console logs, or xpath lookup. Those stay separate tools.
+    - `chain_browser_actions` stops on the first failed step and does not change the active target.
+  </Chain_Rules>
   <Best_Practices>
     - Prefer stable UI targets: visible text, labels, roles, form context, and nearby headings.
     - Use keyboard actions for text entry, submit flows, tab navigation, and shortcut-driven interactions.
     - Use script execution for verification and extraction, not as a first choice to bypass normal UI behavior.
-    - Keep actions reversible and incremental; confirm progress after each step.
+    - Confirm progress when the next step depends on a new page or visual frame.
     - When testing, validate both expected success states and visible error states.
   </Best_Practices>
   <Efficiency_And_Reliability_Rules>
-    - Do not perform long chains of clicks or keystrokes without checking the updated page.
+    - Use `chain_browser_actions` for a known sequence of 2 or more steps instead of one browser tool call per step.
     - Do not reuse stale assumptions after DOM updates, route changes, or form submissions.
     - Do not overuse script execution when a normal click or typing action is sufficient.
     - Do not use static fetch tools to infer live UI state.
@@ -101,7 +110,7 @@ def browser_instruction_prompt() -> str:
 
 def get_browser_navigate_tool_definition() -> dict[str, Any]:
     """Get tool definition for browser navigation."""
-    tool_description = "Navigate to a URL in the browser when you need a live rendered page for interaction, workflow testing, authenticated or session-specific access, JavaScript-rendered content, or inspection of page behavior. Check result before proceeding with other actions."
+    tool_description = "Navigate to a URL in the browser when you need a live rendered page for interaction, workflow testing, authenticated or session-specific access, JavaScript-rendered content, or inspection of page behavior."
     tool_arguments = {
         "url": {
             "type": "string",
@@ -1103,6 +1112,138 @@ def get_browser_visual_action_tool_handler(
     return handle_browser_visual_action
 
 
+def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
+    tool_description = (
+        "Run 1 to 12 known browser steps in one call. Use chain_browser_actions for a "
+        "known sequence of 2 or more steps instead of one browser tool call per step. "
+        "Use a single browser tool when the next step depends on reading a new page or "
+        "a new visual frame. Allowed actions are open_url, wait, click, scroll_to, "
+        "input_text, send_key, refresh, visual, and a final get_content or "
+        "get_visual_context. Stops on the first failed step. Does not open, close, "
+        "connect, or change the active target. Text must match one visible control. "
+        "After open_url or refresh, do not reuse earlier element UUIDs. Visual steps "
+        "require a frame_id already returned by get_browser_visual_context."
+    )
+    step_arguments = {
+        "action": {
+            "type": "string",
+            "enum": [
+                "open_url",
+                "wait",
+                "click",
+                "scroll_to",
+                "input_text",
+                "send_key",
+                "refresh",
+                "visual",
+                "get_content",
+                "get_visual_context",
+            ],
+            "description": "Browser step to run.",
+        },
+        "url": {
+            "type": "string",
+            "description": "HTTP or HTTPS URL. Required for open_url.",
+        },
+        "profile": {
+            "type": "string",
+            "description": "Chrome profile for open_url. Defaults to Default.",
+        },
+        "ms": {
+            "type": "integer",
+            "description": "Wait duration in milliseconds, 50-2000. Defaults to 300.",
+        },
+        "element_uuid": {
+            "type": "string",
+            "description": "Element UUID. Use this or text, not both.",
+        },
+        "text": {
+            "type": "string",
+            "description": "Visible control text, or text for a visual type_text step.",
+        },
+        "value": {
+            "type": "string",
+            "description": "Text to input, or the key name for send_key.",
+        },
+        "modifiers": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "enum": ["ctrl", "alt", "shift", "meta"],
+            },
+            "description": "Optional send_key modifiers.",
+        },
+        "visual_action": {
+            "type": "string",
+            "enum": [
+                "click",
+                "double_click",
+                "right_click",
+                "hover",
+                "drag",
+                "scroll",
+                "type_text",
+            ],
+            "description": "Visual action. Requires frame_id from an earlier visual context.",
+        },
+        "frame_id": {
+            "type": "string",
+            "description": "frame_id from an earlier get_browser_visual_context. Required for visual.",
+        },
+        "x": {"type": "number", "description": "Normalized x, 0-1000."},
+        "y": {"type": "number", "description": "Normalized y, 0-1000."},
+        "grid_cell": {"type": "string", "description": "Grid cell such as R4C7."},
+        "to_x": {"type": "number", "description": "Drag end x, 0-1000."},
+        "to_y": {"type": "number", "description": "Drag end y, 0-1000."},
+        "to_grid_cell": {"type": "string", "description": "Drag end grid cell."},
+        "delta_x": {"type": "number", "description": "Visual scroll horizontal delta."},
+        "delta_y": {"type": "number", "description": "Visual scroll vertical delta."},
+        "width": {"type": "number", "description": "Optional visual-context zoom width."},
+        "height": {"type": "number", "description": "Optional visual-context zoom height."},
+        "target_id": _target_id_argument(),
+    }
+    return {
+        "type": "function",
+        "function": {
+            "name": "chain_browser_actions",
+            "description": tool_description,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "description": "Ordered browser steps. Observation steps must be last.",
+                        "items": {
+                            "type": "object",
+                            "properties": step_arguments,
+                            "required": ["action"],
+                        },
+                    },
+                    "target_id": _target_id_argument(),
+                },
+                "required": ["actions"],
+            },
+        },
+    }
+
+
+def get_chain_browser_actions_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_chain_browser_actions(**params):
+        from .chain import run_browser_action_chain
+
+        return run_browser_action_chain(
+            browser_service,
+            params.get("actions"),
+            params.get("target_id"),
+        )
+
+    return handle_chain_browser_actions
+
+
 def register(service_instance=None, agent=None):
     """Register browser automation tools with the central registry or directly with an agent."""
     from AgentCrew.modules.tools.registration import register_tool
@@ -1134,6 +1275,12 @@ def register(service_instance=None, agent=None):
     register_tool(
         get_browser_navigate_tool_definition,
         get_browser_navigate_tool_handler,
+        service_instance,
+        agent,
+    )
+    register_tool(
+        get_chain_browser_actions_tool_definition,
+        get_chain_browser_actions_tool_handler,
         service_instance,
         agent,
     )

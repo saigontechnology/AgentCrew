@@ -17,6 +17,22 @@ SEQUENTIAL_TOOLS = frozenset(
         "list_worktree",
         "activate_skill",
         "craft_skill",
+        "chain_browser_actions",
+        "list_browser_targets",
+        "open_browser_target",
+        "connect_browser_target",
+        "close_browser_target",
+        "open_browser_url",
+        "perform_browser_mouse_action",
+        "get_browser_visual_context",
+        "perform_browser_visual_action",
+        "get_browser_content",
+        "perform_browser_keyboard_action",
+        "get_browser_elements_by_text",
+        "refresh_browser_content",
+        "execute_browser_script",
+        "view_browser_console_log",
+        "get_browser_element_xpath",
     }
 )
 SEQUENTIAL_PREFIXES = ("browser_",)

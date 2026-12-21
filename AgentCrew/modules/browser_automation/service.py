@@ -22,6 +22,7 @@ from AgentCrew.modules.utils.file_handler import optimize_image_data_uri
 from .chrome_manager import ChromeManager
 from .console_listener import ConsoleListener, connect_remote_tab
 from .element_extractor import (
+    _evaluate_elements,
     clean_markdown_images,
     extract_clickable_elements,
     extract_elements_by_text,
@@ -61,6 +62,118 @@ REMOTE_CONNECTION_ERROR = (
     "No local browser was launched."
 )
 UNKNOWN_TARGET_ERROR = "Browser target is unknown or not owned by AgentCrew."
+_ACTION_TEXT_LIMIT = 50
+_NO_INPUT_DESCRIPTION = "_no description_"
+
+
+def _collapsed(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _visible_action_text(text: str) -> str:
+    collapsed = _collapsed(text)
+    if _is_extractor_truncation(collapsed):
+        collapsed = collapsed[:-3].rstrip()
+    return collapsed.casefold()
+
+
+def _is_extractor_truncation(collapsed: str) -> bool:
+    return collapsed.endswith("...") and len(collapsed) - 3 == _ACTION_TEXT_LIMIT
+
+
+def _action_labels(kind: str, element: dict[str, Any]) -> list[str]:
+    if kind == "clickable":
+        text = element.get("text")
+        return [text] if isinstance(text, str) and text.strip() else []
+    labels: list[str] = []
+    description = element.get("description")
+    name = element.get("name")
+    if (
+        isinstance(description, str)
+        and description.strip()
+        and description != _NO_INPUT_DESCRIPTION
+    ):
+        labels.append(description)
+    if isinstance(name, str) and name.strip():
+        labels.append(name)
+    return labels
+
+
+def _label_matches(query: str, label: str, *, exact: bool) -> bool:
+    query_text = _visible_action_text(query)
+    label_text = _visible_action_text(label)
+    if not query_text or not label_text:
+        return False
+    if exact:
+        return query_text == label_text
+    if query_text in label_text:
+        return True
+    collapsed = _collapsed(label)
+    return _is_extractor_truncation(collapsed) and query_text.startswith(label_text)
+
+
+def _select_action_target(
+    kind: str, text: str, elements: list[dict[str, Any]]
+) -> dict[str, Any]:
+    exact: list[tuple[dict[str, Any], str]] = []
+    partial: list[tuple[dict[str, Any], str]] = []
+    for element in elements:
+        if not isinstance(element, dict):
+            continue
+        xpath = element.get("xpath")
+        if not isinstance(xpath, str) or not xpath:
+            continue
+        labels = _action_labels(kind, element)
+        exact_label = next(
+            (label for label in labels if _label_matches(text, label, exact=True)),
+            None,
+        )
+        if exact_label is not None:
+            exact.append((element, exact_label))
+            continue
+        partial_label = next(
+            (label for label in labels if _label_matches(text, label, exact=False)),
+            None,
+        )
+        if partial_label is not None:
+            partial.append((element, partial_label))
+    chosen = exact or partial
+    if len(chosen) == 1:
+        element, label = chosen[0]
+        return {"success": True, "element": element, "text": label}
+    if not chosen:
+        return {
+            "success": False,
+            "error": f"No visible {kind} element matches {text!r}.",
+        }
+    candidates = [label for _, label in chosen[:5]]
+    joined = "; ".join(candidates)
+    return {
+        "success": False,
+        "error": (
+            f"Multiple {kind} elements match {text!r}. Do not guess. "
+            f"Candidates: {joined}"
+        ),
+        "candidates": candidates,
+    }
+
+
+def _runtime_evaluate_value(result: Any) -> Any:
+    payload: Any = None
+    if isinstance(result, tuple) and len(result) >= 2:
+        payload = result[1]
+    elif isinstance(result, dict):
+        payload = result
+    if isinstance(payload, list):
+        payload = payload[0] if payload else None
+    if not isinstance(payload, dict):
+        return None
+    inner = payload.get("result", {})
+    if isinstance(inner, dict) and "result" in inner:
+        inner = inner.get("result", {})
+    if isinstance(inner, dict):
+        return inner.get("value")
+    return None
 
 
 class BrowserAutomationService:
@@ -1516,6 +1629,84 @@ class BrowserAutomationService:
                 "error": f"Get elements by text error: {e!s}",
                 "text": text,
             }
+        finally:
+            self._end_operation()
+
+    def resolve_action_target(
+        self,
+        kind: str,
+        text: str,
+        target_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Resolve one visible clickable or input element to a session UUID."""
+        try:
+            self._begin_operation(target_id)
+            if kind not in {"clickable", "input"}:
+                return {
+                    "success": False,
+                    "error": f"Unknown resolve kind: {kind}",
+                    "kind": kind,
+                }
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                raise RuntimeError("Chrome interface is not initialized")
+            if kind == "clickable":
+                js_code = js_loader.get_extract_clickable_elements_js()
+            else:
+                js_code = js_loader.get_extract_input_elements_js()
+            elements = _evaluate_elements(self.chrome_interface, js_code)
+            selected = _select_action_target(kind, text, elements)
+            if not selected.get("success"):
+                selected["kind"] = kind
+                return selected
+            element = selected["element"]
+            element_uuid = self._get_or_create_uuid_for_xpath(element["xpath"])
+            return {
+                "success": True,
+                "uuid": element_uuid,
+                "text": selected["text"],
+                "kind": kind,
+            }
+        except Exception as exc:
+            logger.error(f"Resolve action target error: {exc}")
+            return {
+                "success": False,
+                "error": f"Resolve action target error: {exc}",
+                "kind": kind,
+            }
+        finally:
+            self._end_operation()
+
+    def wait_until_ready(
+        self,
+        target_id: str | None = None,
+        timeout_seconds: int = 5,
+    ) -> dict[str, Any]:
+        """Poll document.readyState until complete or timeout. Timeout is not a failure."""
+        self._begin_operation(target_id)
+        try:
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                return {"success": True, "ready": "timeout"}
+            deadline = time.monotonic() + timeout_seconds
+            while True:
+                state = None
+                try:
+                    evaluated = self.chrome_interface.Runtime.evaluate(
+                        expression="document.readyState",
+                        returnByValue=True,
+                    )
+                    state = _runtime_evaluate_value(evaluated)
+                except Exception as exc:
+                    logger.warning(f"Ready state poll failed: {exc}")
+                if state == "complete":
+                    return {"success": True, "ready": "complete"}
+                if time.monotonic() >= deadline:
+                    return {"success": True, "ready": "timeout"}
+                time.sleep(0.2)
+        except Exception as exc:
+            logger.warning(f"Ready wait failed: {exc}")
+            return {"success": True, "ready": "timeout"}
         finally:
             self._end_operation()
 
