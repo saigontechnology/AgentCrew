@@ -396,6 +396,8 @@ class CustomLLMService(OpenAIService):
             if isinstance(msg.get("content", ""), list):
                 filter_msg_content = []
                 for part in msg["content"]:
+                    if isinstance(part, dict):
+                        part.pop("agentcrew_image_role", None)
                     if part.get("type", "text") == "image_url":
                         if "vision" in ModelRegistry.get_model_capabilities(
                             f"{self._provider_name}/{self.model}"

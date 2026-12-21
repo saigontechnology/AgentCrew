@@ -5,6 +5,7 @@ This service provides functionality to navigate web pages, click elements,
 scroll content, and extract page information using Chrome DevTools Protocol.
 """
 
+import base64
 import os
 import time
 import urllib.parse
@@ -39,6 +40,19 @@ from .targets import (
     connectable_target_ids,
     parse_discovered_target,
     rewrite_websocket,
+)
+from .visual import (
+    VisualCoordinateError,
+    VisualFrame,
+    annotate_grid,
+    assert_inside_frame,
+    clamp_to_viewport,
+    draw_crosshair,
+    image_size,
+    norm_to_css,
+    resolve_optional_point,
+    visual_image_part,
+    zoom_clip,
 )
 
 REMOTE_CONNECTION_ERROR = (
@@ -82,6 +96,7 @@ class BrowserAutomationService:
         self._xpath_to_uuid_mapping: dict[str, str] = {}
         self._is_initialized = False
         self._last_page_content: str = ""
+        self._visual_frames: dict[str, VisualFrame] = {}
         self._console_listener_impl = ConsoleListener(debug_port=debug_port)
 
     @property
@@ -191,6 +206,7 @@ class BrowserAutomationService:
             self._uuid_to_xpath_mapping = {}
             self._xpath_to_uuid_mapping = {}
             self._last_page_content = ""
+            self._visual_frames = {}
             self._remote_target_id = None
             self._is_initialized = False
             if cleanup_chrome and self.chrome_manager:
@@ -1236,6 +1252,7 @@ class BrowserAutomationService:
             )
 
             current_url = JavaScriptExecutor.get_current_url(self.chrome_interface)
+            final_content += self._painted_surface_hint()
 
             return {
                 "success": True,
@@ -1501,6 +1518,542 @@ class BrowserAutomationService:
             }
         finally:
             self._end_operation()
+
+    def get_visual_context(
+        self,
+        target_id: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        width: float | None = None,
+        height: float | None = None,
+    ) -> dict[str, Any]:
+        """Capture a clean annotated screenshot and store its coordinate frame.
+
+        Normalized coordinates in the returned image map to this frame, not to
+        raw screenshot pixels. DOM element boxes are not drawn.
+        """
+        try:
+            self._begin_operation(target_id)
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                raise RuntimeError("Chrome interface is not initialized")
+
+            zoom_values = (x, y, width, height)
+            if any(value is not None for value in zoom_values) and any(
+                value is None for value in zoom_values
+            ):
+                return {
+                    "success": False,
+                    "error": "Zoom requires x, y, width, and height together.",
+                }
+
+            viewport_width, viewport_height, device_pixel_ratio = (
+                self._read_viewport_metrics()
+            )
+            clip = None
+            origin_x = 0.0
+            origin_y = 0.0
+            frame_width = viewport_width
+            frame_height = viewport_height
+            if all(value is not None for value in zoom_values):
+                origin_x, origin_y, frame_width, frame_height, scale = zoom_clip(
+                    viewport_width,
+                    viewport_height,
+                    x,
+                    y,
+                    width,
+                    height,
+                )
+                clip = {
+                    "x": origin_x,
+                    "y": origin_y,
+                    "width": frame_width,
+                    "height": frame_height,
+                    "scale": scale,
+                }
+
+            raw = self._capture_png(clip)
+            annotated, image_width, image_height = annotate_grid(raw)
+            data_uri = optimize_image_data_uri(
+                "data:image/png;base64," + base64.b64encode(annotated).decode("ascii")
+            )
+            shown_width, shown_height = self._data_uri_image_size(
+                data_uri, (image_width, image_height)
+            )
+            frame = VisualFrame(
+                frame_id=uuid.uuid4().hex[:12],
+                origin_x=origin_x,
+                origin_y=origin_y,
+                width=frame_width,
+                height=frame_height,
+                viewport_width=viewport_width,
+                viewport_height=viewport_height,
+            )
+            self._visual_frames[self._visual_target_key(target_id)] = frame
+            surfaces = self._painted_surfaces()
+            return {
+                "success": True,
+                "frame_id": frame.frame_id,
+                "text": self._visual_context_text(
+                    frame,
+                    shown_width,
+                    shown_height,
+                    device_pixel_ratio,
+                    surfaces,
+                ),
+                "screenshot": visual_image_part(data_uri),
+                "surfaces": surfaces,
+            }
+        except VisualCoordinateError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:
+            logger.error(f"Visual context error: {exc}")
+            return {"success": False, "error": f"Visual context error: {exc}"}
+        finally:
+            self._end_operation()
+
+    def perform_visual_action(
+        self,
+        action: str,
+        frame_id: str | None = None,
+        target_id: str | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        grid_cell: str | None = None,
+        to_x: float | None = None,
+        to_y: float | None = None,
+        to_grid_cell: str | None = None,
+        delta_x: float | None = None,
+        delta_y: float | None = None,
+        text: str | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a mouse or typing action using the latest visual frame."""
+        try:
+            self._begin_operation(target_id)
+            self._ensure_chrome_running()
+            if self.chrome_interface is None:
+                raise RuntimeError("Chrome interface is not initialized")
+            frame = self._require_visual_frame(target_id, frame_id)
+            point = resolve_optional_point(x=x, y=y, grid_cell=grid_cell)
+            end = resolve_optional_point(x=to_x, y=to_y, grid_cell=to_grid_cell)
+            css_point = self._css_point(frame, point) if point else None
+            css_end = self._css_point(frame, end) if end else None
+
+            if action in {"click", "double_click", "right_click", "hover", "scroll"}:
+                if css_point is None:
+                    raise VisualCoordinateError(
+                        "This action requires x and y, or a grid_cell."
+                    )
+                self._dispatch_visual_point(action, css_point, delta_x, delta_y)
+            elif action == "drag":
+                if css_point is None or css_end is None:
+                    raise VisualCoordinateError(
+                        "drag requires a start point and an end point."
+                    )
+                self._dispatch_drag(css_point, css_end)
+            elif action == "type_text":
+                if text is None or text == "":
+                    raise VisualCoordinateError("type_text requires text.")
+                if css_point is not None:
+                    self._dispatch_click(css_point)
+                typing_result = JavaScriptExecutor.simulate_typing(
+                    self.chrome_interface, text
+                )
+                if not typing_result.get("success", False):
+                    return {
+                        **typing_result,
+                        "frame_id": frame.frame_id,
+                        "input_value": text,
+                    }
+            else:
+                raise VisualCoordinateError(
+                    "Invalid visual action. Supported actions: click, double_click, "
+                    "right_click, hover, drag, scroll, type_text."
+                )
+
+            confirmation = None
+            confirmation_error = None
+            confirm_point = None if action == "hover" else (css_end or css_point)
+            if confirm_point is not None:
+                try:
+                    confirmation = self._confirmation_image(frame, confirm_point)
+                except Exception as exc:
+                    confirmation_error = str(exc)
+                    logger.warning(f"Visual confirmation capture failed: {exc}")
+
+            return {
+                "success": True,
+                "message": "Visual action completed",
+                "frame_id": frame.frame_id,
+                "text": self._visual_action_text(
+                    action,
+                    frame,
+                    point,
+                    end,
+                    css_point,
+                    css_end,
+                    confirmation_error,
+                ),
+                "confirmation": confirmation,
+                "confirmation_error": confirmation_error,
+            }
+        except VisualCoordinateError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:
+            logger.error(f"Visual action error: {exc}")
+            return {"success": False, "error": f"Visual action error: {exc}"}
+        finally:
+            self._end_operation()
+
+    def _visual_target_key(self, target_id: str | None) -> str:
+        if target_id:
+            return target_id
+        active = getattr(self, "_active_session", None)
+        active_id = getattr(active, "target_id", None)
+        return active_id or "active"
+
+    def _require_visual_frame(
+        self, target_id: str | None, frame_id: str | None
+    ) -> VisualFrame:
+        if not frame_id:
+            raise VisualCoordinateError(
+                "frame_id is required. Call get_browser_visual_context and use "
+                "the returned frame_id."
+            )
+        frame = self._visual_frames.get(self._visual_target_key(target_id))
+        if frame is None or frame.frame_id != frame_id:
+            raise VisualCoordinateError(
+                "Visual frame is missing or stale. Call get_browser_visual_context "
+                "again."
+            )
+        return frame
+
+    def _css_point(
+        self, frame: VisualFrame, point: tuple[int, int]
+    ) -> tuple[float, float]:
+        css_x, css_y = norm_to_css(frame, point[0], point[1])
+        assert_inside_frame(frame, css_x, css_y)
+        return clamp_to_viewport(
+            css_x, css_y, frame.viewport_width, frame.viewport_height
+        )
+
+    def _dispatch_visual_point(
+        self,
+        action: str,
+        point: tuple[float, float],
+        delta_x: float | None,
+        delta_y: float | None,
+    ) -> None:
+        if action == "click":
+            self._dispatch_click(point)
+        elif action == "double_click":
+            self._dispatch_click(point, click_count=1)
+            time.sleep(0.05)
+            self._dispatch_click(point, click_count=2)
+        elif action == "right_click":
+            self._dispatch_click(point, button="right")
+        elif action == "hover":
+            self._dispatch_mouse("mouseMoved", point[0], point[1])
+        elif action == "scroll":
+            wheel_x = 0.0 if delta_x is None else float(delta_x)
+            wheel_y = -240.0 if delta_y is None else float(delta_y)
+            self._dispatch_mouse(
+                "mouseWheel",
+                point[0],
+                point[1],
+                delta_x=wheel_x,
+                delta_y=wheel_y,
+            )
+        time.sleep(0.2)
+
+    def _dispatch_click(
+        self,
+        point: tuple[float, float],
+        button: str = "left",
+        click_count: int = 1,
+    ) -> None:
+        self._dispatch_mouse("mouseMoved", point[0], point[1])
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mousePressed",
+            point[0],
+            point[1],
+            button=button,
+            click_count=click_count,
+        )
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mouseReleased",
+            point[0],
+            point[1],
+            button=button,
+            click_count=click_count,
+        )
+
+    def _dispatch_drag(
+        self, start: tuple[float, float], end: tuple[float, float]
+    ) -> None:
+        self._dispatch_mouse("mouseMoved", start[0], start[1])
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mousePressed", start[0], start[1], button="left", click_count=1
+        )
+        steps = 5
+        for index in range(1, steps + 1):
+            moved_x = start[0] + (end[0] - start[0]) * index / steps
+            moved_y = start[1] + (end[1] - start[1]) * index / steps
+            time.sleep(0.02)
+            self._dispatch_mouse(
+                "mouseMoved", moved_x, moved_y, button="left", click_count=1
+            )
+        time.sleep(0.05)
+        self._dispatch_mouse(
+            "mouseReleased", end[0], end[1], button="left", click_count=1
+        )
+        time.sleep(0.2)
+
+    def _dispatch_mouse(
+        self,
+        event_type: str,
+        x: float,
+        y: float,
+        button: str = "none",
+        click_count: int = 0,
+        delta_x: float = 0,
+        delta_y: float = 0,
+    ) -> None:
+        if self.chrome_interface is None:
+            raise RuntimeError("Chrome interface is not initialized")
+        payload: dict[str, Any] = {
+            "type": event_type,
+            "x": x,
+            "y": y,
+            "button": button,
+            "clickCount": click_count,
+        }
+        if event_type == "mouseWheel":
+            payload["deltaX"] = delta_x
+            payload["deltaY"] = delta_y
+        self.chrome_interface.Input.dispatchMouseEvent(**payload)
+
+    def _read_viewport_metrics(self) -> tuple[float, float, float | None]:
+        if self.chrome_interface is None:
+            raise RuntimeError("Chrome interface is not initialized")
+        payload = self._cdp_result(self.chrome_interface.Page.getLayoutMetrics())
+        css = payload.get("cssLayoutViewport") or payload.get("layoutViewport") or {}
+        width = float(css.get("clientWidth") or 0)
+        height = float(css.get("clientHeight") or 0)
+        if width <= 0 or height <= 0:
+            raise RuntimeError("Could not read the CSS viewport size")
+        return width, height, self._device_pixel_ratio()
+
+    def _device_pixel_ratio(self) -> float | None:
+        if self.chrome_interface is None:
+            return None
+        try:
+            measured = JavaScriptExecutor.execute_and_parse_result(
+                self.chrome_interface, "window.devicePixelRatio"
+            )
+        except Exception:
+            return None
+        if (
+            isinstance(measured, (int, float))
+            and not isinstance(measured, bool)
+            and measured > 0
+        ):
+            return float(measured)
+        return None
+
+    def _capture_png(self, clip: dict[str, Any] | None = None) -> bytes:
+        """Capture a clean screenshot. Does not draw DOM element boxes."""
+        if self.chrome_interface is None:
+            raise RuntimeError("Chrome interface is not initialized")
+        params: dict[str, Any] = {
+            "format": "png",
+            "fromSurface": True,
+            "captureBeyondViewport": False,
+        }
+        if clip is not None:
+            params["clip"] = clip
+        result = self.chrome_interface.Page.captureScreenshot(**params)
+        data = self._cdp_result(result).get("data", "")
+        if not isinstance(data, str) or not data:
+            raise RuntimeError("No screenshot data received")
+        return base64.b64decode(data)
+
+    def _confirmation_image(
+        self, frame: VisualFrame, point: tuple[float, float]
+    ) -> dict[str, Any]:
+        crop_width = min(160.0, frame.viewport_width)
+        crop_height = min(120.0, frame.viewport_height)
+        clip_x = min(
+            max(point[0] - crop_width / 2, 0.0),
+            max(frame.viewport_width - crop_width, 0.0),
+        )
+        clip_y = min(
+            max(point[1] - crop_height / 2, 0.0),
+            max(frame.viewport_height - crop_height, 0.0),
+        )
+        raw = self._capture_png(
+            {
+                "x": clip_x,
+                "y": clip_y,
+                "width": crop_width,
+                "height": crop_height,
+                "scale": 1,
+            }
+        )
+        shown_width, shown_height = image_size(raw)
+        mark_x = (point[0] - clip_x) / crop_width * shown_width
+        mark_y = (point[1] - clip_y) / crop_height * shown_height
+        marked = draw_crosshair(raw, mark_x, mark_y)
+        data_uri = optimize_image_data_uri(
+            "data:image/png;base64," + base64.b64encode(marked).decode("ascii")
+        )
+        return visual_image_part(data_uri)
+
+    def _painted_surfaces(self) -> list[dict[str, Any]]:
+        if self.chrome_interface is None:
+            return []
+        try:
+            result = JavaScriptExecutor.detect_painted_surfaces(self.chrome_interface)
+        except Exception as exc:
+            logger.warning(f"Painted surface detection skipped: {exc}")
+            return []
+        if not isinstance(result, dict) or not result.get("success"):
+            return []
+        surfaces = result.get("surfaces") or []
+        return [item for item in surfaces if isinstance(item, dict)]
+
+    def _painted_surface_hint(self) -> str:
+        notable = [
+            surface
+            for surface in self._painted_surfaces()
+            if surface.get("few_interactive_controls")
+        ]
+        if not notable:
+            return ""
+        lines = [
+            "",
+            (
+                "Painted surface detected. DOM UUIDs will not reach cells or drawn "
+                "widgets inside it."
+            ),
+            "Call get_browser_visual_context, then perform_browser_visual_action.",
+            "Keep UUID tools for real controls outside that surface.",
+        ]
+        lines.extend(self._format_surface(surface) for surface in notable)
+        return "\n".join(lines)
+
+    def _visual_context_text(
+        self,
+        frame: VisualFrame,
+        image_width: int,
+        image_height: int,
+        device_pixel_ratio: float | None,
+        surfaces: list[dict[str, Any]],
+    ) -> str:
+        lines = [
+            (
+                "Visual frame ready. Coordinates are integers 0-1000 of this image, "
+                "or grid cells R1C1 through R10C10."
+            ),
+            "(0,0) is the top-left of this frame. Do not send CSS pixels.",
+            f"frame_id={frame.frame_id}",
+            (
+                "css_frame="
+                f"origin=({frame.origin_x:.1f},{frame.origin_y:.1f}) "
+                f"size={frame.width:.1f}x{frame.height:.1f}"
+            ),
+            (
+                "css_viewport="
+                f"{frame.viewport_width:.1f}x{frame.viewport_height:.1f}"
+            ),
+            f"image_px={image_width}x{image_height}",
+        ]
+        if device_pixel_ratio is not None:
+            lines.append(f"device_pixel_ratio={device_pixel_ratio:.2f}")
+        lines.append(
+            "Grid lines divide this image into 10 by 10 cells. "
+            "R4C7 means row 4, column 7, counted from the top-left."
+        )
+        lines.append(
+            "Pass this frame_id to perform_browser_visual_action. "
+            "A confirmation crop is not a new coordinate frame."
+        )
+        if surfaces:
+            lines.append("painted_surfaces:")
+            lines.extend(self._format_surface(surface) for surface in surfaces)
+        else:
+            lines.append("painted_surfaces=none")
+        return "\n".join(lines)
+
+    def _visual_action_text(
+        self,
+        action: str,
+        frame: VisualFrame,
+        point: tuple[int, int] | None,
+        end: tuple[int, int] | None,
+        css_point: tuple[float, float] | None,
+        css_end: tuple[float, float] | None,
+        confirmation_error: str | None,
+    ) -> str:
+        lines = [
+            f"Visual action completed. action={action}",
+            f"frame_id={frame.frame_id}",
+        ]
+        if point is not None:
+            lines.append(f"normalized=({point[0]},{point[1]})")
+        if css_point is not None:
+            lines.append(f"css=({css_point[0]:.1f},{css_point[1]:.1f})")
+        if end is not None:
+            lines.append(f"end_normalized=({end[0]},{end[1]})")
+        if css_end is not None:
+            lines.append(f"end_css=({css_end[0]:.1f},{css_end[1]:.1f})")
+        lines.append(
+            "Confirmation crop is evidence only. It is not a new coordinate frame. "
+            "Correct with this frame_id, or call get_browser_visual_context again "
+            "if the page moved."
+        )
+        if confirmation_error:
+            lines.append(f"confirmation_error={confirmation_error}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_surface(surface: dict[str, Any]) -> str:
+        bounds = surface.get("bounds") or {}
+        return (
+            "canvas "
+            f"x={float(bounds.get('x') or 0):.0f} "
+            f"y={float(bounds.get('y') or 0):.0f} "
+            f"width={float(bounds.get('width') or 0):.0f} "
+            f"height={float(bounds.get('height') or 0):.0f} "
+            f"area_ratio={float(surface.get('area_ratio') or 0):.2f} "
+            "interactive_centers_inside="
+            f"{surface.get('interactive_centers_inside', 0)}"
+        )
+
+    @staticmethod
+    def _cdp_result(result: Any) -> dict[str, Any]:
+        payload: Any = result
+        if isinstance(result, tuple) and len(result) >= 2:
+            payload = result[1]
+        if isinstance(payload, list) and payload:
+            payload = payload[-1]
+        if not isinstance(payload, dict):
+            return {}
+        inner = payload.get("result", payload)
+        return inner if isinstance(inner, dict) else {}
+
+    @staticmethod
+    def _data_uri_image_size(
+        data_uri: str, fallback: tuple[int, int]
+    ) -> tuple[int, int]:
+        try:
+            _, encoded = data_uri.split(",", 1)
+            return image_size(base64.b64decode(encoded))
+        except Exception:
+            return fallback
 
     def capture_screenshot(
         self,

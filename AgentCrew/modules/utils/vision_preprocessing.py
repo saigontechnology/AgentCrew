@@ -30,6 +30,18 @@ Include:
 
 Return only the description. Do not mention that you are an AI model."""
 
+BROWSER_VISUAL_IMAGE_ROLE = "browser_visual"
+BROWSER_VISUAL_OMITTED_TEXT = (
+    "Screenshot omitted because the model cannot see images and no vision "
+    "companion is configured. DOM browser tools or a vision-capable model are required."
+)
+BROWSER_VISUAL_GROUNDING_PROMPT = """Return only JSON for this browser screenshot. Do not add prose.
+{
+  "summary": "short description of the painted surface",
+  "points": [{"x": 0, "y": 0, "label": "what is at this point"}]
+}
+x and y are integers from 0 to 1000 of this image. (0,0) is top-left and (1000,1000) is bottom-right. Suggest a few useful points only."""
+
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -100,12 +112,15 @@ def build_vision_cache_key(
     image_fingerprint: str,
     provider: str,
     vision_model: str,
+    purpose: str | None = None,
 ) -> str:
     key_payload = {
         "image_fingerprint": image_fingerprint,
         "provider": provider,
         "vision_model": vision_model,
     }
+    if purpose:
+        key_payload["purpose"] = purpose
     serialized = json.dumps(key_payload, sort_keys=True, separators=(",", ":"))
     return sha256_label(serialized)
 
@@ -214,23 +229,17 @@ class VisionPreprocessingUtils:
         main_model_id = f"{llm_service.provider_name}/{llm_service.model}"
         registry = ModelRegistry.get_instance()
         main_model = registry.get_model(main_model_id)
-        if not main_model:
-            return
-        if "vision" in main_model.capabilities:
-            return
-        vision_model_id = main_model.vision_model
-        if not vision_model_id:
-            return
-        vision_model = VisionPreprocessingUtils._resolve_vision_model(
-            main_model.provider, vision_model_id
-        )
-        if not vision_model:
-            return
-        if "vision" not in vision_model.capabilities:
-            logger.warning(
-                f"Vision preprocessing skipped because {vision_model.provider}/{vision_model.id} has no vision capability"
+        has_vision = bool(main_model and "vision" in main_model.capabilities)
+        vision_model = None
+        if main_model and not has_vision and main_model.vision_model:
+            vision_model = VisionPreprocessingUtils._resolve_vision_model(
+                main_model.provider, main_model.vision_model
             )
-            return
+            if vision_model and "vision" not in vision_model.capabilities:
+                logger.warning(
+                    f"Vision preprocessing skipped because {vision_model.provider}/{vision_model.id} has no vision capability"
+                )
+                vision_model = None
 
         effective_cache = cache or VisionDescriptionCache()
         for message in messages:
@@ -239,7 +248,35 @@ class VisionPreprocessingUtils:
                 continue
             replacement_content = []
             for part in content:
-                if VisionPreprocessingUtils._is_image_url_part(part):
+                role = VisionPreprocessingUtils._pop_image_role(part)
+                if not VisionPreprocessingUtils._is_image_url_part(part):
+                    replacement_content.append(part)
+                    continue
+                if not main_model or has_vision:
+                    replacement_content.append(part)
+                    continue
+                if role == BROWSER_VISUAL_IMAGE_ROLE:
+                    if vision_model:
+                        replacement_content.append(
+                            await VisionPreprocessingUtils._image_part_to_text(
+                                part,
+                                main_model.provider,
+                                vision_model,
+                                llm_service,
+                                effective_cache,
+                                purpose=BROWSER_VISUAL_IMAGE_ROLE,
+                                prompt=BROWSER_VISUAL_GROUNDING_PROMPT,
+                            )
+                        )
+                    else:
+                        replacement_content.append(
+                            {
+                                "type": "text",
+                                "text": BROWSER_VISUAL_OMITTED_TEXT,
+                            }
+                        )
+                    continue
+                if vision_model:
                     replacement_content.append(
                         await VisionPreprocessingUtils._image_part_to_text(
                             part,
@@ -271,6 +308,8 @@ class VisionPreprocessingUtils:
         vision_model_id: str,
         cache: VisionDescriptionCache | None = None,
         llm_service: Any | None = None,
+        purpose: str | None = None,
+        prompt: str | None = None,
     ) -> str | None:
         """Describe an image through the LLM service layer (shared entry point).
 
@@ -320,6 +359,7 @@ class VisionPreprocessingUtils:
                 image_fingerprint=str(fingerprint["image_fingerprint"]),
                 provider=provider,
                 vision_model=vision_model_id,
+                purpose=purpose,
             )
             cached = effective_cache.get(cache_key)
             if (
@@ -333,6 +373,7 @@ class VisionPreprocessingUtils:
                 {"type": "image_url", "image_url": {"url": image_url}},
                 model if model is not None else SimpleNamespace(id=vision_model_id),
                 service,
+                prompt=prompt,
             )
             if description and description.strip():
                 effective_cache.set(
@@ -354,6 +395,13 @@ class VisionPreprocessingUtils:
             return None
 
     @staticmethod
+    def _pop_image_role(part: Any) -> str | None:
+        if not isinstance(part, dict) or "agentcrew_image_role" not in part:
+            return None
+        role = part.pop("agentcrew_image_role")
+        return role if isinstance(role, str) else None
+
+    @staticmethod
     def _is_image_url_part(part: Any) -> bool:
         if not isinstance(part, dict) or part.get("type") != "image_url":
             return False
@@ -367,6 +415,8 @@ class VisionPreprocessingUtils:
         vision_model: Any,
         llm_service: Any,
         cache: VisionDescriptionCache,
+        purpose: str | None = None,
+        prompt: str | None = None,
     ) -> dict[str, str]:
         description = await VisionPreprocessingUtils.describe_image_via_service(
             image_url=part["image_url"]["url"],
@@ -374,30 +424,43 @@ class VisionPreprocessingUtils:
             vision_model_id=vision_model.id,
             cache=cache,
             llm_service=llm_service,
+            purpose=purpose,
+            prompt=prompt,
         )
+        if purpose == BROWSER_VISUAL_IMAGE_ROLE:
+            header = f"[Browser visual grounding by {provider}/{vision_model.id}]"
+        else:
+            header = f"[Image description generated by {provider}/{vision_model.id}]"
         return {
             "type": "text",
-            "text": (
-                f"[Image description generated by {provider}/{vision_model.id}]\n"
-                f"{description or ''}"
-            ),
+            "text": f"{header}\n{description or ''}",
         }
 
     @staticmethod
     async def _describe_image(
-        image_part: dict[str, Any], vision_model: Any, llm_service: Any
+        image_part: dict[str, Any],
+        vision_model: Any,
+        llm_service: Any,
+        prompt: str | None = None,
     ) -> str:
+        clean_part = {
+            "type": image_part.get("type", "image_url"),
+            "image_url": image_part.get("image_url"),
+        }
         vision_messages = [
             {
                 "role": "user",
                 "content": [
-                    image_part,
+                    clean_part,
                 ],
             },
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": VISION_DESCRIPTION_PROMPT},
+                    {
+                        "type": "text",
+                        "text": prompt or VISION_DESCRIPTION_PROMPT,
+                    },
                 ],
             },
         ]

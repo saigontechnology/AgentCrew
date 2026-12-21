@@ -237,6 +237,7 @@ class OpenAIResponseService(BaseLLMService):
                         part["text"] = f"<think>{part['thinking']}</think>"
                         part.pop("signature", None)
                     elif part.get("type") == "image_url":
+                        part.pop("agentcrew_image_role", None)
                         image_url_value = part.get("image_url", {})
                         if isinstance(image_url_value, dict):
                             image_url_value = image_url_value.get("url", "")

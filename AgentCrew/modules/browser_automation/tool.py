@@ -80,6 +80,15 @@ def browser_instruction_prompt() -> str:
     - Do not use static fetch tools to infer live UI state.
     - If the page is inconsistent, blocked, or failing silently, inspect DOM state and browser logs before retrying.
   </Efficiency_And_Reliability_Rules>
+  <Visual_Surfaces>
+    - Painted surfaces such as canvas, WebGL, and spreadsheet grids are not DOM controls. A UUID click can only hit the canvas element, not a cell or drawn widget.
+    - When content mentions a painted surface, or the task is on a canvas UI, call `get_browser_visual_context` before acting. Keep UUID tools for real DOM controls around that surface.
+    - Visual coordinates are integers 0-1000 on the latest frame, or grid cells `R1C1` through `R10C10`. `(0,0)` is the top-left of that frame. Do not send CSS pixels.
+    - `perform_browser_visual_action` requires the `frame_id` from the latest visual context for that target. A stale frame is an error. Re-observe instead of guessing.
+    - A confirmation crop shows where the action landed. It is not a new coordinate frame.
+    - For spreadsheet-like grids, focus the grid once, then prefer keyboard actions for nearby cells. Use visual points for distant selection, charts, and drags.
+    - Re-observe after navigation, scrolling, or any action that moves the painted surface.
+  </Visual_Surfaces>
   <Targets>
     - Use list_browser_targets to see pages AgentCrew created and popups whose opener or parent chain proves ownership. Listing does not launch the browser or create a page.
     - Pass target_id to act on a specific page. Omitting target_id uses the active target. Passing target_id does not change the active target.
@@ -159,7 +168,7 @@ def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
 def get_browser_get_content_tool_definition() -> dict[str, Any]:
     """Get tool definition for browser content extraction."""
     tool_description = (
-        "Extract live rendered page content as markdown with tables of clickable, input, and scrollable elements. Use this after opening a page when you need interactive element discovery, workflow testing, authenticated or session-specific content, or inspection of rendered output. UUIDs remain stable across repeated calls when the XPath stays the same, but may become invalid after page rerenders or element removal. "
+        "Extract live rendered page content as markdown with tables of clickable, input, and scrollable elements. Use this after opening a page when you need interactive element discovery, workflow testing, authenticated or session-specific content, or inspection of rendered output. UUIDs remain stable across repeated calls when the XPath stays the same, but may become invalid after page rerenders or element removal. If the result mentions a painted surface, use `get_browser_visual_context` instead of clicking the canvas UUID. "
         "get_browser_content tool's result is UNIQUE in whole conversation. Remember to summarize important information before calling again."
     )
     tool_arguments = {"target_id": _target_id_argument()}
@@ -903,6 +912,197 @@ def get_browser_close_target_tool_handler(
     return handle_close_browser_target
 
 
+def get_browser_visual_context_tool_definition() -> dict[str, Any]:
+    tool_description = (
+        "Capture a clean annotated screenshot of a painted browser surface such as "
+        "a canvas, WebGL view, or spreadsheet grid. Returns frame_id and an image "
+        "whose only legal coordinates are integers 0-1000 or grid cells R1C1 through "
+        "R10C10. Optional x, y, width, and height zoom into a region of the current "
+        "CSS viewport, also in 0-1000 units. Do not use this for normal DOM controls."
+    )
+    tool_arguments = {
+        "x": {
+            "type": "number",
+            "description": "Optional zoom left edge, 0-1000 of the CSS viewport.",
+        },
+        "y": {
+            "type": "number",
+            "description": "Optional zoom top edge, 0-1000 of the CSS viewport.",
+        },
+        "width": {
+            "type": "number",
+            "description": "Optional zoom width, 0-1000 of the CSS viewport.",
+        },
+        "height": {
+            "type": "number",
+            "description": "Optional zoom height, 0-1000 of the CSS viewport.",
+        },
+        "target_id": _target_id_argument(),
+    }
+    return {
+        "type": "function",
+        "function": {
+            "name": "get_browser_visual_context",
+            "description": tool_description,
+            "parameters": {
+                "type": "object",
+                "properties": tool_arguments,
+                "required": [],
+            },
+        },
+    }
+
+
+def get_browser_visual_context_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_browser_visual_context(**params) -> list[dict[str, Any]]:
+        target_id = params.get("target_id")
+        result = browser_service.get_visual_context(
+            target_id=target_id,
+            x=params.get("x"),
+            y=params.get("y"),
+            width=params.get("width"),
+            height=params.get("height"),
+        )
+        if not result.get("success"):
+            raise RuntimeError(
+                f"Visual context failed: {result.get('error', 'unknown error')}"
+            )
+        text = (
+            f"[UNIQUE]{result.get('text', '')}[/UNIQUE]"
+            f"{_target_suffix(browser_service, target_id)}"
+        )
+        tool_result: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        screenshot = result.get("screenshot")
+        if isinstance(screenshot, dict):
+            tool_result.append(screenshot)
+        return tool_result
+
+    return handle_browser_visual_context
+
+
+def get_browser_visual_action_tool_definition() -> dict[str, Any]:
+    tool_description = (
+        "Act on a painted browser surface using the latest visual frame. "
+        "Requires frame_id from get_browser_visual_context. Point with x and y "
+        "from 0 to 1000, or grid_cell such as R4C7. Do not send CSS pixels. "
+        "Actions: click, double_click, right_click, hover, drag, scroll, type_text. "
+        "drag also needs to_x/to_y or to_grid_cell. scroll uses delta_x and delta_y "
+        "in CSS pixels, defaulting delta_y to -240. type_text types into the focused "
+        "surface and clicks first when a point is provided. A confirmation image is "
+        "evidence only and is not a new frame."
+    )
+    tool_arguments = {
+        "action": {
+            "type": "string",
+            "enum": [
+                "click",
+                "double_click",
+                "right_click",
+                "hover",
+                "drag",
+                "scroll",
+                "type_text",
+            ],
+            "description": "Visual action to perform.",
+        },
+        "frame_id": {
+            "type": "string",
+            "description": "frame_id from the latest get_browser_visual_context for this target.",
+        },
+        "x": {
+            "type": "number",
+            "description": "Normalized x from 0 to 1000. Use with y, or use grid_cell instead.",
+        },
+        "y": {
+            "type": "number",
+            "description": "Normalized y from 0 to 1000. Use with x, or use grid_cell instead.",
+        },
+        "grid_cell": {
+            "type": "string",
+            "description": "Grid cell from R1C1 through R10C10. Do not combine with x and y.",
+        },
+        "to_x": {
+            "type": "number",
+            "description": "Drag end x, 0-1000. Required for drag when to_grid_cell is omitted.",
+        },
+        "to_y": {
+            "type": "number",
+            "description": "Drag end y, 0-1000. Required for drag when to_grid_cell is omitted.",
+        },
+        "to_grid_cell": {
+            "type": "string",
+            "description": "Drag end grid cell from R1C1 through R10C10.",
+        },
+        "delta_x": {
+            "type": "number",
+            "description": "Horizontal wheel delta in CSS pixels. Used only by scroll.",
+        },
+        "delta_y": {
+            "type": "number",
+            "description": "Vertical wheel delta in CSS pixels. Used only by scroll. Defaults to -240.",
+        },
+        "text": {
+            "type": "string",
+            "description": "Text to type. Required for type_text.",
+        },
+        "target_id": _target_id_argument(),
+    }
+    return {
+        "type": "function",
+        "function": {
+            "name": "perform_browser_visual_action",
+            "description": tool_description,
+            "parameters": {
+                "type": "object",
+                "properties": tool_arguments,
+                "required": ["action", "frame_id"],
+            },
+        },
+    }
+
+
+def get_browser_visual_action_tool_handler(
+    browser_service: BrowserAutomationService,
+) -> Callable:
+    async def handle_browser_visual_action(**params) -> list[dict[str, Any]]:
+        action = params.get("action")
+        frame_id = params.get("frame_id")
+        target_id = params.get("target_id")
+        if not action:
+            raise RuntimeError("No action provided for browser visual action.")
+        if not frame_id:
+            raise RuntimeError("No frame_id provided for browser visual action.")
+        result = browser_service.perform_visual_action(
+            action=str(action),
+            frame_id=str(frame_id),
+            target_id=target_id,
+            x=params.get("x"),
+            y=params.get("y"),
+            grid_cell=params.get("grid_cell"),
+            to_x=params.get("to_x"),
+            to_y=params.get("to_y"),
+            to_grid_cell=params.get("to_grid_cell"),
+            delta_x=params.get("delta_x"),
+            delta_y=params.get("delta_y"),
+            text=params.get("text"),
+        )
+        if not result.get("success"):
+            raise RuntimeError(
+                f"Visual action failed: {result.get('error', 'unknown error')}\n"
+                f"action={action} frame_id={frame_id}"
+            )
+        text = f"{result.get('text', 'Success')}{_target_suffix(browser_service, target_id)}"
+        tool_result: list[dict[str, Any]] = [{"type": "text", "text": text}]
+        confirmation = result.get("confirmation")
+        if isinstance(confirmation, dict):
+            tool_result.append(confirmation)
+        return tool_result
+
+    return handle_browser_visual_action
+
+
 def register(service_instance=None, agent=None):
     """Register browser automation tools with the central registry or directly with an agent."""
     from AgentCrew.modules.tools.registration import register_tool
@@ -940,6 +1140,18 @@ def register(service_instance=None, agent=None):
     register_tool(
         get_browser_mouse_action_tool_definition,
         get_browser_mouse_action_tool_handler,
+        service_instance,
+        agent,
+    )
+    register_tool(
+        get_browser_visual_context_tool_definition,
+        get_browser_visual_context_tool_handler,
+        service_instance,
+        agent,
+    )
+    register_tool(
+        get_browser_visual_action_tool_definition,
+        get_browser_visual_action_tool_handler,
         service_instance,
         agent,
     )

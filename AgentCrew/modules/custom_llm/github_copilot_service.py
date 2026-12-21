@@ -309,6 +309,8 @@ class GithubCopilotService(CustomLLMService):
                     # OpenAI format for tool responses
                     parsed_tool_result = []
                     for tool_content in msg["content"]:
+                        if isinstance(tool_content, dict):
+                            tool_content.pop("agentcrew_image_role", None)
                         if tool_content.get("type", "text") == "image_url":
                             if "vision" in ModelRegistry.get_model_capabilities(
                                 f"{self._provider_name}/{self.model}"

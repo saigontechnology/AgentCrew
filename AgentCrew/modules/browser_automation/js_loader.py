@@ -490,6 +490,18 @@ class JavaScriptExecutor:
         js_code = js_loader.get_filter_hidden_elements_js()
         return JavaScriptExecutor.execute_and_parse_result(chrome_interface, js_code)
 
+    @staticmethod
+    def detect_painted_surfaces(chrome_interface: Any) -> dict[str, Any]:
+        """Detect large visible canvas surfaces without mutating the page."""
+        js_code = js_loader.get_detect_painted_surfaces_js()
+        result = JavaScriptExecutor.execute_and_parse_result(chrome_interface, js_code)
+        if not isinstance(result, dict):
+            return {
+                "success": False,
+                "error": "Invalid painted surface detection result",
+            }
+        return result
+
 
 class JavaScriptLoader:
     """Loads and processes JavaScript files for browser automation."""
@@ -619,6 +631,15 @@ class JavaScriptLoader:
         wrapper = """
         (() => {
             return filterHiddenElements();
+        })();
+        """
+        return js_code + "\n" + wrapper
+
+    def get_detect_painted_surfaces_js(self) -> str:
+        js_code = self.load_js_file("detect_painted_surfaces.js")
+        wrapper = """
+        (() => {
+            return detectPaintedSurfaces();
         })();
         """
         return js_code + "\n" + wrapper
