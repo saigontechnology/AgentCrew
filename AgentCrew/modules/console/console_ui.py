@@ -422,9 +422,18 @@ class ConsoleUI:
     async def _on_delegate_completed(self, tool_use: dict, **data):
         self.ui_effects.complete_delegate_call(tool_use.get("id"))
 
-    def _on_delegate_progress(self, run_id: str, agent_name: str, kind: str, text: str):
+    def _on_delegate_progress(
+        self,
+        run_id: str,
+        agent_name: str,
+        kind: str,
+        text: str,
+        thinking_level: str | None = None,
+    ):
         if not self._stream_cancel_pending:
-            self.ui_effects.update_delegate_progress(run_id, agent_name, kind, text)
+            self.ui_effects.update_delegate_progress(
+                run_id, agent_name, kind, text, thinking_level
+            )
 
     # ── Conversation handlers ──
 

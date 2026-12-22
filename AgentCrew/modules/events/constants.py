@@ -12,7 +12,7 @@ Adding a new event:
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 # ──────────────────────────────────────────────
 #  Event string constants (grouped by domain)
@@ -183,6 +183,7 @@ class DelegateProgressPayload(TypedDict):
     agent_name: str
     kind: Literal["start", "thinking", "response", "tool", "finish"]
     text: str
+    thinking_level: NotRequired[str]
 
 
 class ToolUsePayload(TypedDict):

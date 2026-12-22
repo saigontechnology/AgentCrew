@@ -9,7 +9,11 @@ from rich.text import Text
 
 from AgentCrew.modules.agents.agent_runner import run_agent_loop
 from AgentCrew.modules.console.console_ui import ConsoleUI
-from AgentCrew.modules.console.constants import RICH_STYLE_GRAY, RICH_STYLE_WHITE
+from AgentCrew.modules.console.constants import (
+    RICH_STYLE_GRAY,
+    RICH_STYLE_GREEN,
+    RICH_STYLE_WHITE,
+)
 from AgentCrew.modules.console.ui_effects import UIEffects
 from AgentCrew.modules.llm.token_usage import TokenUsage
 
@@ -361,6 +365,7 @@ async def test_delegate_handler_finishes_run_on_success_error_and_cancellation(
         else ["start", "response", "finish"]
     )
     assert len({e["run_id"] for e in events}) == 1
+    assert all("thinking_level" not in event for event in events)
     if not blocked:
         assert events[0]["text"] == description
 
@@ -369,6 +374,218 @@ def delegate_effects():
     output = StringIO()
     console = Console(width=60, force_terminal=False, file=output)
     return UIEffects(SimpleNamespace(console=console, message_handler=None)), output
+
+
+def thinking_level_style(label: Text, level: str):
+    token = f":{level}"
+    start = label.plain.index(token)
+    end = start + len(token)
+    matches = [
+        span.style
+        for span in label.spans
+        if span.start == start and span.end == end
+    ]
+    assert matches == [RICH_STYLE_GREEN]
+    return matches[0]
+
+
+def test_delegate_panel_keeps_applied_thinking_level_green_per_run():
+    effects, _ = delegate_effects()
+    effects.update_delegate_progress(
+        "one", "ResearchAgent", "start", "find facts", thinking_level="high"
+    )
+    effects.update_delegate_progress(
+        "two", "WriterAgent", "start", "draft answer", thinking_level="low"
+    )
+    effects.update_delegate_progress(
+        "three", "Quiet", "start", "idle", thinking_level=""
+    )
+    effects.update_delegate_progress(
+        "one", "ResearchAgent", "thinking", "considering", thinking_level="xhigh"
+    )
+    effects.update_delegate_progress(
+        "one", "ResearchAgent", "response", "facts", thinking_level="medium"
+    )
+    effects.update_delegate_progress(
+        "one", "ResearchAgent", "tool", "read_file", thinking_level="high"
+    )
+    effects.update_delegate_progress(
+        "one", "ResearchAgent", "start", "replaced", thinking_level="xhigh"
+    )
+
+    rows = effects._render_delegate_progress().renderable.renderables
+    assert rows[0].plain == "#1 ResearchAgent:high 0:00: find facts"
+    assert rows[1].plain == "consideringfacts"
+    assert rows[2].plain == "#2 WriterAgent:low 0:00: draft answer"
+    assert rows[3].plain == "#3 Quiet 0:00: idle"
+    assert thinking_level_style(rows[0], "high") == RICH_STYLE_GREEN
+    assert thinking_level_style(rows[0], "high") != "bold yellow"
+    assert thinking_level_style(rows[2], "low") == RICH_STYLE_GREEN
+    assert effects._delegate_agents["one"].thinking_level == "high"
+    assert effects._delegate_agents["three"].thinking_level is None
+
+    effects.update_delegate_progress(
+        "one", "ResearchAgent", "finish", "", thinking_level="minimal"
+    )
+    completed = effects._render_delegate_progress().renderable.renderables[0]
+    assert completed.plain == "#1 ResearchAgent:high 0:00: find facts ✅ Completed"
+    assert thinking_level_style(completed, "high") == RICH_STYLE_GREEN
+    assert (
+        effects._render_delegate_progress().renderable.renderables[2].plain
+        == "#2 WriterAgent:low 0:00: draft answer"
+    )
+    effects.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection,expected",
+    [
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        (None, None),
+        ("", None),
+    ],
+)
+async def test_local_delegate_start_publishes_applied_thinking_level(
+    monkeypatch, selection, expected
+):
+    from importlib import import_module
+
+    from AgentCrew.modules.agents.tools.delegate import get_delegate_tool_handler
+    from AgentCrew.modules.events import AppEvents, EventBus
+    from AgentCrew.modules.llm.reasoning_selection import (
+        ReasoningSelection,
+        ReasoningSource,
+    )
+
+    module = import_module("AgentCrew.modules.agents.tools.delegate")
+    local_agent_module = import_module("AgentCrew.modules.agents.local_agent")
+    llm_module = import_module("AgentCrew.modules.llm.service_manager")
+    registry_module = import_module("AgentCrew.modules.llm.model_registry")
+    reasoning_module = import_module("AgentCrew.modules.llm.reasoning_selection")
+    events = []
+    enqueued = []
+    activated = False
+    applied_calls = 0
+    finished = asyncio.Event()
+    bus = EventBus()
+
+    async def subscriber(**data):
+        events.append(data)
+        if data["kind"] == "finish":
+            finished.set()
+
+    bus.on(AppEvents.DELEGATE_PROGRESS, subscriber)
+    monkeypatch.setattr(module.EventBus, "get_instance", lambda: bus)
+    applied = (
+        None
+        if selection is None
+        else ReasoningSelection(selection, ReasoningSource.DELEGATED_AGENT)
+    )
+
+    def fake_apply(service, **kwargs):
+        nonlocal applied_calls
+        service.reasoning_effort = "8192"
+        applied_calls += 1
+        return applied
+
+    monkeypatch.setattr(
+        reasoning_module, "apply_delegated_clone_reasoning", fake_apply
+    )
+    original_enqueue = module._DelegateProgressPublisher.enqueue
+
+    def recording_enqueue(self, kind, text, *, thinking_level=None):
+        enqueued.append((kind, thinking_level, activated))
+        return original_enqueue(self, kind, text, thinking_level=thinking_level)
+
+    monkeypatch.setattr(
+        module._DelegateProgressPublisher, "enqueue", recording_enqueue
+    )
+
+    class Clone:
+        def __init__(self, **kwargs):
+            pass
+
+        def set_system_prompt(self, prompt):
+            pass
+
+        async def activate_async(self):
+            nonlocal activated
+            activated = True
+
+        async def deactivate_async(self):
+            pass
+
+    class FreshLLM:
+        model = "model"
+        provider_name = "provider"
+        reasoning_effort = "8192"
+
+        async def close(self):
+            pass
+
+    llm = FreshLLM()
+    manager = SimpleNamespace(
+        agents={"Target": object()},
+        current_agent=SimpleNamespace(name="Source"),
+        get_local_agent=lambda name: SimpleNamespace(
+            name=name,
+            description="test",
+            llm=SimpleNamespace(
+                model="model", provider_name="provider", reasoning_effort="8192"
+            ),
+            services={},
+            tools=[],
+            temperature=0,
+            system_prompt="",
+            custom_system_prompt="",
+            get_model=lambda: "model",
+            record_conversation_usage=lambda usage: None,
+        ),
+    )
+    monkeypatch.setattr(local_agent_module, "LocalAgent", Clone)
+    monkeypatch.setattr(
+        llm_module.ServiceManager,
+        "get_instance",
+        lambda: SimpleNamespace(initialize_standalone_service=lambda name: llm),
+    )
+    monkeypatch.setattr(
+        registry_module.ModelRegistry,
+        "get_instance",
+        lambda: SimpleNamespace(get_model=lambda name: None),
+    )
+
+    async def fake_run_agent_loop(**kwargs):
+        await kwargs["progress_callback"]("response", "answer")
+        await kwargs["progress_callback"]("tool", "read_file")
+        return "answer", TokenUsage()
+
+    monkeypatch.setattr(module, "run_agent_loop", fake_run_agent_loop)
+    handler = get_delegate_tool_handler(manager)
+    result = await handler(target_agent="Target", task_description="find facts")
+    assert "answer" in result
+    await asyncio.wait_for(finished.wait(), 1)
+    assert applied_calls == 1
+    assert enqueued[0] == ("start", expected if expected else selection, False)
+    assert [kind for kind, _, _ in enqueued] == [
+        "start",
+        "response",
+        "tool",
+        "finish",
+    ]
+    assert [event["kind"] for event in events] == [
+        "start",
+        "response",
+        "tool",
+        "finish",
+    ]
+    if expected is None:
+        assert all("thinking_level" not in event for event in events)
+    else:
+        assert events[0]["thinking_level"] == expected
+        assert events[0]["thinking_level"] != llm.reasoning_effort
+        assert all("thinking_level" not in event for event in events[1:])
 
 
 def test_actual_delegate_completion_reconciles_missing_finish():
