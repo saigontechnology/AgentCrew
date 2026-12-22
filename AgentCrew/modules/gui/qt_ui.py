@@ -104,6 +104,9 @@ class ChatWindow(QMainWindow):
 
         # Initialize MessageHandler - kept in main thread
         self.message_handler = message_handler
+        self.message_handler.tool_manager.set_browser_approver(
+            self._on_browser_approval
+        )
         self.bus = EventBus.get_instance()
         self._subscriptions: list[Any] = []
 
@@ -264,6 +267,7 @@ class ChatWindow(QMainWindow):
 
     def closeEvent(self, event):
         """Handle window close event to clean up threads properly"""
+        self.message_handler.tool_manager.set_browser_approver(None)
         for subscription in self._subscriptions:
             self.bus.off(subscription)
         self._subscriptions.clear()
@@ -624,6 +628,14 @@ class ChatWindow(QMainWindow):
 
     def _on_tool_error(self, **data):
         self._queue_ui(self.tool_event_handler.handle_tool_error, data)
+
+    def _on_browser_approval(self, request):
+        try:
+            self._queue_ui(
+                self.tool_event_handler.handle_browser_approval_required, request
+            )
+        except Exception:
+            request.respond("deny")
 
     def _on_tool_confirmation(self, tool_use: dict, confirmation_id: int):
         self._queue_ui(

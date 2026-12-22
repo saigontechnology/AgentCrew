@@ -8,6 +8,7 @@ from contextlib import contextmanager, suppress
 from functools import wraps
 from typing import Any
 
+from .element_identity import ElementReference
 from .js_loader import JavaScriptExecutor, js_loader
 
 _ACTION_TIMEOUT = 2.0
@@ -16,7 +17,8 @@ _POLL_INTERVAL = 0.05
 _ERRORS = {
     "arguments": "Invalid DOM action arguments",
     "not_found": "Element not found before the actionability deadline",
-    "target_changed": "Element detached or changed identity; refresh context before retrying",
+    "frame_geometry": "Frame geometry is transformed or unsupported; DOM dispatch was refused",
+    "target_changed": "Element detached or changed identity; action may be incomplete. Refresh context before retrying",
     "disabled": "Element is disabled or aria-disabled",
     "readonly": "Element is read-only; further input was refused",
     "hidden": "Element is not visible in the viewport",
@@ -44,7 +46,11 @@ def _safe_action(function):
         try:
             return function(*args, **kwargs)
         except _Refusal as refusal:
-            result = {"success": False, "error": _ERRORS[refusal.code]}
+            result = {
+                "success": False,
+                "error": _ERRORS[refusal.code],
+                "code": refusal.code,
+            }
             if refusal.timed_out:
                 result["timed_out"] = True
             return result
@@ -55,6 +61,8 @@ def _safe_action(function):
 
 
 def _validate_xpath(xpath: Any) -> None:
+    if isinstance(xpath, ElementReference):
+        return
     if not isinstance(xpath, str) or not xpath.strip():
         raise _Refusal("arguments")
 
@@ -103,6 +111,9 @@ class _Target:
 @contextmanager
 def _target(interface: Any, xpath: str | None):
     deadline = time.monotonic() + _ACTION_TIMEOUT
+    reference = xpath if isinstance(xpath, ElementReference) else None
+    xpath = reference.locator if reference else xpath
+    context = {"contextId": reference.context_id} if reference else {}
     object_id = None
     try:
         while object_id is None:
@@ -110,12 +121,15 @@ def _target(interface: Any, xpath: str | None):
                 interface.Runtime.evaluate(
                     expression=js_loader.get_dom_target_js(xpath),
                     returnByValue=False,
+                    **context,
                     timeout=max(1, int((deadline - time.monotonic()) * 1000)),
                 )
             )
             remote = payload.get("result", {})
             if isinstance(remote.get("objectId"), str):
                 object_id = remote["objectId"]
+            elif reference is not None:
+                raise _Refusal("target_changed")
             elif remote.get("subtype") != "null":
                 raise _Refusal("command")
             elif not _pause(deadline):
@@ -256,7 +270,9 @@ def input_text(interface: Any, xpath: str, value: str, method: str) -> dict[str,
             return {**_select(target, value), "characters_entered": len(value)}
         if ready["kind"] == "number":
             _require(target.run("set_number", kind="number", value=value))
-            _verify(target, "verify_input", time.monotonic() + _VERIFY_TIMEOUT, value=value)
+            _verify(
+                target, "verify_input", time.monotonic() + _VERIFY_TIMEOUT, value=value
+            )
             return {"success": True, "characters_entered": len(value), "verified": True}
         _require(target.run("focus", kind="text"))
         _require(target.run("input_ready", kind="text"))
@@ -371,7 +387,9 @@ def wait_for(
     elif not isinstance(text, str) or not text.strip():
         raise _Refusal("arguments")
     deadline = time.monotonic() + timeout_ms / 1000
-    expression = js_loader.get_dom_condition_js(condition, text, xpath_or_None)
+    reference = xpath_or_None if isinstance(xpath_or_None, ElementReference) else None
+    locator = reference.locator if reference else xpath_or_None
+    expression = js_loader.get_dom_condition_js(condition, text, locator)
     while True:
         result = _require(
             JavaScriptExecutor.execute_once(
@@ -380,6 +398,7 @@ def wait_for(
                 1000
                 if timeout_ms == 0
                 else max(1, int((deadline - time.monotonic()) * 1000)),
+                **({"context_id": reference.context_id} if reference else {}),
             )
         )
         if result.get("matched") is True:
@@ -388,3 +407,39 @@ def wait_for(
             raise _Refusal("command")
         if timeout_ms == 0 or not _pause(deadline):
             raise _Refusal("wait_timeout", timed_out=True)
+
+
+@_safe_action
+def scroll_into_view(interface: Any, reference: ElementReference) -> dict[str, Any]:
+    """Reveal the pinned node, never reacquiring a replacement at its XPath."""
+    _validate_xpath(reference)
+    with _target(interface, reference) as target:
+        return _require(target.run("scroll_into_view"))
+
+
+@contextmanager
+def checked_file_input(interface: Any, reference: ElementReference):
+    """Keep the native node and its selected interface pinned across a transfer."""
+    _validate_xpath(reference)
+    with _target(interface, reference) as target:
+        _ready(target, "file")
+        constraints = _require(target.run("file_input"))
+        node = JavaScriptExecutor.parse_cdp_response(
+            interface.DOM.describeNode(objectId=target.object_id)
+        ).get("node", {})
+        backend_id = node.get("backendNodeId")
+        if type(backend_id) is not int or backend_id <= 0:
+            raise _Refusal("command")
+        _require(target.run("file_input"))
+        yield {
+            "backend_node_id": backend_id,
+            "multiple": constraints["multiple"],
+            "accept": constraints["accept"],
+        }
+
+
+@_safe_action
+def resolve_file_input(interface: Any, reference: ElementReference) -> dict[str, Any]:
+    """Resolution only; use checked_file_input to keep routing pinned at transfer."""
+    with checked_file_input(interface, reference) as result:
+        return {"success": True, **result}

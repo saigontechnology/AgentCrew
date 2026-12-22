@@ -21,10 +21,14 @@ class JavaScriptExecutor:
     def parse_cdp_response(response: Any) -> dict[str, Any]:
         """Read the matched CDP reply, never an unrelated event or stale reply."""
         matched = (
-            response[0] if isinstance(response, tuple) and len(response) == 2 else response
+            response[0]
+            if isinstance(response, tuple) and len(response) == 2
+            else response
         )
         if not isinstance(matched, dict) or "error" in matched:
-            raise RuntimeError("Browser command failed or did not return a matched response")
+            raise RuntimeError(
+                "Browser command failed or did not return a matched response"
+            )
         result = matched.get("result")
         if not isinstance(result, dict) or "exceptionDetails" in result:
             raise RuntimeError("Browser command or script failed")
@@ -32,7 +36,11 @@ class JavaScriptExecutor:
 
     @staticmethod
     def execute_once(
-        chrome_interface: Any, js_code: str, timeout_ms: int = 1000
+        chrome_interface: Any,
+        js_code: str,
+        timeout_ms: int = 1000,
+        *,
+        context_id: int | None = None,
     ) -> dict[str, Any]:
         """Evaluate once with strict parsing and safe errors; never repeat mutations."""
         try:
@@ -42,10 +50,13 @@ class JavaScriptExecutor:
                     returnByValue=True,
                     awaitPromise=True,
                     timeout=max(1, timeout_ms),
+                    **({"contextId": context_id} if context_id is not None else {}),
                 )
             )
             value = payload.get("result", {}).get("value")
-            if not isinstance(value, dict) or not isinstance(value.get("success"), bool):
+            if not isinstance(value, dict) or not isinstance(
+                value.get("success"), bool
+            ):
                 raise TypeError("Browser script returned an invalid result")
             return value
         except Exception:
@@ -71,12 +82,19 @@ class JavaScriptExecutor:
             if not isinstance(remote, dict) or "value" not in remote:
                 raise RuntimeError("Browser script did not return a value")
             value = remote["value"]
-            if isinstance(value, dict) and value.get("success") is False and "error" in value:
+            if (
+                isinstance(value, dict)
+                and value.get("success") is False
+                and "error" in value
+            ):
                 return {**value, "error": "Browser command or script failed"}
             return value
         except Exception:
             logger.error("Browser JavaScript execution failed")
-            return {"success": False, "error": "Browser command or script failed; action may be incomplete"}
+            return {
+                "success": False,
+                "error": "Browser command or script failed; action may be incomplete",
+            }
 
     @staticmethod
     def get_current_url(chrome_interface: Any) -> str:
@@ -114,13 +132,18 @@ class JavaScriptExecutor:
         """
         try:
             js_code = js_loader.get_focus_and_clear_element_js(xpath)
-            return JavaScriptExecutor.execute_and_parse_result(chrome_interface, js_code)
+            return JavaScriptExecutor.execute_and_parse_result(
+                chrome_interface, js_code
+            )
         except Exception:
             return {"success": False, "error": "Browser input focus failed"}
 
     @staticmethod
     def draw_element_boxes(
-        chrome_interface: Any, uuid_xpath_dict: dict[str, str]
+        chrome_interface: Any,
+        uuid_xpath_dict: dict[str, str],
+        *,
+        context_id: int | None = None,
     ) -> dict[str, Any]:
         """
         Draw colored rectangle boxes with UUID labels over elements.
@@ -133,8 +156,12 @@ class JavaScriptExecutor:
         """
         try:
             js_code = js_loader.get_draw_element_boxes_js(uuid_xpath_dict)
-            eval_result = JavaScriptExecutor.execute_and_parse_result(
-                chrome_interface, js_code
+            eval_result = (
+                JavaScriptExecutor.execute_and_parse_result(chrome_interface, js_code)
+                if context_id is None
+                else JavaScriptExecutor.execute_once(
+                    chrome_interface, js_code, context_id=context_id
+                )
             )
 
             if not eval_result:
@@ -192,7 +219,9 @@ class JavaScriptExecutor:
         """
         try:
             js_code = js_loader.get_trigger_input_events_js(xpath, value)
-            return JavaScriptExecutor.execute_and_parse_result(chrome_interface, js_code)
+            return JavaScriptExecutor.execute_and_parse_result(
+                chrome_interface, js_code
+            )
         except Exception:
             return {"success": False, "error": "Browser input event dispatch failed"}
 
@@ -213,11 +242,15 @@ class JavaScriptExecutor:
                 time.sleep(0.05)
 
                 if char == "\n":
-                    result = JavaScriptExecutor.dispatch_key_event(chrome_interface, "enter")
+                    result = JavaScriptExecutor.dispatch_key_event(
+                        chrome_interface, "enter"
+                    )
                     if not result["success"]:
                         raise RuntimeError("Browser key dispatch failed")
                 else:
-                    JavaScriptExecutor._dispatch_key(chrome_interface, type="char", text=char)
+                    JavaScriptExecutor._dispatch_key(
+                        chrome_interface, type="char", text=char
+                    )
 
             return {
                 "success": True,
@@ -227,7 +260,10 @@ class JavaScriptExecutor:
 
         except Exception:
             logger.error("Typing simulation failed")
-            return {"success": False, "error": "Typing simulation failed; action may be incomplete"}
+            return {
+                "success": False,
+                "error": "Typing simulation failed; action may be incomplete",
+            }
 
     @staticmethod
     def _dispatch_key(chrome_interface: Any, **parameters: Any) -> None:
@@ -355,8 +391,12 @@ class JavaScriptExecutor:
             if key_def is None:
                 return {"success": False, "error": "Unsupported key"}
             aliases = {
-                "alt": "alt", "ctrl": "ctrl", "control": "ctrl",
-                "meta": "meta", "cmd": "meta", "command": "meta",
+                "alt": "alt",
+                "ctrl": "ctrl",
+                "control": "ctrl",
+                "meta": "meta",
+                "cmd": "meta",
+                "command": "meta",
                 "shift": "shift",
             }
             flags = {"alt": 1, "ctrl": 2, "meta": 4, "shift": 8}
@@ -370,7 +410,8 @@ class JavaScriptExecutor:
 
             def parameters(definition):
                 return {
-                    "key": definition["key"], "code": definition["code"],
+                    "key": definition["key"],
+                    "code": definition["code"],
                     "windowsVirtualKeyCode": definition["keyCode"],
                     "location": definition.get("location", 0),
                 }
@@ -390,7 +431,12 @@ class JavaScriptExecutor:
                 text = key.upper() if modifier_flags & 8 or key.isupper() else key
                 event["key"] = text
             if not any(item["code"] == event["code"] for item, _ in held_keys):
-                flag = {"AltLeft": 1, "ControlLeft": 2, "MetaLeft": 4, "ShiftLeft": 8}.get(event["code"], 0)
+                flag = {
+                    "AltLeft": 1,
+                    "ControlLeft": 2,
+                    "MetaLeft": 4,
+                    "ShiftLeft": 8,
+                }.get(event["code"], 0)
                 modifier_flags |= flag
                 held_keys.append((event, flag))
                 JavaScriptExecutor._dispatch_key(
@@ -398,8 +444,12 @@ class JavaScriptExecutor:
                 )
             if text and not modifier_flags & 7:
                 JavaScriptExecutor._dispatch_key(
-                    chrome_interface, type="char", modifiers=modifier_flags,
-                    text=text, unmodifiedText=key_def.get("text", ""), **event
+                    chrome_interface,
+                    type="char",
+                    modifiers=modifier_flags,
+                    text=text,
+                    unmodifiedText=key_def.get("text", ""),
+                    **event,
                 )
             succeeded = True
         except Exception:
@@ -409,17 +459,26 @@ class JavaScriptExecutor:
                 modifier_flags &= ~flag
                 try:
                     JavaScriptExecutor._dispatch_key(
-                        chrome_interface, type="keyUp", modifiers=modifier_flags, **event
+                        chrome_interface,
+                        type="keyUp",
+                        modifiers=modifier_flags,
+                        **event,
                     )
                 except Exception:
                     succeeded = False
                     with suppress(Exception):
                         JavaScriptExecutor._dispatch_key(
-                            chrome_interface, type="keyUp", modifiers=modifier_flags, **event
+                            chrome_interface,
+                            type="keyUp",
+                            modifiers=modifier_flags,
+                            **event,
                         )
         if not succeeded:
             logger.error("Browser key dispatch failed")
-            return {"success": False, "error": "Browser key dispatch failed; action may be incomplete"}
+            return {
+                "success": False,
+                "error": "Browser key dispatch failed; action may be incomplete",
+            }
         time.sleep(0.1)
         return {"success": True}
 
@@ -507,11 +566,30 @@ class JavaScriptLoader:
         """
         return js_code + "\n" + wrapper
 
+    def get_semantic_discovery_js(
+        self, document_frame_id: str | None = None, text: str | None = None
+    ) -> str:
+        arguments = ", ".join(json.dumps(value) for value in (document_frame_id, text))
+        return (
+            "(() => {\n"
+            + self.load_js_file("semantic_dom.js")
+            + f"\nreturn semanticDOM().discover({arguments});\n}})()"
+        )
+
+    def get_semantic_reference_js(self, token: str) -> str:
+        return (
+            "(() => { const store = globalThis.__agentcrewSemanticDOM; "
+            + f"return store ? store.check({json.dumps(token)}) : "
+            + "{success: false, code: 'target_changed'}; })()"
+        )
+
     def _dom_source(self) -> str:
         return "\n".join(
             self.load_js_file(filename)
             for filename in (
-                "dom_actions.js", "click_element.js", "focus_and_clear_element.js",
+                "dom_actions.js",
+                "click_element.js",
+                "focus_and_clear_element.js",
                 "trigger_input_events.js",
             )
         )
@@ -520,6 +598,12 @@ class JavaScriptLoader:
         """Resolve a remote object without storing element references in the page."""
         if xpath is None:
             return "window"
+        if xpath.startswith("agentcrew-ref:"):
+            return (
+                "globalThis.__agentcrewSemanticDOM?.resolve("
+                + json.dumps(xpath.removeprefix("agentcrew-ref:"))
+                + ") || null"
+            )
         return (
             f"document.evaluate({json.dumps(xpath)}, document, null, "
             "XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue"
@@ -527,23 +611,27 @@ class JavaScriptLoader:
 
     def get_dom_action_function(self) -> str:
         return (
-            "function(xpath, operation, options) {\n" + self._dom_source()
+            "function(xpath, operation, options) {\n"
+            + self._dom_source()
             + "\nreturn domAction(this, xpath, operation, options);\n}"
         )
 
     def get_dom_condition_js(self, condition: str, text: str, xpath: str | None) -> str:
         arguments = ", ".join(json.dumps(value) for value in (condition, text, xpath))
         return (
-            "(() => {\n" + self._dom_source()
+            "(() => {\n"
+            + self._dom_source()
             + f"\nreturn domCondition({arguments});\n}})()"
         )
 
     def _dom_expression(self, xpath: str, operation: str, options: dict) -> str:
         return (
-            "(() => {\n" + self._dom_source()
+            "(() => {\n"
+            + self._dom_source()
             + f"\nconst xpath = {json.dumps(xpath)};\n"
             + f"return domAction(domFind(xpath), xpath, {json.dumps(operation)}, "
-            + json.dumps(options) + ");\n})()"
+            + json.dumps(options)
+            + ");\n})()"
         )
 
     def get_click_element_js(self, xpath: str) -> str:

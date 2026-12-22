@@ -6,12 +6,13 @@ import subprocess
 from dataclasses import replace
 from importlib.metadata import version
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 from html_to_markdown import ConversionOptions, ConversionResult, convert
 
 from AgentCrew.modules.browser_automation import service as browser
+from AgentCrew.modules.browser_automation.js_loader import js_loader
 from AgentCrew.modules.browser_automation.tool import (
     get_browser_get_content_tool_handler,
 )
@@ -51,38 +52,92 @@ def page(monkeypatch):
     real_convert = Mock(wraps=convert)
     monkeypatch.setattr(browser, "convert", real_convert)
 
-    def render(html, *, clickable=(), inputs=(), scrollable=()):
-        values = iter((list(clickable), list(inputs), list(scrollable)))
-
-        def evaluate(*, expression, **kwargs):
-            value = (
-                "https://example.invalid/offline"
-                if expression == "window.location.href"
-                else next(values)
-            )
-            matched = {"id": 7, "result": {"result": {"value": value}}}
-            return matched, [{"method": "Page.frameNavigated", "params": {}}, matched]
-
-        instance.chrome_interface = SimpleNamespace(
-            DOM=SimpleNamespace(
-                getDocument=Mock(
-                    return_value=(
-                        {
-                            "id": 6,
-                            "result": {
-                                "root": {
-                                    "backendNodeId": 42,
-                                    "children": [{"nodeName": "HTML", "nodeId": 1}],
-                                }
-                            },
-                        },
-                        [],
-                    )
-                ),
-                getOuterHTML=Mock(return_value=({"result": {"outerHTML": html}}, [])),
+    frame = {
+        "id": "offline-main-frame",
+        "loaderId": "offline-loader",
+        "url": "https://example.invalid/offline",
+        "securityOrigin": "https://example.invalid",
+        "mimeType": "text/html",
+    }
+    interface = SimpleNamespace(
+        Page=SimpleNamespace(
+            getFrameTree=Mock(
+                return_value=({"id": 4, "result": {"frameTree": {"frame": frame}}}, [])
             ),
-            Runtime=SimpleNamespace(evaluate=Mock(side_effect=evaluate)),
+            createIsolatedWorld=Mock(
+                return_value=({"id": 5, "result": {"executionContextId": 73}}, [])
+            ),
+        ),
+        DOM=SimpleNamespace(
+            getDocument=Mock(
+                return_value=(
+                    {
+                        "id": 6,
+                        "result": {
+                            "root": {
+                                "nodeId": 1,
+                                "backendNodeId": 42,
+                                "nodeType": 9,
+                                "nodeName": "#document",
+                                "localName": "",
+                                "nodeValue": "",
+                                "children": [
+                                    {
+                                        "nodeId": 2,
+                                        "backendNodeId": 43,
+                                        "nodeType": 1,
+                                        "nodeName": "HTML",
+                                        "localName": "html",
+                                        "nodeValue": "",
+                                        "attributes": [],
+                                    }
+                                ],
+                            }
+                        },
+                    },
+                    [],
+                )
+            ),
+            getOuterHTML=Mock(),
+        ),
+        Runtime=SimpleNamespace(evaluate=Mock()),
+    )
+    instance.chrome_interface = interface
+
+    def render(html, *, rows=()):
+        def evaluate(*, expression, **kwargs):
+            if expression == "window.location.href":
+                assert kwargs == {}
+                remote = {"type": "string", "value": frame["url"]}
+            else:
+                assert expression == js_loader.get_semantic_discovery_js()
+                assert kwargs == {
+                    "contextId": 73,
+                    "returnByValue": True,
+                    "timeout": 5000,
+                }
+                remote = {
+                    "type": "object",
+                    "value": {
+                        "success": True,
+                        "rows": list(rows),
+                        "frames": [],
+                        "truncated": False,
+                        "document_frame_id": None,
+                        "document_generation": "offline-document",
+                    },
+                }
+            matched = {"id": 7, "result": {"result": remote}}
+            return matched, [
+                {"method": "Page.frameNavigated", "params": {"frame": frame}},
+                matched,
+            ]
+
+        interface.DOM.getOuterHTML.return_value = (
+            {"id": 8, "result": {"outerHTML": html}},
+            [],
         )
+        interface.Runtime.evaluate.side_effect = evaluate
         return instance.get_page_content()
 
     return instance, render, real_convert
@@ -100,8 +155,25 @@ def body(result):
 def test_real_target_result_and_typed_options(page):
     assert version("html-to-markdown") == "3.24.0"
     assert isinstance(convert("<p>Real result</p>"), ConversionResult)
-    _, render, spy = page
+    instance, render, spy = page
     assert body(render("<h1>Title</h1><p>Paragraph.</p>")) == "# Title\nParagraph."
+    interface = instance.chrome_interface
+    interface.Page.getFrameTree.assert_called_once_with()
+    interface.Page.createIsolatedWorld.assert_called_once_with(
+        frameId="offline-main-frame",
+        worldName="AgentCrew.SemanticDOM",
+        grantUniveralAccess=False,
+    )
+    assert interface.Runtime.evaluate.call_args_list == [
+        call(expression="window.location.href"),
+        call(
+            expression=js_loader.get_semantic_discovery_js(),
+            contextId=73,
+            returnByValue=True,
+            timeout=5000,
+        ),
+    ]
+    interface.DOM.getOuterHTML.assert_called_once_with(nodeId=2)
     html, options = spy.call_args.args
     assert html == "<h1>Title</h1><p>Paragraph.</p>"
     assert isinstance(options, ConversionOptions)
@@ -262,45 +334,80 @@ def test_initialization_failure_returns_without_conversion(page):
 
 def test_ui_sections_stable_ids_and_pruning(page):
     instance, render, _ = page
-    fixtures = {
-        "clickable": [{"xpath": "/html/body/button", "type": "button", "text": "Send"}],
-        "inputs": [
-            {
-                "xpath": "/html/body/input",
-                "type": "text",
-                "description": "Name",
-                "name": "name",
-                "value": "Typed",
-            }
-        ],
-        "scrollable": [
-            {
-                "xpath": "/html/body/main",
-                "tagName": "main",
-                "scrollDirections": "vertical",
-                "description": "Article",
-            }
-        ],
-    }
-    first = render("<p>Content</p>", **fixtures)
+    rows = [
+        {
+            "reference": "offline-send-node",
+            "xpath": "/html/body/button",
+            "tagName": "button",
+            "type": "button",
+            "role": "button",
+            "name": "Send",
+            "text": "Send",
+            "kinds": ["clickable"],
+        },
+        {
+            "reference": "offline-name-node",
+            "xpath": "/html/body/input",
+            "tagName": "input",
+            "type": "text",
+            "role": "textbox",
+            "name": "Name",
+            "label": "Name",
+            "text": "",
+            "kinds": ["input"],
+        },
+        {
+            "reference": "offline-article-node",
+            "xpath": "/html/body/main",
+            "tagName": "main",
+            "type": "main",
+            "role": "main",
+            "name": "Article",
+            "text": "Article",
+            "kinds": ["scrollable"],
+        },
+    ]
+    html = (
+        "<html><body><p>Content</p><button>Send</button>"
+        '<label for="name">Name</label><input id="name" name="name" value="Typed">'
+        '<main aria-label="Article" style="overflow-y:auto">Article</main>'
+        "</body></html>"
+    )
+    first = render(html, rows=rows)
     body(first)
     for heading in ("Clickable", "Input", "Scrollable"):
         assert f"## {heading} Elements" in first["content"]
-    assert "Send" in first["content"] and "Typed" in first["content"]
+    assert "Send" in first["content"] and "Name" in first["content"]
+    assert "Typed" not in first["content"]
+    assert "Article" in first["content"]
     mappings = dict(instance.xpath_to_uuid_mapping)
-    assert set(mappings) == {row["xpath"] for rows in fixtures.values() for row in rows}
+    assert set(mappings) == {row["xpath"] for row in rows}
     for uid in mappings.values():
         assert f"`{uid}`" in first["content"]
-    assert render("<p>Content</p>", **fixtures) == first
+    for row, heading in zip(rows, ("Clickable", "Input", "Scrollable"), strict=True):
+        section = first["content"].split(f"## {heading} Elements", 1)[1]
+        section = section.split("\n\n##", 1)[0]
+        assert row["name"] in section
+        assert f"`{mappings[row['xpath']]}`" in section
+    assert render(html, rows=rows) == first
     assert instance.xpath_to_uuid_mapping == mappings
+    assert instance.uuid_to_xpath_mapping == {
+        uid: path for path, uid in mappings.items()
+    }
+    references = instance._element_references
+    assert set(references.by_uuid) == set(mappings.values())
     render("<p>Content</p>")
     assert instance.xpath_to_uuid_mapping == instance.uuid_to_xpath_mapping == {}
+    assert references.by_uuid == references.by_token == {}
+    instance.chrome_interface.Page.getFrameTree.assert_called_once_with()
+    instance.chrome_interface.Page.createIsolatedWorld.assert_called_once()
+    assert instance.chrome_interface.Runtime.evaluate.call_count == 6
 
 
 def test_tool_preserves_unique_text_blocks_and_cached_content(page):
     instance, render, _ = page
     result = render("<p>Content</p>")
-    instance.get_page_content = Mock(return_value=result)
+    body(result)
     instance.capture_screenshot = Mock(
         return_value={"success": False, "error": "Screenshot capture unavailable."}
     )
@@ -320,12 +427,15 @@ def test_tool_preserves_unique_text_blocks_and_cached_content(page):
 
 def test_tool_conversion_error_remains_runtime_error(page):
     instance, render, _ = page
-    result = render("<div></div>")
-    instance.get_page_content = Mock(return_value=result)
+    assert render("<div></div>") == {
+        "success": False,
+        "error": "Could not convert HTML to markdown",
+    }
     instance.capture_screenshot = Mock(return_value={"success": False})
     with pytest.raises(RuntimeError, match="Could not convert HTML to markdown"):
         asyncio.run(get_browser_get_content_tool_handler(instance)())
     assert instance._last_page_content == ""
+    instance.capture_screenshot.assert_not_called()
 
 
 def test_computed_style_filtered_html_path(page, monkeypatch):

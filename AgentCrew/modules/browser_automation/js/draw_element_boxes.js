@@ -15,6 +15,8 @@ function drawElementBoxes(uuidXpathMap) {
 
     const svgNS = "http://www.w3.org/2000/svg";
     const container = document.createElementNS(svgNS, "svg");
+    const registry = globalThis.__agentcrewSemanticDOM;
+    if (registry) registry.ignore(container);
     container.setAttribute("id", "agentcrew-element-overlay-container");
     container.style.position = "fixed";
     container.style.top = "0";
@@ -107,20 +109,18 @@ function drawElementBoxes(uuidXpathMap) {
 
     for (const [uuid, xpath] of Object.entries(uuidXpathMap)) {
       try {
-        const result = document.evaluate(
-          xpath,
-          document,
-          null,
-          XPathResult.FIRST_ORDERED_NODE_TYPE,
-          null,
-        );
-        const element = result.singleNodeValue;
-
-        if (!element) {
-          continue;
+        const reference = xpath.startsWith("agentcrew-ref:");
+        const element = reference ? (registry && registry.resolve(xpath.slice(14))) : document.evaluate(
+          xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null,
+        ).singleNodeValue;
+        if (!element) continue;
+        let rect = element.getBoundingClientRect();
+        if (reference) {
+          const measured = registry.geometry(element);
+          if (!measured.success) continue;
+          const [left, top, width, height] = measured.rect;
+          rect = {left, top, width, height, right: left + width, bottom: top + height};
         }
-
-        const rect = element.getBoundingClientRect();
 
         if (rect.width === 0 || rect.height === 0) {
           continue;

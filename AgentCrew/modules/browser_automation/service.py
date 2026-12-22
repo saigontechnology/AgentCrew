@@ -8,9 +8,11 @@ scroll content, and extract page information using Chrome DevTools Protocol.
 import base64
 import math
 import os
+import socket
 import time
 import urllib.parse
 import uuid
+from contextlib import contextmanager
 from typing import Any
 
 import PyChromeDevTools
@@ -21,10 +23,11 @@ from loguru import logger
 from AgentCrew.modules.utils.file_handler import optimize_image_data_uri
 
 from . import element_extractor
+from .advanced_service import AdvancedBrowserService
 from .chrome_manager import ChromeManager
 from .console_listener import ConsoleListener, connect_remote_tab
+from .document_contexts import DocumentContexts
 from .element_extractor import (
-    _evaluate_elements,
     clean_markdown_images,
     extract_clickable_elements,
     extract_elements_by_text,
@@ -33,6 +36,13 @@ from .element_extractor import (
     filter_hidden_elements,
     remove_duplicate_lines,
 )
+from .element_identity import (
+    CheckedFileInput,
+    ElementReference,
+    ElementReferences,
+    reference_from_row,
+)
+from .file_transfers import CapturedProjectRoot
 from .js_loader import JavaScriptExecutor, js_loader
 from .targets import (
     MAX_CREATED_PAGES,
@@ -200,7 +210,12 @@ def _runtime_evaluate_value(result: Any) -> Any:
 class BrowserAutomationService:
     """Service for browser automation using Chrome DevTools Protocol."""
 
-    def __init__(self, debug_port: int = 9222, cdp_url: str | None = None):
+    def __init__(
+        self,
+        debug_port: int = 9222,
+        cdp_url: str | None = None,
+        project_root: str | os.PathLike | CapturedProjectRoot | None = None,
+    ):
         """
         Initialize browser automation service.
 
@@ -231,8 +246,11 @@ class BrowserAutomationService:
         self._is_initialized = False
         self._last_page_content: str = ""
         self._visual_frames: dict[str, VisualFrame] = {}
+        self._element_references = ElementReferences()
+        self._document_contexts = DocumentContexts()
         self._document_id: int | None = None
         self._console_listener_impl = ConsoleListener(debug_port=debug_port)
+        self._advanced = AdvancedBrowserService(self, project_root)
 
     @property
     def active_target_id(self) -> str | None:
@@ -317,6 +335,13 @@ class BrowserAutomationService:
         self._console_listener_impl = value
 
     def _reset_browser_state(self, cleanup_chrome: bool = True):
+        advanced = getattr(self, "_advanced", None)
+        disposed_targets: set[str] = set()
+        if advanced is not None:
+            try:
+                disposed_targets = advanced.cleanup()
+            except Exception:
+                logger.warning("Could not finish advanced browser cleanup")
         self._operation_session = None
         sessions = list(self._registry.sessions.values())
         listeners = [self._console_listener_impl]
@@ -350,7 +375,7 @@ class BrowserAutomationService:
                     interface.close()
                 except Exception:
                     logger.debug("Failed to disconnect browser CDP socket")
-            self._close_tracked_pages()
+            self._close_tracked_pages(disposed_targets)
             self._registry.clear()
             self._discovery_cache.clear()
             self._active_session = None
@@ -359,20 +384,23 @@ class BrowserAutomationService:
             self._xpath_to_uuid_mapping = {}
             self._last_page_content = ""
             self._visual_frames = {}
+            self._element_references.clear()
+            self._document_contexts.clear()
             self._document_id = None
             self._remote_target_id = None
             self._is_initialized = False
             if cleanup_chrome and self.chrome_manager:
                 self.chrome_manager.cleanup()
 
-    def _close_tracked_pages(self) -> None:
+    def _close_tracked_pages(self, disposed_targets: set[str] | None = None) -> None:
         target_ids = self._registry.tracked_close_ids()
         base_url = self._http_base_url()
         self._remote_target_id = None
         if base_url is None:
             return
         for target_id in target_ids:
-            self._request_close(base_url, target_id)
+            if target_id not in (disposed_targets or set()):
+                self._request_close(base_url, target_id)
 
     def _request_close(self, base_url: str, target_id: str) -> None:
         try:
@@ -495,6 +523,191 @@ class BrowserAutomationService:
     def _clear_uuid_mappings(self) -> None:
         self.uuid_to_xpath_mapping.clear()
         self.xpath_to_uuid_mapping.clear()
+        references, contexts = self._dom_state()
+        references.clear()
+        contexts.clear()
+
+    def _dom_state(self) -> tuple[ElementReferences, DocumentContexts]:
+        session = self._operation_session or self._active_session
+        if session is not None:
+            return session.element_references, session.document_contexts
+        return self._element_references, self._document_contexts
+
+    def _remember_semantic_row(
+        self, row: dict[str, Any]
+    ) -> tuple[str, ElementReference]:
+        references, contexts = self._dom_state()
+        reference = reference_from_row(
+            row, contexts.execution_context_id, contexts.document_id
+        )
+        element_uuid = references.by_token.get(reference.token)
+        if element_uuid is None:
+            element_uuid = self._generate_element_uuid()
+        previous = references.by_uuid.get(element_uuid)
+        if (
+            previous
+            and previous.mapping_path != reference.mapping_path
+            and self.xpath_to_uuid_mapping.get(previous.mapping_path) == element_uuid
+        ):
+            self.xpath_to_uuid_mapping.pop(previous.mapping_path, None)
+        references.remember(element_uuid, reference)
+        self.uuid_to_xpath_mapping[element_uuid] = reference.mapping_path
+        self.xpath_to_uuid_mapping[reference.mapping_path] = element_uuid
+        return element_uuid, reference
+
+    def _semantic_rows(
+        self,
+        document_frame_id: str | None = None,
+        text: str | None = None,
+        *,
+        document_id: int | None = None,
+    ) -> dict[str, Any]:
+        if document_id is None:
+            document_id = self._sync_document_identity(required=True)
+        references, contexts = self._dom_state()
+        contexts.ensure(self.chrome_interface, document_id)
+        result = contexts.discover(self.chrome_interface, document_frame_id, text)
+        if not result["success"]:
+            return result
+        if self._sync_document_identity(required=True) != document_id:
+            return {
+                "success": False,
+                "error": "Page document changed during discovery; refresh context.",
+            }
+        if result.get("document_changed"):
+            references.clear()
+            self.uuid_to_xpath_mapping.clear()
+            self.xpath_to_uuid_mapping.clear()
+        rows = []
+        fields = (
+            "xpath",
+            "document_frame_id",
+            "shadow",
+            "tagName",
+            "type",
+            "role",
+            "name",
+            "label",
+            "placeholder",
+            "text",
+            "context",
+            "kinds",
+            "disabled",
+            "focused",
+            "required",
+            "checked",
+            "expanded",
+            "bounds",
+        )
+        for raw in result["rows"]:
+            if not isinstance(raw, dict):
+                raise TypeError("Invalid semantic DOM row")
+            element_uuid, reference = self._remember_semantic_row(raw)
+            row = {key: raw[key] for key in fields if key in raw}
+            row["uuid"] = element_uuid
+            row["mapping_path"] = reference.mapping_path
+            row["contexts"] = []
+            for context in raw.get("contexts", [])[:6]:
+                context_uuid, _ = self._remember_semantic_row(context)
+                row["contexts"].append(
+                    {key: context.get(key, "") for key in ("role", "text", "name")}
+                    | {"uuid": context_uuid}
+                )
+            rows.append(row)
+        for element_uuid in list(self.uuid_to_xpath_mapping):
+            if element_uuid not in references.by_uuid:
+                path = self.uuid_to_xpath_mapping.pop(element_uuid)
+                if self.xpath_to_uuid_mapping.get(path) == element_uuid:
+                    self.xpath_to_uuid_mapping.pop(path, None)
+        return {**result, "rows": rows}
+
+    def _retain_observed_references(
+        self, rows: list[dict[str, Any]], frame_id: str | None = None
+    ) -> None:
+        references, _ = self._dom_state()
+        observed = {row["uuid"] for row in rows}
+        observed.update(
+            context["uuid"] for row in rows for context in row.get("contexts", [])
+        )
+        for element_uuid, reference in list(references.by_uuid.items()):
+            if reference.document_frame_id != frame_id or element_uuid in observed:
+                continue
+            references.discard(element_uuid)
+            path = self.uuid_to_xpath_mapping.pop(element_uuid, None)
+            if self.xpath_to_uuid_mapping.get(path) == element_uuid:
+                self.xpath_to_uuid_mapping.pop(path, None)
+
+    def _checked_reference(
+        self, element_uuid: str
+    ) -> ElementReference | dict[str, Any]:
+        document_id = self._sync_document_identity(required=True)
+        references, contexts = self._dom_state()
+        reference = references.by_uuid.get(element_uuid)
+        if reference is None or element_uuid not in self.uuid_to_xpath_mapping:
+            return self._missing_uuid_error(element_uuid)
+        if reference.document_id != document_id:
+            return self._missing_uuid_error(element_uuid)
+        try:
+            result = contexts.evaluate(
+                self.chrome_interface,
+                js_loader.get_semantic_reference_js(reference.token),
+            )
+            if isinstance(result, dict) and result.get("success") is True:
+                return reference
+        except Exception:
+            result = None
+        references.discard(element_uuid)
+        old_path = self.uuid_to_xpath_mapping.pop(element_uuid, None)
+        if self.xpath_to_uuid_mapping.get(old_path) == element_uuid:
+            self.xpath_to_uuid_mapping.pop(old_path, None)
+        failure = {
+            "success": False,
+            "uuid": element_uuid,
+            "code": "target_changed",
+            "error": "Element identity or contextual record changed. The old UUID was not used; inspect a fresh candidate or refresh context.",
+        }
+        try:
+            discovered = self._semantic_rows(reference.document_frame_id)
+            candidates = [
+                row
+                for row in discovered.get("rows", [])
+                if row.get("xpath") == reference.xpath
+            ]
+            if candidates:
+                failure["candidates"] = candidates[:5]
+        except Exception:
+            logger.debug("Fresh semantic candidates unavailable after identity refusal")
+        return failure
+
+    def _finish_dom_result(
+        self, result: dict[str, Any], element_uuid: str
+    ) -> dict[str, Any]:
+        if result.get("code") == "target_changed":
+            stale = self._checked_reference(element_uuid)
+            if isinstance(stale, dict):
+                result = {**stale, **result}
+        return {**result, "uuid": element_uuid}
+
+    @staticmethod
+    def _frame_inventory_text(frames: list[dict[str, Any]]) -> str:
+        if not frames:
+            return ""
+        lines = [
+            "\n\n## Document Frames",
+            "Use document_frame_id for frame-scoped interactive observations and selectors.",
+        ]
+        for frame in frames:
+            lines.append(
+                "document_frame_id="
+                + str(frame.get("document_frame_id", ""))
+                + " name="
+                + str(frame.get("name", ""))
+                + " supported="
+                + str(bool(frame.get("supported"))).lower()
+                + " reason="
+                + str(frame.get("reason", ""))
+            )
+        return "\n".join(lines)
 
     def _set_active_content_xpaths(self, active_xpaths: set[str]) -> None:
         active_uuid_to_xpath: dict[str, str] = {}
@@ -522,6 +735,10 @@ class BrowserAutomationService:
         """Discard only this page's visual frame and, when needed, DOM UUIDs."""
         self._visual_frames.pop(self._visual_target_key(target_id), None)
         if document:
+            session = self._operation_session or self._active_session
+            advanced = getattr(self, "_advanced", None)
+            if session is not None and advanced is not None:
+                advanced.release_uploads(session)
             self._clear_uuid_mappings()
             session = self._operation_session or self._active_session
             if session is not None:
@@ -551,6 +768,9 @@ class BrowserAutomationService:
             self._invalidate_target_state(document=True)
         if session:
             session.document_id = identity
+            advanced = getattr(self, "_advanced", None)
+            if advanced is not None and session.staged_uploads:
+                advanced.reap_uploads(session)
         else:
             self._document_id = identity
         return identity
@@ -639,7 +859,11 @@ class BrowserAutomationService:
         query = urllib.parse.quote(url, safe="") if encode else url
         response = requests.put(
             f"{base_url}/json/new?{query}",
-            headers={"Host": "localhost"},
+            headers={
+                "Host": "localhost"
+                if self._cdp_url is not None
+                else f"localhost:{self.debug_port}"
+            },
             timeout=5,
             allow_redirects=False,
         )
@@ -830,7 +1054,11 @@ class BrowserAutomationService:
         try:
             response = requests.get(
                 f"{base_url}/json/version",
-                headers={"Host": "localhost"},
+                headers={
+                    "Host": "localhost"
+                    if self._cdp_url is not None
+                    else f"localhost:{self.debug_port}"
+                },
                 timeout=5,
                 allow_redirects=False,
             )
@@ -984,10 +1212,14 @@ class BrowserAutomationService:
         }
 
     def open_target(
-        self, url: str | None = None, activate: bool = True
+        self,
+        url: str | None = None,
+        activate: bool = True,
+        isolated_downloads: bool = False,
     ) -> dict[str, Any]:
         """Create an AgentCrew-owned page. profile is intentionally unsupported."""
         page_url = url or "about:blank"
+        previous_active = self._active_session
         created_id = None
         phase = "browser initialization"
         try:
@@ -999,6 +1231,15 @@ class BrowserAutomationService:
                         "Close a target before opening another."
                     ),
                 }
+            if type(isolated_downloads) is not bool:
+                return {
+                    "success": False,
+                    "error": "isolated_downloads must be a boolean",
+                }
+            if isolated_downloads:
+                if self._cdp_url is None:
+                    self._ensure_browser_for_isolated_open()
+                return self._advanced.open_isolated(page_url, activate)
             self._ensure_browser_for_open()
             phase = "page creation"
             tab = self._put_new_page(page_url, encode=True)
@@ -1015,6 +1256,8 @@ class BrowserAutomationService:
             logger.error("Browser target open failed")
             if isinstance(created_id, str):
                 self._discard_unconnected(created_id)
+            if self._active_session is not previous_active:
+                self._activate(previous_active)
             if self._cdp_url is None and os.getenv("AGENTCREW_DOCKER") == "true":
                 return {
                     "success": False,
@@ -1031,6 +1274,55 @@ class BrowserAutomationService:
             return
         if not self._is_initialized:
             self._initialize_chrome("Default")
+
+    def _ensure_browser_for_isolated_open(self) -> None:
+        """Launch only an unclaimed local browser, without adopting a default page."""
+        if self._cdp_url is not None or os.getenv("AGENTCREW_DOCKER") == "true":
+            raise RuntimeError("Download isolation requires an owned local browser")
+        manager = self.chrome_manager
+        if manager is None:
+            raise RuntimeError("Download isolation requires an owned local browser")
+        if manager.chrome_process is None:
+            thread = manager.chrome_thread
+            if (
+                self._registry.sessions
+                or self._is_initialized
+                or self._chrome_interface is not None
+                or self._operation_session is not None
+                or (thread is not None and thread.is_alive())
+            ):
+                raise RuntimeError("Local browser ownership could not be established")
+            if type(self.debug_port) is not int or not 1 <= self.debug_port <= 65535:
+                raise RuntimeError("A local browser port is required")
+            for directory in (
+                manager._user_data_dir,
+                os.path.join(manager._user_data_dir, "Default"),
+            ):
+                if any(
+                    os.path.lexists(os.path.join(directory, name))
+                    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket")
+                ):
+                    raise RuntimeError("Local browser profile is already in use")
+            addresses = [(socket.AF_INET, "127.0.0.1")]
+            if socket.has_ipv6:
+                addresses.append((socket.AF_INET6, "::1"))
+            for family, address in addresses:
+                with socket.socket(family, socket.SOCK_STREAM) as probe:
+                    probe.bind((address, self.debug_port))
+            manager.start_chrome_thread("Default")
+        self._require_owned_local_browser(manager.chrome_process)
+
+    def _require_owned_local_browser(self, process: Any) -> None:
+        """Require a live host process; its transfer connection verifies the PID."""
+        if (
+            process is None
+            or process.poll() is not None
+            or type(getattr(process, "pid", None)) is not int
+            or process.pid <= 0
+            or self.chrome_manager is None
+            or self.chrome_manager.chrome_process is not process
+        ):
+            raise RuntimeError("Local browser ownership could not be established")
 
     def _discard_unconnected(self, target_id: str) -> None:
         session = self._registry.get(target_id)
@@ -1086,14 +1378,21 @@ class BrowserAutomationService:
             self._visual_frames.pop(target_id, None)
             self._request_close(base_url, target_id)
             return {"success": True, "target_id": target_id}
+        context_disposed = False
+        try:
+            context_disposed = self._advanced.close_target(session) is True
+        except Exception:
+            logger.warning("Could not finish advanced target cleanup")
         self._visual_frames.pop(target_id, None)
         session.uuid_to_xpath_mapping.clear()
         session.xpath_to_uuid_mapping.clear()
+        session.element_references.clear()
+        session.document_contexts.clear()
         was_active = session is self._active_session
         self._disconnect_session(session)
         self._registry.remove(target_id)
         base_url = self._http_base_url()
-        if base_url is not None:
+        if base_url is not None and not context_disposed:
             self._request_close(base_url, target_id)
         if was_active:
             replacement = next(reversed(self._registry.sessions.values()), None)
@@ -1119,12 +1418,16 @@ class BrowserAutomationService:
         try:
             self._begin_operation(target_id)
             self._ensure_chrome_running()
-            self._sync_document_identity(required=True)
-            xpath = self.uuid_to_xpath_mapping.get(element_uuid)
-            if not xpath:
-                missing = self._missing_uuid_error(element_uuid)
-                return missing
-            return {"success": True, "xpath": xpath, "uuid": element_uuid}
+            reference = self._checked_reference(element_uuid)
+            if isinstance(reference, dict):
+                return reference
+            return {
+                "success": True,
+                "xpath": reference.xpath,
+                "uuid": element_uuid,
+                "document_frame_id": reference.document_frame_id,
+                "shadow": reference.shadow,
+            }
         except Exception:
             return {
                 "success": False,
@@ -1236,11 +1539,10 @@ class BrowserAutomationService:
         try:
             self._begin_operation(target_id)
             self._ensure_chrome_running()
-            self._sync_document_identity(required=True)
-            xpath = self.uuid_to_xpath_mapping.get(element_uuid)
-            if not xpath:
-                return self._missing_uuid_error(element_uuid)
-            return self._click_element_resolved(element_uuid, xpath)
+            reference = self._checked_reference(element_uuid)
+            if isinstance(reference, dict):
+                return reference
+            return self._click_element_resolved(element_uuid, reference)
         except Exception:
             logger.error("Browser click failed during DOM action")
             return {
@@ -1251,15 +1553,16 @@ class BrowserAutomationService:
         finally:
             self._end_operation()
 
-    def _click_element_resolved(self, element_uuid: str, xpath: str) -> dict[str, Any]:
+    def _click_element_resolved(
+        self, element_uuid: str, xpath: ElementReference
+    ) -> dict[str, Any]:
         from . import dom_actions
 
         self._invalidate_target_state()
-        return {
-            **dom_actions.click(self.chrome_interface, xpath),
-            "uuid": element_uuid,
-            "xpath": xpath,
-        }
+        result = self._finish_dom_result(
+            dom_actions.click(self.chrome_interface, xpath), element_uuid
+        )
+        return {**result, "xpath": xpath.xpath}
 
     def scroll_to_element(
         self, element_uuid: str, target_id: str | None = None
@@ -1276,22 +1579,16 @@ class BrowserAutomationService:
         try:
             self._begin_operation(target_id)
             self._ensure_chrome_running()
-            self._sync_document_identity(required=True)
-            xpath = self.uuid_to_xpath_mapping.get(element_uuid)
-            if not xpath:
-                return self._missing_uuid_error(element_uuid)
+            reference = self._checked_reference(element_uuid)
+            if isinstance(reference, dict):
+                return reference
+            from . import dom_actions
 
             self._invalidate_target_state()
-            js_code = js_loader.get_scroll_to_element_js(xpath)
-
-            scroll_result = JavaScriptExecutor.execute_and_parse_result(
-                self.chrome_interface, js_code
+            return self._finish_dom_result(
+                dom_actions.scroll_into_view(self.chrome_interface, reference),
+                element_uuid,
             )
-
-            time.sleep(0.5)
-
-            result_data = {"uuid": element_uuid, "xpath": xpath, **scroll_result}
-            return result_data
 
         except Exception:
             logger.error("Browser scroll-to-element failed during DOM action")
@@ -1304,19 +1601,107 @@ class BrowserAutomationService:
             self._end_operation()
 
     def get_page_content(
-        self, target_id: str | None = None, mode: str = "full"
+        self,
+        target_id: str | None = None,
+        mode: str = "full",
+        *,
+        since: str | None = None,
+        document_frame_id: str | None = None,
     ) -> dict[str, Any]:
         """Extract full Markdown, interactive controls, or sanitized rendered text."""
-        if not isinstance(mode, str) or mode not in {"full", "interactive", "text"}:
+        if not isinstance(mode, str) or mode not in {
+            "full",
+            "interactive",
+            "text",
+            "changes",
+            "accessibility",
+        }:
             return {
                 "success": False,
-                "error": "mode must be full, interactive, or text.",
+                "error": "mode must be full, text, interactive, changes, or accessibility.",
+            }
+        if (since is not None and (not isinstance(since, str) or not since)) or (
+            document_frame_id is not None
+            and (not isinstance(document_frame_id, str) or not document_frame_id)
+        ):
+            return {
+                "success": False,
+                "error": "since and document_frame_id must be non-empty strings when supplied.",
+            }
+        if document_frame_id is not None and mode not in {"interactive", "changes"}:
+            return {
+                "success": False,
+                "error": "document_frame_id requires interactive or changes mode.",
+            }
+        if since is not None and mode not in {"interactive", "changes"}:
+            return {
+                "success": False,
+                "error": "since requires interactive or changes mode.",
             }
         try:
             self._begin_operation(target_id)
             self._ensure_chrome_running()
             document_id = self._sync_document_identity(required=True)
             current_url = JavaScriptExecutor.get_current_url(self.chrome_interface)
+            if mode == "accessibility":
+                from .accessibility import read_accessibility
+
+                return {
+                    "success": True,
+                    "content": read_accessibility(self.chrome_interface),
+                    "url": current_url,
+                }
+            if mode in {"interactive", "changes"}:
+                from .observations import render_observation
+
+                discovered = self._semantic_rows(
+                    document_frame_id, document_id=document_id
+                )
+                if not discovered["success"]:
+                    return discovered
+                _, contexts = self._dom_state()
+                previous = contexts.snapshots.get(document_frame_id)
+                baseline = since
+                if (
+                    mode == "changes"
+                    and baseline is None
+                    and isinstance(previous, dict)
+                ):
+                    baseline = previous.get("snapshot_id")
+                observation_rows = discovered["rows"] + (
+                    [{"truncated": True}] if discovered.get("truncated") else []
+                )
+                rendered, snapshot = render_observation(
+                    observation_rows,
+                    previous,
+                    since=baseline,
+                    changes=mode == "changes",
+                )
+                contexts.snapshots[document_frame_id] = snapshot
+                self._retain_observed_references(discovered["rows"], document_frame_id)
+                content = (
+                    rendered
+                    + self._frame_inventory_text(discovered["frames"])
+                    + self._painted_surface_hint()
+                )
+                if discovered.get("truncated"):
+                    content += (
+                        "\nDOM observation truncated at bounded discovery limits."
+                    )
+                snapshot_id = (
+                    snapshot.get("snapshot_id")
+                    if isinstance(snapshot, dict)
+                    else getattr(snapshot, "snapshot_id", None)
+                )
+                return {
+                    "success": True,
+                    "content": content,
+                    "url": current_url,
+                    "rows": discovered["rows"],
+                    "snapshot_id": snapshot_id,
+                    "document_frame_id": document_frame_id,
+                    "frames": discovered["frames"],
+                }
             if mode == "text":
                 rendered = element_extractor.extract_visible_text(self.chrome_interface)
                 if isinstance(rendered, dict):
@@ -1378,29 +1763,33 @@ class BrowserAutomationService:
                     else ""
                 )
                 content = remove_duplicate_lines(clean_markdown_images(converted))
+            discovered = self._semantic_rows(document_id=document_id)
+            if not discovered["success"]:
+                return discovered
+            rows = discovered["rows"]
             clickable_md, clickable_xpaths = extract_clickable_elements(
-                self.chrome_interface, self._get_or_create_uuid_for_xpath
+                self.chrome_interface,
+                self._get_or_create_uuid_for_xpath,
+                rows=element_extractor.legacy_semantic_rows(rows, "clickable"),
             )
             input_md, input_xpaths = extract_input_elements(
-                self.chrome_interface, self._get_or_create_uuid_for_xpath
+                self.chrome_interface,
+                self._get_or_create_uuid_for_xpath,
+                rows=element_extractor.legacy_semantic_rows(rows, "input"),
             )
             scrollable_md, scrollable_xpaths = extract_scrollable_elements(
-                self.chrome_interface, self._get_or_create_uuid_for_xpath
+                self.chrome_interface,
+                self._get_or_create_uuid_for_xpath,
+                rows=element_extractor.legacy_semantic_rows(rows, "scrollable"),
             )
-            self._set_active_content_xpaths(
-                clickable_xpaths | input_xpaths | scrollable_xpaths
-            )
-            if self._sync_document_identity(required=True) != document_id:
-                return {
-                    "success": False,
-                    "error": "Page document changed during extraction. Refresh page context before retrying.",
-                }
+            self._retain_observed_references(rows)
             surfaces = self._painted_surfaces()
             if (
                 mode == "full"
                 and not content.strip()
                 and not (clickable_xpaths | input_xpaths | scrollable_xpaths)
                 and not surfaces
+                and not discovered["frames"]
             ):
                 return {
                     "success": False,
@@ -1415,6 +1804,7 @@ class BrowserAutomationService:
                 + input_md
                 + scrollable_md
                 + self._painted_surface_hint(surfaces)
+                + self._frame_inventory_text(discovered["frames"])
             )
             return {
                 "success": True,
@@ -1516,6 +1906,49 @@ class BrowserAutomationService:
         finally:
             self._end_operation()
 
+    def view_browser_network_log(
+        self,
+        limit=50,
+        resource_types=None,
+        status_min=None,
+        since_last_read=True,
+        target_id=None,
+    ):
+        return self._advanced.network(
+            limit, resource_types, status_min, since_last_read, target_id
+        )
+
+    def prepare_browser_upload(self, element_uuid, files, target_id=None):
+        return self._advanced.prepare_upload(element_uuid, files, target_id)
+
+    def discard_browser_upload(self, operation):
+        self._advanced.discard_upload(operation)
+
+    def upload_browser_file(self, operation):
+        """Dispatch a host-prepared operation only after handler-owned approval."""
+        return self._advanced.upload(operation)
+
+    def inspect_browser_dialog(self, target_id=None):
+        return self._advanced.inspect_dialog(target_id)
+
+    def prepare_browser_dialog(
+        self, action, dialog_id, prompt_text=None, target_id=None
+    ):
+        return self._advanced.prepare_dialog(action, dialog_id, prompt_text, target_id)
+
+    def handle_browser_dialog(self, operation):
+        """Respond through the listener, never through the blocked page connection."""
+        return self._advanced.respond_dialog(operation)
+
+    def manage_browser_downloads(
+        self,
+        action="list",
+        download_id=None,
+        timeout_ms=10000,
+        target_id=None,
+    ):
+        return self._advanced.downloads(action, download_id, timeout_ms, target_id)
+
     def clear_console_logs(self) -> dict[str, Any]:
         return self._console_listener.clear_logs()
 
@@ -1614,10 +2047,9 @@ class BrowserAutomationService:
             self._ensure_chrome_running()
             xpath = None
             if element_uuid is not None:
-                self._sync_document_identity(required=True)
-                xpath = self.uuid_to_xpath_mapping.get(element_uuid)
-                if not xpath:
-                    return self._missing_uuid_error(element_uuid)
+                xpath = self._checked_reference(element_uuid)
+                if isinstance(xpath, dict):
+                    return xpath
             if action != "wait_for":
                 self._invalidate_target_state()
             phase = "DOM action"
@@ -1636,7 +2068,7 @@ class BrowserAutomationService:
                     self.chrome_interface, xpath, **kwargs
                 )
             if element_uuid is not None:
-                result = {**result, "uuid": element_uuid}
+                result = self._finish_dom_result(result, element_uuid)
             return result
         except Exception:
             logger.error(f"Browser DOM operation failed during {phase}")
@@ -1689,16 +2121,27 @@ class BrowserAutomationService:
     def get_elements_by_text(
         self, text: str, target_id: str | None = None
     ) -> dict[str, Any]:
-        """Find elements containing specified text using XPath."""
+        """Find visible text without form-value reads or unproved UUID aliases."""
+        if not isinstance(text, str) or not text.strip() or len(text) > 10000:
+            return {
+                "success": False,
+                "error": "text must be a non-empty bounded string.",
+            }
         try:
             self._begin_operation(target_id)
             self._ensure_chrome_running()
             if self.chrome_interface is None:
                 raise RuntimeError("Chrome interface is not initialized")
 
-            self._sync_document_identity(required=True)
+            discovered = self._semantic_rows(text=text)
+            if not discovered["success"]:
+                return discovered
+            rows = [{**row, "xpath": row["mapping_path"]} for row in discovered["rows"]]
             elements_md, elements_found = extract_elements_by_text(
-                self.chrome_interface, self._get_or_create_uuid_for_xpath, text
+                self.chrome_interface,
+                self._get_or_create_uuid_for_xpath,
+                text,
+                rows=rows,
             )
 
             return {
@@ -1720,43 +2163,99 @@ class BrowserAutomationService:
     def resolve_action_target(
         self,
         kind: str,
-        text: str,
+        text: str | None = None,
         target_id: str | None = None,
+        *,
+        selector: dict[str, Any] | None = None,
+        document_frame_id: str | None = None,
     ) -> dict[str, Any]:
-        """Resolve one visible clickable or input element to a session UUID."""
+        """Resolve a unique value-free semantic candidate; never guess or redirect."""
+        from .selectors import resolve_selector, validate_selector
+
+        if not isinstance(kind, str) or kind not in {
+            "clickable",
+            "input",
+            "scrollable",
+            "file",
+        }:
+            return {"success": False, "error": "Unknown resolve kind", "kind": kind}
+        if (selector is None) == (text is None):
+            return {
+                "success": False,
+                "error": "Provide exactly one of text or selector.",
+            }
+        if text is not None and (not isinstance(text, str) or not text.strip()):
+            return {"success": False, "error": "text must be a non-empty string."}
+        if document_frame_id is not None and (
+            not isinstance(document_frame_id, str) or not document_frame_id
+        ):
+            return {
+                "success": False,
+                "error": "document_frame_id must be a non-empty string.",
+            }
         try:
+            if selector is not None:
+                validate_selector(selector)
             self._begin_operation(target_id)
-            if kind not in {"clickable", "input"}:
-                return {
-                    "success": False,
-                    "error": f"Unknown resolve kind: {kind}",
-                    "kind": kind,
-                }
             self._ensure_chrome_running()
-            if self.chrome_interface is None:
-                raise RuntimeError("Chrome interface is not initialized")
-            self._sync_document_identity(required=True)
-            if kind == "clickable":
-                js_code = js_loader.get_extract_clickable_elements_js()
+            discovered = self._semantic_rows(document_frame_id)
+            if not discovered["success"]:
+                return discovered
+            requested_kind = "input" if kind == "file" else kind
+            rows = [
+                row
+                for row in discovered["rows"]
+                if requested_kind in row.get("kinds", [])
+                and (
+                    kind != "file"
+                    or (row.get("tagName") == "input" and row.get("type") == "file")
+                )
+            ]
+            if selector is not None:
+                selected = resolve_selector(selector, rows)
             else:
-                js_code = js_loader.get_extract_input_elements_js()
-            elements = _evaluate_elements(self.chrome_interface, js_code)
-            selected = _select_action_target(kind, text, elements)
+                exact = [
+                    row
+                    for row in rows
+                    if any(
+                        _label_matches(text, str(row.get(key, "")), exact=True)
+                        for key in ("name", "label", "placeholder", "text")
+                    )
+                ]
+                partial = [
+                    row
+                    for row in rows
+                    if any(
+                        _label_matches(text, str(row.get(key, "")), exact=False)
+                        for key in ("name", "label", "placeholder", "text")
+                    )
+                ]
+                candidates = exact or partial
+                selected = (
+                    {"success": True, "element": candidates[0]}
+                    if len(candidates) == 1
+                    else {
+                        "success": False,
+                        "error": "No unique visible element matches. Use a contextual selector; do not guess.",
+                        "candidates": candidates[:5],
+                    }
+                )
             if not selected.get("success"):
-                selected["kind"] = kind
-                return selected
-            element = selected["element"]
-            element_uuid = self._get_or_create_uuid_for_xpath(element["xpath"])
+                return {**selected, "kind": kind}
+            row = selected["element"]
+            reference = self._checked_reference(row["uuid"])
+            if isinstance(reference, dict):
+                return reference
             return {
                 "success": True,
-                "uuid": element_uuid,
-                "text": selected["text"],
+                "uuid": row["uuid"],
                 "kind": kind,
+                "document_frame_id": row.get("document_frame_id"),
+                "text": row.get("name") or row.get("text", ""),
             }
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "kind": kind}
         except Exception:
-            logger.error(
-                self._public_browser_error("element resolution", "DOM extraction")
-            )
             return {
                 "success": False,
                 "error": self._public_browser_error(
@@ -1766,6 +2265,51 @@ class BrowserAutomationService:
             }
         finally:
             self._end_operation()
+
+    def resolve_file_input(
+        self, element_uuid: str, target_id: str | None = None
+    ) -> dict[str, Any]:
+        """Checked native backend-node resolution only; file transfer is external."""
+        return self._run_dom_action("resolve_file_input", element_uuid, target_id)
+
+    @contextmanager
+    def checked_file_input(self, element_uuid: str, target_id: str | None = None):
+        """Pin target and native node after approval, only for synchronous dispatch.
+
+        Do not await approval or retain the yielded reference beyond this context.
+        File policy, approval consumption, and DOM.setFileInputFiles remain the
+        integrator's responsibility. Identity failures raise a safe ValueError.
+        """
+        from . import dom_actions
+
+        begun = False
+        try:
+            self._begin_operation(target_id)
+            begun = True
+            self._ensure_chrome_running()
+            reference = self._checked_reference(element_uuid)
+            error = reference.get("error") if isinstance(reference, dict) else None
+            if error:
+                raise ValueError(error)
+            self._invalidate_target_state()
+            with dom_actions.checked_file_input(
+                self.chrome_interface, reference
+            ) as node:
+                yield CheckedFileInput(
+                    interface=self.chrome_interface,
+                    target_id=self._visual_target_key(target_id),
+                    document_id=reference.document_id,
+                    backend_node_id=node["backend_node_id"],
+                    multiple=node["multiple"],
+                    accept=node["accept"],
+                    uuid=element_uuid,
+                    document_frame_id=reference.document_frame_id,
+                )
+        except dom_actions._Refusal as exc:
+            raise ValueError(dom_actions._ERRORS[exc.code]) from None
+        finally:
+            if begun:
+                self._end_operation()
 
     def wait_until_ready(
         self,
@@ -2449,8 +2993,16 @@ class BrowserAutomationService:
             if self.uuid_to_xpath_mapping:
                 phase = "element annotation"
                 overlay_attempted = True
+                references, contexts = self._dom_state()
+                annotation_refs = {
+                    element_uuid: reference.locator
+                    for element_uuid, reference in references.by_uuid.items()
+                    if element_uuid in self.uuid_to_xpath_mapping
+                }
                 draw_result = JavaScriptExecutor.draw_element_boxes(
-                    self.chrome_interface, self.uuid_to_xpath_mapping
+                    self.chrome_interface,
+                    annotation_refs,
+                    context_id=contexts.execution_context_id,
                 )
                 if draw_result.get("success"):
                     logger.info(

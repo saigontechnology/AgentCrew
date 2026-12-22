@@ -629,6 +629,7 @@ global.document = {
     getClientRects() { return [this.node.rect || this.node.parentElement.rect]; }}; },
   createTreeWalker() { let index = 0; return {nextNode() { return textNodes[index++]; }}; },
 };
+document.defaultView = global;
 global.getSelection = () => selection;
 class Element {
   constructor(tag='INPUT', type='text') {
@@ -640,6 +641,7 @@ class Element {
       scrollLeft: 0, scrollTop: 0, scrollWidth: 500, clientWidth: 100,
       scrollHeight: 600, clientHeight: 100});
   }
+  getRootNode() { return this.ownerDocument; }
   getAttribute(name) { return this.attrs[name] ?? null; }
   setAttribute(name, value) { this.attrs[name] = String(value); }
   matches() { return this.nativeDisabled || false; }

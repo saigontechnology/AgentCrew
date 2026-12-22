@@ -5,6 +5,7 @@ Manages user input threads, key bindings, and prompt sessions.
 
 from __future__ import annotations
 
+import asyncio
 import queue
 import threading
 import time
@@ -30,6 +31,8 @@ from .constants import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .console_ui import ConsoleUI
 
 
@@ -294,6 +297,7 @@ class InputHandler:
         tab_forward: str | None = None,
         tab_backward: str | None = None,
         bottom_toolbar=None,
+        is_active: Callable[[], bool] | None = None,
     ) -> str:
         from prompt_toolkit.shortcuts.choice_input import ChoiceInput
         from prompt_toolkit.styles import Style
@@ -342,6 +346,18 @@ class InputHandler:
                 original_exit(*args, **kwargs)
 
         app.exit = safe_exit
+        if is_active is not None:
+
+            async def dismiss_expired():
+                while not app.is_done:
+                    if not is_active():
+                        app.exit(result="")
+                        return
+                    await asyncio.sleep(0.1)
+
+            return app.run(
+                pre_run=lambda: app.create_background_task(dismiss_expired())
+            )
         return app.run()
 
     @property

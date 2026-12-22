@@ -1,4 +1,4 @@
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog,
@@ -145,6 +145,43 @@ class ToolEventHandler:
         # Reset the current response bubble so the next agent message starts in a new bubble
         self.chat_window.bubble_state.current_response_bubble = None
         self.chat_window.bubble_state.current_response_container = None
+
+    def handle_browser_approval_required(self, request):
+        """Show safe prepared details as plain text with only two possible actions."""
+        action = "deny"
+        try:
+            if not request.is_pending():
+                return
+            dialog = QMessageBox(self.chat_window)
+            dialog.setWindowTitle("Browser Allow-Once Consent")
+            dialog.setIcon(QMessageBox.Icon.Question)
+            dialog.setTextFormat(Qt.TextFormat.PlainText)
+            dialog.setText(f"Allow this exact operation: {request.tool_name}?")
+            dialog.setInformativeText(request.details_text)
+            allow_button = dialog.addButton(
+                "Allow once", QMessageBox.ButtonRole.YesRole
+            )
+            deny_button = dialog.addButton("Deny", QMessageBox.ButtonRole.NoRole)
+            dialog.setDefaultButton(deny_button)
+            dialog.setEscapeButton(deny_button)
+            timer = QTimer(dialog)
+
+            def dismiss_expired():
+                if not request.is_pending():
+                    dialog.reject()
+
+            timer.timeout.connect(dismiss_expired)
+            timer.start(100)
+            try:
+                dialog.exec()
+            finally:
+                timer.stop()
+            if dialog.clickedButton() is allow_button:
+                action = "allow_once"
+        except Exception:
+            action = "deny"
+        finally:
+            request.respond(action)
 
     def handle_tool_confirmation_required(self, tool_info):
         """Display a dialog for tool confirmation request."""

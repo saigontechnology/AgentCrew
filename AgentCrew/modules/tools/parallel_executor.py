@@ -32,6 +32,10 @@ SEQUENTIAL_TOOLS = frozenset(
         "refresh_browser_content",
         "execute_browser_script",
         "view_browser_console_log",
+        "view_browser_network_log",
+        "manage_browser_downloads",
+        "upload_browser_file",
+        "handle_browser_dialog",
         "get_browser_element_xpath",
     }
 )

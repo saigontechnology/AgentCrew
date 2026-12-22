@@ -18,6 +18,10 @@ DEFAULT_TIMEOUT_MS = 5000
 MAX_TOTAL_WAIT_MS = 8000
 
 _SELECTOR_ACTIONS = {"click", "scroll_to", "input_text", "select_option", "set_checked"}
+_EXPECT_ACTIONS = _SELECTOR_ACTIONS | {"scroll", "send_key"}
+_CONTENT_MODES = ("full", "interactive", "text", "changes", "accessibility")
+_CONDITION_FIELDS = {"condition", "text", "element_uuid", "timeout_ms"}
+_ELEMENT_FIELDS = {"element_uuid", "text", "selector", "document_frame_id", "expect"}
 _OBSERVATIONS = {"get_content", "get_visual_context"}
 _VISUAL_MOTION = {"scroll", "drag"}
 _BLOCKING_BEFORE_VISUAL = {
@@ -71,16 +75,16 @@ _ALLOWED_FIELDS = {
         "element_uuid",
         "timeout_ms",
     },
-    "click": {"action", "target_id", "element_uuid", "text"},
-    "scroll_to": {"action", "target_id", "element_uuid", "text"},
-    "scroll": {"action", "target_id", "direction", "amount", "element_uuid"},
-    "set_checked": {"action", "target_id", "element_uuid", "text", "checked"},
-    "input_text": {"action", "target_id", "element_uuid", "text", "value", "method"},
-    "select_option": {"action", "target_id", "element_uuid", "text", "value"},
-    "send_key": {"action", "target_id", "value", "modifiers"},
+    "click": {"action", "target_id"} | _ELEMENT_FIELDS,
+    "scroll_to": {"action", "target_id"} | _ELEMENT_FIELDS,
+    "scroll": {"action", "target_id", "direction", "amount", "element_uuid", "expect"},
+    "set_checked": {"action", "target_id", "checked"} | _ELEMENT_FIELDS,
+    "input_text": {"action", "target_id", "value", "method"} | _ELEMENT_FIELDS,
+    "select_option": {"action", "target_id", "value"} | _ELEMENT_FIELDS,
+    "send_key": {"action", "target_id", "value", "modifiers", "expect"},
     "refresh": {"action", "target_id"},
     "visual": {"action", "target_id", "visual_action", "frame_id"} | _VISUAL_FIELDS,
-    "get_content": {"action", "target_id", "mode"},
+    "get_content": {"action", "target_id", "mode", "since", "document_frame_id"},
     "get_visual_context": {"action", "target_id"} | _ZOOM_FIELDS,
 }
 
@@ -108,6 +112,10 @@ def run_browser_action_chain(
     report = _format_report(executed, len(actions), target_id, failure)
     if failure is None and observation is not None:
         return format_browser_observation(observation, report)
+    if failure is None and executed[-1].get("image"):
+        return format_browser_observation(
+            {"text": report, "image": executed[-1]["image"]}
+        )
     return report
 
 
@@ -116,7 +124,7 @@ def run_browser_action(
     step: dict[str, Any],
     allowed_actions: set[str],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Use the same preflight and dispatch for a standalone UUID-based tool."""
+    """Use the same preflight and dispatch for a standalone UUID or semantic target."""
     if (
         not isinstance(step, dict)
         or not isinstance(step.get("action"), str)
@@ -125,7 +133,7 @@ def run_browser_action(
         _reject("Unsupported standalone action.")
     _preflight([step], None, service)
     if step["action"] in _SELECTOR_ACTIONS and "text" in step:
-        _reject("Standalone actions require element_uuid, not text.")
+        _reject("Standalone actions require element_uuid or selector, not text.")
     return _execute_step(service, step, None, 1)
 
 
@@ -135,12 +143,43 @@ def _execute_step(
     target_id: str | None,
     index: int,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    dispatch = {"dispatched": False}
+    effective_target = step.get("target_id", target_id)
     try:
-        return _run_step(service, step, target_id, index)
+        record, observation = _run_step(service, step, target_id, index, dispatch)
     except Exception:
-        return _failed(
-            index, step["action"], _UNEXPECTED_ERROR, step.get("target_id", target_id)
-        ), None
+        record = _failed(index, step["action"], _UNEXPECTED_ERROR, effective_target)
+        observation = None
+    if "expect" in step:
+        dispatched = (
+            "true"
+            if record["ok"]
+            else ("unknown" if dispatch["dispatched"] else "false")
+        )
+        record["dispatched"] = dispatched
+        record["detail"] += f" dispatched={dispatched}"
+        if not record["ok"]:
+            record["verification"] = "not_run"
+            record["detail"] += " verification=not_run"
+        else:
+            try:
+                result = _wait_for(service, step["expect"], effective_target)
+                error = _failure_text(result, step.get("value"))
+            except Exception:
+                error = "Expectation verification failed unexpectedly."
+            if error is not None:
+                record["ok"] = False
+                record["error"] = (
+                    f"Action was dispatched once; verification failed: {error} "
+                    "Inspect the page before retrying; do not repeat the action solely "
+                    "because verification timed out."
+                )
+                record["verification"] = "failed"
+                record["detail"] += " verified=false verification=failed"
+            else:
+                record["verification"] = "succeeded"
+                record["detail"] += " verified=true verification=succeeded"
+    return record, observation
 
 
 def _preflight(actions: Any, target_id: Any, service: Any = None) -> None:
@@ -168,10 +207,32 @@ def _preflight(actions: Any, target_id: Any, service: Any = None) -> None:
             _reject(f"Step {index} target_id must be a non-empty string.")
         effective_target = step.get("target_id", target_id) or active_target
         total_wait += _validate_action_fields(step, index)
-        if "element_uuid" in step and effective_target in invalid_uuids:
+        if "document_frame_id" in step:
+            if not _nonempty_str(step["document_frame_id"]):
+                _reject(f"Step {index} document_frame_id must be a non-empty string.")
+            if not (
+                (action in _SELECTOR_ACTIONS and "selector" in step)
+                or (
+                    action == "get_content"
+                    and step.get("mode") in ("interactive", "changes")
+                )
+            ):
+                _reject(
+                    f"Step {index} document_frame_id requires a selector action or interactive/changes observation."
+                )
+        if "expect" in step:
+            expect = step["expect"]
+            if action not in _EXPECT_ACTIONS or not isinstance(expect, dict):
+                _reject(
+                    f"Step {index} expect must be an object on a DOM or key action."
+                )
+            if set(expect) - _CONDITION_FIELDS:
+                _reject(f"Step {index} expect has unknown fields.")
+            total_wait += _validate_condition(expect, index)
+        if _references_uuid(step) and effective_target in invalid_uuids:
             _reject(
                 f"Step {index} cannot reuse an element UUID after open_url or refresh "
-                "on the same target. Re-observe or use a text selector."
+                "on the same target. Re-observe or use a fresh semantic/text selector without UUID context."
             )
         if action in _OBSERVATIONS and index != len(actions):
             _reject("get_content and get_visual_context must be the final step.")
@@ -210,28 +271,7 @@ def _validate_action_fields(step: dict[str, Any], index: int) -> int:
             step.get("ms", DEFAULT_WAIT_MS), "wait ms", MIN_WAIT_MS, MAX_WAIT_MS, index
         )
     elif action == "wait_for":
-        condition = step.get("condition")
-        if (
-            not isinstance(condition, str)
-            or condition not in _TEXT_CONDITIONS | _ELEMENT_CONDITIONS
-        ):
-            _reject(f"Step {index} wait_for condition is missing or unknown.")
-        required, forbidden = (
-            ("text", "element_uuid")
-            if condition in _TEXT_CONDITIONS
-            else ("element_uuid", "text")
-        )
-        if forbidden in step or not _nonempty_str(step.get(required)):
-            _reject(
-                f"Step {index} {condition} requires {required} and forbids {forbidden}."
-            )
-        return _integer_range(
-            step.get("timeout_ms", DEFAULT_TIMEOUT_MS),
-            "timeout_ms",
-            1,
-            MAX_TOTAL_WAIT_MS,
-            index,
-        )
+        return _validate_condition(step, index)
     elif action in _SELECTOR_ACTIONS:
         _require_one_selector(step, index)
         if action in {"input_text", "select_option"} and not _valid_text(
@@ -270,8 +310,16 @@ def _validate_action_fields(step: dict[str, Any], index: int) -> int:
         ):
             _reject(f"Step {index} modifiers must be ctrl, alt, shift, or meta.")
     elif action == "get_content":
-        if step.get("mode", "full") not in ("full", "interactive", "text"):
-            _reject(f"Step {index} content mode must be full, interactive, or text.")
+        if step.get("mode", "full") not in _CONTENT_MODES:
+            _reject(
+                f"Step {index} content mode must be full, interactive, text, changes, or accessibility."
+            )
+        if "since" in step and (
+            step.get("mode") != "changes" or not _nonempty_str(step["since"])
+        ):
+            _reject(
+                f"Step {index} since must be a non-empty snapshot ID with mode=changes."
+            )
     elif action == "get_visual_context":
         from .visual import VisualCoordinateError, validate_zoom
 
@@ -305,13 +353,60 @@ def _integer_range(value: Any, name: str, low: int, high: int, index: int) -> in
 
 
 def _require_one_selector(step: dict[str, Any], index: int) -> None:
-    if "element_uuid" in step and "text" in step:
-        _reject(f"Step {index} must use element_uuid or text, not both.")
-    if "element_uuid" not in step and "text" not in step:
-        _reject(f"Step {index} requires element_uuid or text.")
+    if sum(name in step for name in ("element_uuid", "text", "selector")) != 1:
+        _reject(
+            f"Step {index} must use element_uuid or text, not both, or selector alone (mutually exclusive)."
+        )
     for name in ("element_uuid", "text"):
         if name in step and not _nonempty_str(step[name]):
             _reject(f"Step {index} {name} must be a non-empty string.")
+    if "selector" in step:
+        from .selectors import validate_selector
+
+        try:
+            validate_selector(step["selector"])
+        except ValueError as exc:
+            _reject(f"Step {index} invalid selector: {exc}")
+
+
+def _validate_condition(condition: dict[str, Any], index: int) -> int:
+    name = condition.get("condition")
+    if not isinstance(name, str) or name not in _TEXT_CONDITIONS | _ELEMENT_CONDITIONS:
+        _reject(f"Step {index} wait_for condition is missing or unknown.")
+    required, forbidden = (
+        ("text", "element_uuid")
+        if name in _TEXT_CONDITIONS
+        else ("element_uuid", "text")
+    )
+    if forbidden in condition or not _nonempty_str(condition.get(required)):
+        _reject(f"Step {index} {name} requires {required} and forbids {forbidden}.")
+    return _integer_range(
+        condition.get("timeout_ms", DEFAULT_TIMEOUT_MS),
+        "timeout_ms",
+        1,
+        MAX_TOTAL_WAIT_MS,
+        index,
+    )
+
+
+def _references_uuid(step: dict[str, Any]) -> bool:
+    selector = step.get("selector", {})
+    within = selector.get("within", {}) if isinstance(selector, dict) else {}
+    return (
+        "element_uuid" in step
+        or "element_uuid" in step.get("expect", {})
+        or (isinstance(within, dict) and "element_uuid" in within)
+    )
+
+
+def _wait_for(service: Any, condition: dict[str, Any], target_id: str | None) -> Any:
+    kwargs = {
+        name: condition[name] for name in ("text", "element_uuid") if name in condition
+    }
+    kwargs["timeout_ms"] = condition.get("timeout_ms", DEFAULT_TIMEOUT_MS)
+    if target_id is not None:
+        kwargs["target_id"] = target_id
+    return service.wait_for(condition["condition"], **kwargs)
 
 
 def _run_step(
@@ -319,6 +414,7 @@ def _run_step(
     step: dict[str, Any],
     chain_target_id: str | None,
     index: int,
+    dispatch: dict[str, bool],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     action = step["action"]
     target_id = step.get("target_id", chain_target_id)
@@ -329,18 +425,13 @@ def _run_step(
         time.sleep(ms / 1000)
         return _ok(index, action, f"ms={ms}", target_id), None
     if action == "wait_for":
-        result = service.wait_for(
-            step["condition"],
-            text=step.get("text"),
-            element_uuid=step.get("element_uuid"),
-            timeout_ms=step.get("timeout_ms", DEFAULT_TIMEOUT_MS),
-            target_id=target_id,
-        )
+        result = _wait_for(service, step, target_id)
         detail = f"condition={step['condition']} timeout_ms={step.get('timeout_ms', DEFAULT_TIMEOUT_MS)}"
         return _result_record(index, action, result, detail, target_id), None
     if action in _SELECTOR_ACTIONS:
-        return _element_action(service, step, target_id, index), None
+        return _element_action(service, step, target_id, index, dispatch), None
     if action == "scroll":
+        dispatch["dispatched"] = True
         result = service.scroll(
             step["direction"],
             amount=step.get("amount", 500),
@@ -351,6 +442,7 @@ def _run_step(
         detail += _safe_result_fields(result, ("scroll_x", "scroll_y", "at_boundary"))
         return _result_record(index, action, result, detail, target_id), None
     if action == "send_key":
+        dispatch["dispatched"] = True
         result = service.dispatch_key_event(
             step["value"], step.get("modifiers") or [], target_id=target_id
         )
@@ -424,6 +516,7 @@ def _element_action(
     step: dict[str, Any],
     target_id: str | None,
     index: int,
+    dispatch: dict[str, bool],
 ) -> dict[str, Any]:
     action = step["action"]
     kind = "input" if action in {"input_text", "select_option"} else "clickable"
@@ -437,6 +530,7 @@ def _element_action(
         detail += f" method={step.get('method', 'fill')}"
     if error is not None:
         return _failed(index, action, error, target_id, extra=detail)
+    dispatch["dispatched"] = True
     if action == "click":
         result = service.click_element(uuid, target_id=target_id)
     elif action == "scroll_to":
@@ -449,7 +543,8 @@ def _element_action(
     else:
         result = service.set_checked(uuid, step["checked"], target_id=target_id)
         detail += f" checked={str(step['checked']).lower()}"
-    detail += _safe_result_fields(result, ("verified", "checked"))
+    fields = ("checked",) if "expect" in step else ("verified", "checked")
+    detail += _safe_result_fields(result, fields)
     input_value = step["value"] if action in {"input_text", "select_option"} else None
     return _result_record(index, action, result, detail, target_id, input_value)
 
@@ -464,6 +559,9 @@ def _get_content(
     kwargs = {"target_id": target_id} if target_id else {}
     if mode != "full":
         kwargs["mode"] = mode
+    for name in ("since", "document_frame_id"):
+        if name in step:
+            kwargs[name] = step[name]
     result = service.get_page_content(**kwargs)
     failure = _failure_text(result)
     if failure is not None:
@@ -486,8 +584,8 @@ def _get_content(
         try:
             screenshot = service.capture_screenshot(**screenshot_kwargs)
             screenshot_error = _failure_text(screenshot)
-            if screenshot_error is None and isinstance(
-                screenshot.get("screenshot"), dict
+            if screenshot_error is None and _is_image_part(
+                screenshot.get("screenshot")
             ):
                 image = screenshot["screenshot"]
             else:
@@ -509,14 +607,21 @@ def _get_visual_context(
     target_id: str | None,
     index: int,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    result = service.get_visual_context(
-        target_id=target_id,
-        **{name: step.get(name) for name in _ZOOM_FIELDS},
-    )
+    kwargs = {name: step[name] for name in _ZOOM_FIELDS if name in step}
+    if target_id is not None:
+        kwargs["target_id"] = target_id
+    result = service.get_visual_context(**kwargs)
     failure = _failure_text(result)
     if failure is not None:
         return _failed(index, "get_visual_context", failure, target_id), None
     image = result.get("screenshot")
+    if not _is_image_part(image) or not _nonempty_str(result.get("frame_id")):
+        return _failed(
+            index,
+            "get_visual_context",
+            "Visual observation did not return an image and frame. Re-observe before acting.",
+            target_id,
+        ), None
     return _ok(
         index, "get_visual_context", f"frame_id={result.get('frame_id', '')}", target_id
     ), {
@@ -527,6 +632,18 @@ def _get_visual_context(
     }
 
 
+def _is_image_part(image: Any) -> bool:
+    if not isinstance(image, dict):
+        return False
+    if image.get("type") == "image_url":
+        payload = image.get("image_url")
+        return isinstance(payload, dict) and _nonempty_str(payload.get("url"))
+    if image.get("type") == "image":
+        payload = image.get("source")
+        return isinstance(payload, dict) and _nonempty_str(payload.get("data"))
+    return False
+
+
 def _selector_uuid(
     service: Any,
     step: dict[str, Any],
@@ -535,7 +652,15 @@ def _selector_uuid(
 ) -> tuple[str | None, str | None]:
     if "element_uuid" in step:
         return step["element_uuid"], None
-    result = service.resolve_action_target(kind, step["text"], target_id=target_id)
+    if "selector" in step:
+        kwargs = {"selector": step["selector"]}
+        if target_id is not None:
+            kwargs["target_id"] = target_id
+        if "document_frame_id" in step:
+            kwargs["document_frame_id"] = step["document_frame_id"]
+        result = service.resolve_action_target(kind, **kwargs)
+    else:
+        result = service.resolve_action_target(kind, step["text"], target_id=target_id)
     failure = _failure_text(result)
     if failure is not None:
         return None, failure
@@ -623,7 +748,7 @@ def _format_report(
         )
     if failure:
         lines.append(f"error: {failure}")
-    return "\n".join(lines)
+    return _escape_unique_delimiters("\n".join(lines))
 
 
 def format_browser_observation(
@@ -631,13 +756,12 @@ def format_browser_observation(
     report: str = "",
 ) -> list[dict[str, Any]]:
     """Keep terminal observation text UNIQUE, with an optional image after it."""
-    text = observation["text"]
+    text = _escape_unique_delimiters(observation["text"])
     if observation.get("unique"):
-        text = _escape_unique_delimiters(text)
         suffix = _escape_unique_delimiters(observation.get("suffix", ""))
         text = f"[UNIQUE]{text}[/UNIQUE]{suffix}"
     if report:
-        text = f"{report}\n{text}"
+        text = f"{_escape_unique_delimiters(report)}\n{text}"
     parts = [{"type": "text", "text": text}]
     image = observation.get("image")
     if isinstance(image, dict) and image:

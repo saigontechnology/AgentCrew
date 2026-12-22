@@ -336,7 +336,13 @@ def test_tool_schemas_expose_new_contracts_without_new_registered_tools():
     assert "wait_for" in steps["action"]["enum"]
     assert all("default" not in argument for argument in steps.values())
     assert "defaults to 5000" in steps["timeout_ms"]["description"]
-    assert steps["mode"]["enum"] == ["full", "interactive", "text"]
+    assert steps["mode"]["enum"] == [
+        "full",
+        "interactive",
+        "text",
+        "changes",
+        "accessibility",
+    ]
     prompt = browser_instruction_prompt()
     for term in (
         "wait_for",

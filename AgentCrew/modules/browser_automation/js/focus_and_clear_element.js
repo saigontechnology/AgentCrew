@@ -5,9 +5,9 @@ function focusAndClearElement(element) {
   if (kind !== "text") return domFocused(element)
     ? { success: true, canSimulateTyping: false } : domFailure("focus_lost");
   if (element.isContentEditable) {
-    const range = document.createRange();
+    const range = element.ownerDocument.createRange();
     range.selectNodeContents(element);
-    const selection = window.getSelection();
+    const selection = element.ownerDocument.defaultView.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
   } else {
@@ -18,14 +18,14 @@ function focusAndClearElement(element) {
 
 function domNumberValid(element, value) {
   if (typeof value !== "string") return false;
-  const probe = document.createElement("input");
+  const probe = element.ownerDocument.createElement("input");
   probe.type = "number";
   for (const name of ["min", "max", "step", "value"]) {
     const attribute = element.getAttribute(name);
     if (attribute !== null) probe.setAttribute(name, attribute);
   }
   probe.required = element.required;
-  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  const setter = Object.getOwnPropertyDescriptor(element.ownerDocument.defaultView.HTMLInputElement.prototype, "value").set;
   setter.call(probe, value);
   return probe.value === value && probe.validity.valid &&
     (value === "" || Number.isFinite(probe.valueAsNumber));
@@ -41,7 +41,7 @@ function setNumberValue(element, xpath, value) {
   if (!domNumberValid(element, value)) return domFailure("number");
   const changed = element.value !== value;
   if (changed) {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+    const setter = Object.getOwnPropertyDescriptor(element.ownerDocument.defaultView.HTMLInputElement.prototype, "value").set;
     setter.call(element, value);
     if (element.value !== value) return domFailure("verification");
     const events = triggerInputEvents(element, xpath, true);

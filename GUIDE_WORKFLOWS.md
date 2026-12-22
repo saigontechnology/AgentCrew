@@ -295,6 +295,8 @@ instead).
 **Why:** Browser automation starts a headless Chrome instance. It is powerful
 but resource-intensive. Use it deliberately.
 
+See [Browser automation](docs/browser-automation.md) for tools, workflows, and safety limits.
+
 ### command_execution
 
 **Enable when:** The agent runs build commands, tests, scripts, or

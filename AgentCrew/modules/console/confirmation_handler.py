@@ -40,6 +40,41 @@ class ConfirmationHandler:
         self._ui = console_ui
         self.input_handler = console_ui.input_handler
 
+    def display_browser_approval_request(self, request):
+        """Collect explicit consent without session, global, or configuration changes."""
+        action = "deny"
+        input_stopped = False
+        closing = getattr(self._ui, "_closing", None)
+        try:
+            if not request.is_pending() or (closing and closing.is_set()):
+                return
+            input_stopped = self.input_handler._stop_input_thread()
+            if not input_stopped:
+                return
+            self.console.print(
+                Panel(
+                    Text(request.details_text),
+                    title=Text(f"Allow once: {request.tool_name}"),
+                    border_style=RICH_STYLE_YELLOW,
+                )
+            )
+            response = self.input_handler.get_choice_input(
+                "Allow only this exact browser operation?",
+                ["Deny", "Allow once"],
+                is_active=request.is_pending,
+            )
+            if response == "Allow once":
+                action = "allow_once"
+        except Exception:
+            action = "deny"
+        finally:
+            request.respond("deny" if closing and closing.is_set() else action)
+            if input_stopped and not (closing and closing.is_set()):
+                try:
+                    self._ui.start_loading_animation()
+                finally:
+                    self.input_handler._start_input_thread()
+
     def display_tool_confirmation_request(self, tool_info, message_handler):
         """Display tool confirmation request and get user response."""
         tool_use = tool_info.copy()

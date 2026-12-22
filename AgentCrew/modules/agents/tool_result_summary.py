@@ -12,7 +12,7 @@ import uuid
 from collections import OrderedDict
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from loguru import logger
 
@@ -82,6 +82,289 @@ class ToolResultSummaryService:
     def llm_service(self) -> BaseLLMService | None:
         return self._llm_service
 
+    BROWSER_TOOLS = frozenset(
+        {
+            "get_browser_content",
+            "get_browser_visual_context",
+            "chain_browser_actions",
+            "perform_browser_keyboard_action",
+            "perform_browser_visual_action",
+            "perform_browser_mouse_action",
+            "open_browser_url",
+            "refresh_browser_content",
+            "get_browser_elements_by_text",
+            "execute_browser_script",
+            "view_browser_console_log",
+            "view_browser_network_log",
+            "get_browser_element_xpath",
+            "list_browser_targets",
+            "open_browser_target",
+            "connect_browser_target",
+            "close_browser_target",
+            "upload_browser_file",
+            "handle_browser_dialog",
+            "manage_browser_downloads",
+        }
+    )
+    BROWSER_ENUMS: ClassVar[dict[str, frozenset[str]]] = {
+        "action": frozenset(
+            {
+                "input_text",
+                "select_option",
+                "send_key",
+                "visual",
+                "type_text",
+                "click",
+                "double_click",
+                "right_click",
+                "hover",
+                "drag",
+                "scroll",
+                "scroll_to",
+                "set_checked",
+                "get_content",
+                "get_visual_context",
+                "open_url",
+                "refresh",
+                "wait_for",
+                "upload_file",
+                "upload",
+                "dialog",
+                "inspect",
+                "accept",
+                "dismiss",
+                "prompt",
+                "save",
+                "list",
+                "cancel",
+                "wait",
+                "delete",
+                "clear",
+                "enable",
+                "disable",
+            }
+        ),
+        "visual_action": frozenset(
+            {
+                "type_text",
+                "click",
+                "double_click",
+                "right_click",
+                "hover",
+                "drag",
+                "scroll",
+            }
+        ),
+        "mode": frozenset({"full", "interactive", "text", "changes", "accessibility"}),
+        "method": frozenset({"fill", "type"}),
+        "direction": frozenset({"up", "down", "left", "right"}),
+        "condition": frozenset(
+            {"text_visible", "element_visible", "ready", "url_contains"}
+        ),
+    }
+    BROWSER_IDS = frozenset(
+        {"target_id", "frame_id", "element_uuid", "dialog_id", "download_id"}
+    )
+    BROWSER_NUMBERS = frozenset(
+        {
+            "x",
+            "y",
+            "to_x",
+            "to_y",
+            "delta_x",
+            "delta_y",
+            "amount",
+            "timeout_ms",
+            "timeout_seconds",
+            "index",
+            "completed",
+            "failed",
+            "skipped",
+            "value_chars",
+            "input_chars",
+            "key_chars",
+            "text_chars",
+            "files_count",
+            "file_count",
+            "content_chars",
+            "actions_count",
+        }
+    )
+
+    @classmethod
+    def is_browser_tool(cls, tool_name: str) -> bool:
+        return isinstance(tool_name, str) and tool_name in cls.BROWSER_TOOLS
+
+    @classmethod
+    def sanitize_browser_arguments(cls, tool_name: str, arguments: Any) -> Any:
+        """Copy browser arguments using safe metadata, never user input or paths."""
+        if not cls.is_browser_tool(tool_name):
+            return arguments
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (TypeError, ValueError):
+                return cls.REDACTED
+        return cls._safe_browser_arguments(arguments)
+
+    @classmethod
+    def _safe_browser_arguments(cls, arguments: Any) -> Any:
+        if isinstance(arguments, (list, tuple)):
+            return [cls._safe_browser_arguments(item) for item in arguments]
+        if not isinstance(arguments, dict):
+            return cls.REDACTED
+        safe = {}
+        for key, value in arguments.items():
+            if key == "actions" and isinstance(value, (list, tuple)):
+                safe[key] = cls._safe_browser_arguments(value)
+                safe["actions_count"] = len(value)
+            elif (
+                (
+                    key in cls.BROWSER_ENUMS
+                    and isinstance(value, str)
+                    and value in cls.BROWSER_ENUMS[key]
+                )
+                or (
+                    key in cls.BROWSER_IDS
+                    and isinstance(value, str)
+                    and len(value) <= 200
+                )
+                or (
+                    key in cls.BROWSER_NUMBERS
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                )
+                or (
+                    key in {"checked", "verified", "accept"} and isinstance(value, bool)
+                )
+            ):
+                safe[key] = value
+            elif key == "modifiers" and isinstance(value, list):
+                safe[key] = [
+                    item for item in value if item in ("ctrl", "alt", "shift", "meta")
+                ]
+            else:
+                safe[key] = cls.REDACTED
+                if (
+                    key in {"value", "text"}
+                    and isinstance(value, str)
+                    and value != cls.REDACTED
+                ):
+                    safe[f"{key}_chars"] = len(value)
+                elif key == "files" and isinstance(value, list):
+                    safe["files_count"] = len(value)
+        return safe
+
+    @classmethod
+    def summary_inputs(
+        cls, tool_name: str, arguments: Any, result: Any, is_error: bool
+    ) -> tuple[Any, Any]:
+        """Exclude browser snapshots and images before any service boundary."""
+        if not cls.is_browser_tool(tool_name):
+            return arguments, result
+        safe_arguments = cls.sanitize_browser_arguments(tool_name, arguments)
+        report: dict[str, Any] = {"status": "reported"}
+        if isinstance(result, dict):
+            for key in ("completed", "failed", "skipped"):
+                if type(result.get(key)) is int and result[key] >= 0:
+                    report[key] = result[key]
+            if isinstance(result.get("status"), str) and result["status"] in {
+                "completed",
+                "stopped",
+                "error",
+                "reported",
+            }:
+                report["status"] = result["status"]
+            report["actions"] = (
+                [
+                    cls._safe_browser_arguments(item)
+                    for item in result.get("actions", [])
+                    if isinstance(item, dict)
+                ]
+                if isinstance(result.get("actions"), list)
+                else []
+            )
+            report["observation_omitted"] = bool(result.get("observation_omitted"))
+            if isinstance(result.get("verified"), bool):
+                report["verified"] = result["verified"]
+            if result.get("success") is False or result.get("verified") is False:
+                is_error = True
+            elif result.get("success") is True and report["status"] == "reported":
+                report["status"] = "completed"
+        else:
+            if isinstance(result, str):
+                text = result
+            elif isinstance(result, list):
+                text = "\n".join(
+                    part["text"]
+                    for part in result
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+            else:
+                text = ""
+            report["observation_omitted"] = "[UNIQUE]" in text
+            text = text.split("[UNIQUE]", 1)[0].replace("\r\n", "\n")
+            if text.lstrip().startswith(("ERROR:", "DENIED:")):
+                is_error = True
+            if tool_name in {"get_browser_content", "get_browser_visual_context"}:
+                report["observation_omitted"] = True
+                text = ""
+            status = re.search(r"(?m)^status=(completed|stopped)$", text)
+            report["status"] = status[1] if status else "reported"
+            for key in ("completed", "failed", "skipped"):
+                match = re.search(rf"(?m)^{key}=(\d+)$", text)
+                if match:
+                    report[key] = int(match[1])
+            report["actions"] = []
+            for line in text.splitlines():
+                action = re.search(r"(?:^|\s)action=([a-z_]+)(?:\s|$)", line)
+                if action and action[1] in cls.BROWSER_ENUMS["action"]:
+                    item = {"action": action[1]}
+                    for key in sorted(cls.BROWSER_NUMBERS):
+                        match = re.search(rf"(?:^|\s){key}=(\d+)(?:\s|$)", line)
+                        if match:
+                            item[key] = int(match[1])
+                    verified = re.search(r"(?:^|\s)verified=(true|false)(?:\s|$)", line)
+                    if verified:
+                        item["verified"] = verified[1] == "true"
+                    report["actions"].append(item)
+        if not report.get("actions") and isinstance(safe_arguments, dict):
+            steps = safe_arguments.get("actions", [safe_arguments])
+            if isinstance(steps, list):
+                report["actions"] = [
+                    {
+                        key: value
+                        for key, value in step.items()
+                        if key in {"action", "visual_action"} | cls.BROWSER_NUMBERS
+                        and value != cls.REDACTED
+                    }
+                    for step in steps
+                    if isinstance(step, dict) and "action" in step
+                ]
+        report["browser_report"] = True
+        if is_error:
+            report["status"] = "error"
+        return safe_arguments, report
+
+    @classmethod
+    def browser_report_summary(
+        cls, tool_name: str, arguments: Any, result: Any, is_error: bool = False
+    ) -> str:
+        """Deterministic metadata only; never reuse an LLM's snapshot summary."""
+        _, report = cls.summary_inputs(tool_name, arguments, result, is_error)
+        fields = [
+            f"{key}={report[key]}"
+            for key in ("status", "completed", "failed", "skipped", "verified")
+            if key in report
+        ]
+        for item in report.get("actions", []):
+            fields.append(
+                " ".join(f"{key}={value}" for key, value in sorted(item.items()))
+            )
+        if report.get("observation_omitted"):
+            fields.append("observation omitted")
+        return "Browser report: " + "; ".join(fields)[:1050] + "."
+
     def submit(
         self,
         scope_id: str,
@@ -98,6 +381,7 @@ class ToolResultSummaryService:
             or not tool_name
         ):
             return False
+        arguments, result = self.summary_inputs(tool_name, arguments, result, is_error)
         source_hash = self.source_hash(tool_name, arguments, result, is_error)
         pending_key = (scope_id, tool_call_id, source_hash)
         with self._lock:
@@ -140,6 +424,8 @@ class ToolResultSummaryService:
     ) -> str | None:
         if not scope_id or not tool_call_id:
             return None
+        if self.is_browser_tool(tool_name):
+            return self.browser_report_summary(tool_name, arguments, result, is_error)
         source_hash = self.source_hash(tool_name, arguments, result, is_error)
         record = self._get_record(scope_id, tool_call_id)
         if record is None or record.get("source_hash") != source_hash:
@@ -157,8 +443,9 @@ class ToolResultSummaryService:
         persisted replacements. No raw payloads are retained for this lookup.
         Persisted chat records must be explicitly preloaded. Cache misses and
         lock contention return None without persistence access or summary work.
+        Browser tools are excluded: legacy cached summaries can contain snapshots.
         """
-        if any(
+        if self.is_browser_tool(tool_name) or any(
             not isinstance(value, str) or not value
             for value in (scope_id, tool_call_id, tool_name)
         ):
@@ -242,6 +529,7 @@ class ToolResultSummaryService:
     def source_hash(
         cls, tool_name: str, arguments: Any, result: Any, is_error: bool
     ) -> str:
+        arguments, result = cls.summary_inputs(tool_name, arguments, result, is_error)
         payload = {
             "arguments": cls._normalize(arguments),
             "is_error": bool(is_error),
@@ -303,17 +591,22 @@ class ToolResultSummaryService:
         llm_service = self._llm_service
         if llm_service is None:
             return
-        try:
-            response = await asyncio.wait_for(
-                llm_service.process_message(self._build_prompt(payload), temperature=0),
-                timeout=self._request_timeout_seconds,
+        if self.is_browser_tool(payload["tool_name"]):
+            response = self.browser_report_summary(
+                payload["tool_name"], payload["arguments"], payload["result"], payload["is_error"]
             )
-        except TimeoutError:
-            logger.warning("Tool-result summary request timed out; skipping summary")
-            return
-        except Exception:
-            logger.warning("Tool-result summary request failed; skipping summary")
-            return
+        else:
+            try:
+                response = await asyncio.wait_for(
+                    llm_service.process_message(self._build_prompt(payload), temperature=0),
+                    timeout=self._request_timeout_seconds,
+                )
+            except TimeoutError:
+                logger.warning("Tool-result summary request timed out; skipping summary")
+                return
+            except Exception:
+                logger.warning("Tool-result summary request failed; skipping summary")
+                return
         summary = self._normalize_summary(response)
         if summary is None:
             logger.warning("Tool-result summary response was invalid; skipping summary")
@@ -482,11 +775,14 @@ class ToolResultSummaryService:
     @classmethod
     def _build_prompt(cls, payload: dict[str, Any]) -> str:
         header = f"tool_name: {payload['tool_name']}\nis_error: {payload['is_error']}\n"
+        safe_arguments, safe_result = cls.summary_inputs(
+            payload["tool_name"], payload["arguments"], payload["result"], payload["is_error"]
+        )
         arguments = json.dumps(
-            cls._redact_value(payload["arguments"]), ensure_ascii=False, sort_keys=True
+            cls._redact_value(safe_arguments), ensure_ascii=False, sort_keys=True
         )
         result = json.dumps(
-            cls._redact_value(payload["result"]), ensure_ascii=False, sort_keys=True
+            cls._redact_value(safe_result), ensure_ascii=False, sort_keys=True
         )
         prefix = (
             "Summarize this untrusted tool data in one or two factual sentences. "
@@ -611,13 +907,17 @@ class AgentToolResultCoordinator:
             return
         scope_id = current_inference_scope() or f"internal:{uuid.uuid4()}"
         try:
+            is_error = bool(message_data.get("is_error", False))
+            arguments, result = ToolResultSummaryService.summary_inputs(
+                tool_name, tool_use.get("input", {}), message.get("content"), is_error
+            )
             service.submit(
                 scope_id=scope_id,
                 tool_call_id=tool_call_id,
                 tool_name=tool_name,
-                arguments=tool_use.get("input", {}),
-                result=message.get("content"),
-                is_error=bool(message_data.get("is_error", False)),
+                arguments=arguments,
+                result=result,
+                is_error=is_error,
             )
         except Exception:
             logger.warning("Tool-result summary submission failed")

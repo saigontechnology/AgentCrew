@@ -25,6 +25,14 @@ if TYPE_CHECKING:
     from AgentCrew.modules.llm.reasoning_selection import ReasoningSelection
 
 
+def _has_message_hooks(registry, point: str, phase: str) -> bool:
+    """Identify hook boundaries that can introduce externally owned messages."""
+    get_hooks = getattr(registry, "get_hooks", None)
+    if not callable(get_hooks):
+        return True
+    return any(hook.phase == phase for hook in get_hooks(point))
+
+
 def normalize_voice_enabled(value) -> Literal["enabled", "disabled"]:
     if value in (True, "enabled", "full", "partial"):
         return "enabled"
@@ -459,92 +467,100 @@ class LocalAgent(BaseAgent):
             self.llm.set_think(think_setting)
 
     async def execute_tool_call(self, tool_use: dict) -> Any:
-        from AgentCrew.modules.events.hook_payloads import (
-            ToolExecuteContext,
-            ToolExecuteResult,
-        )
-        from AgentCrew.modules.events.hooks import (
-            CancelOperation,
-            HookPoints,
-            HookRegistry,
-        )
+        from AgentCrew.modules.browser_automation.approval import bind_tool_call
 
-        hooks = HookRegistry.get_instance()
-        tool_name = tool_use["name"]
-        tool_input = tool_use.get("input", {})
+        with bind_tool_call(self, tool_use) as execution:
+            from AgentCrew.modules.events.hook_payloads import (
+                ToolExecuteContext,
+                ToolExecuteResult,
+            )
+            from AgentCrew.modules.events.hooks import (
+                CancelOperation,
+                HookPoints,
+                HookRegistry,
+            )
 
-        # Run before hooks — can cancel or modify the tool call
-        before_payload: ToolExecuteContext = {
-            "agent_name": self.name,
-            "tool_id": tool_use.get("id", ""),
-            "tool_use": copy.deepcopy(tool_use),
-            "requested_tool_name": tool_name,
-            "requested_tool_input": copy.deepcopy(tool_input),
-            "tool_name": tool_name,
-            "tool_input": copy.deepcopy(tool_input),
-        }
-        try:
-            context_result = await hooks.run_before(
+            hooks = HookRegistry.get_instance()
+            tool_name = tool_use["name"]
+            tool_input = tool_use.get("input", {})
+
+            # Run before hooks — can cancel or modify the tool call
+            before_payload: ToolExecuteContext = {
+                "agent_name": self.name,
+                "tool_id": tool_use.get("id", ""),
+                "tool_use": copy.deepcopy(tool_use),
+                "requested_tool_name": tool_name,
+                "requested_tool_input": copy.deepcopy(tool_input),
+                "tool_name": tool_name,
+                "tool_input": copy.deepcopy(tool_input),
+            }
+            try:
+                context_result = await hooks.run_before(
+                    HookPoints.TOOL_EXECUTE,
+                    **before_payload,
+                )
+            except asyncio.CancelledError:
+                self._memory_coordinator.observe_action_outcome(
+                    before_payload, "canceled"
+                )
+                raise
+
+            if context_result is None:
+                self._memory_coordinator.observe_action_outcome(
+                    before_payload, "rejected"
+                )
+                raise CancelOperation(
+                    f"Tool {tool_name} was cancelled by a tool.execute hook"
+                )
+
+            context = cast(ToolExecuteContext, context_result)
+            resolved_name = context.get("tool_name", tool_name)
+            resolved_input = context.get("tool_input", tool_input)
+
+            try:
+                with execution.dispatch(resolved_name, resolved_input):
+                    result = (
+                        await self.llm.execute_tool(resolved_name, resolved_input)
+                        if self.llm
+                        else None
+                    )
+            except (Exception, asyncio.CancelledError) as error:
+                failure_context = {**before_payload, "tool_name": resolved_name}
+                self._memory_coordinator.observe_action_outcome(
+                    failure_context,
+                    "canceled"
+                    if isinstance(error, asyncio.CancelledError)
+                    else "rejected"
+                    if isinstance(error, CancelOperation)
+                    else "failed",
+                )
+                raise
+
+            # Run after hooks — can modify the result
+            after_context: ToolExecuteContext = {
+                "agent_name": self.name,
+                "tool_id": tool_use.get("id", ""),
+                "tool_use": copy.deepcopy(tool_use),
+                "requested_tool_name": tool_name,
+                "requested_tool_input": copy.deepcopy(tool_input),
+                "tool_name": resolved_name,
+                "tool_input": copy.deepcopy(resolved_input),
+                "resolved_tool_name": resolved_name,
+                "resolved_tool_input": resolved_input,
+            }
+            result_envelope: ToolExecuteResult = {
+                "tool_result": result,
+                "is_error": False,
+            }
+            modified = await hooks.run_after(
                 HookPoints.TOOL_EXECUTE,
-                **before_payload,
-            )
-        except asyncio.CancelledError:
-            self._memory_coordinator.observe_action_outcome(before_payload, "canceled")
-            raise
-
-        if context_result is None:
-            self._memory_coordinator.observe_action_outcome(before_payload, "rejected")
-            raise CancelOperation(
-                f"Tool {tool_name} was cancelled by a tool.execute hook"
+                result=result_envelope,
+                **after_context,
             )
 
-        context = cast(ToolExecuteContext, context_result)
-        resolved_name = context.get("tool_name", tool_name)
-        resolved_input = context.get("tool_input", tool_input)
-
-        try:
-            result = (
-                await self.llm.execute_tool(resolved_name, resolved_input)
-                if self.llm
-                else None
-            )
-        except (Exception, asyncio.CancelledError) as error:
-            failure_context = {**before_payload, "tool_name": resolved_name}
-            self._memory_coordinator.observe_action_outcome(
-                failure_context,
-                "canceled"
-                if isinstance(error, asyncio.CancelledError)
-                else "rejected"
-                if isinstance(error, CancelOperation)
-                else "failed",
-            )
-            raise
-
-        # Run after hooks — can modify the result
-        after_context: ToolExecuteContext = {
-            "agent_name": self.name,
-            "tool_id": tool_use.get("id", ""),
-            "tool_use": copy.deepcopy(tool_use),
-            "requested_tool_name": tool_name,
-            "requested_tool_input": copy.deepcopy(tool_input),
-            "tool_name": resolved_name,
-            "tool_input": copy.deepcopy(resolved_input),
-            "resolved_tool_name": resolved_name,
-            "resolved_tool_input": resolved_input,
-        }
-        result_envelope: ToolExecuteResult = {
-            "tool_result": result,
-            "is_error": False,
-        }
-        modified = await hooks.run_after(
-            HookPoints.TOOL_EXECUTE,
-            result=result_envelope,
-            **after_context,
-        )
-
-        if isinstance(modified, dict):
-            return modified.get("tool_result", result)
-        return modified
+            if isinstance(modified, dict):
+                return modified.get("tool_result", result)
+            return modified
 
     def calculate_usage_cost(
         self, input_tokens, output_tokens, cached_tokens=0
@@ -755,6 +771,7 @@ class LocalAgent(BaseAgent):
         if not self.llm:
             return None
 
+        messages = copy.deepcopy(messages)
         self._refresh_agent_skills()
 
         if self._defer_tool_registration:
@@ -776,6 +793,9 @@ class LocalAgent(BaseAgent):
             "system_prompt": self.llm.get_system_prompt() if self.llm else "",
             "messages": messages,
         }
+        _has_before_hooks = _has_message_hooks(
+            _hooks, HookPoints.CONTEXT_BUILD, "before"
+        )
         _before_ctx = await _hooks.run_before(
             HookPoints.CONTEXT_BUILD,
             **_before_payload,
@@ -785,6 +805,8 @@ class LocalAgent(BaseAgent):
             return None
         if "messages" in _before_ctx:
             messages = _before_ctx["messages"]
+        if _has_before_hooks:
+            messages = copy.deepcopy(messages)
         _before_sp = _before_ctx.get("system_prompt", "")
         _current_sp = self.llm.get_system_prompt() if self.llm else ""
         if _before_sp != _current_sp:
@@ -801,6 +823,7 @@ class LocalAgent(BaseAgent):
             "messages": enhancing_messages,
             "system_prompt": _before_sp,
         }
+        _has_after_hooks = _has_message_hooks(_hooks, HookPoints.CONTEXT_BUILD, "after")
         _modified = await _hooks.run_after(
             HookPoints.CONTEXT_BUILD,
             result=_after_envelope,
@@ -809,7 +832,10 @@ class LocalAgent(BaseAgent):
             enhancing_messages = _modified.get("messages", enhancing_messages)
         # ─────────────────────────────────────────────────────────────
 
-        final_messages = copy.deepcopy(enhancing_messages)
+        final_messages = enhancing_messages
+        if _has_after_hooks:
+            final_messages = copy.deepcopy(final_messages)
+            self._context_manager.compact_browser_observations(final_messages)
         from AgentCrew.modules.skills.tool import compact_skill_results
 
         compact_skill_results(final_messages)
@@ -915,6 +941,9 @@ class LocalAgent(BaseAgent):
             "messages": final_messages,
             "provider": _agent_process_provider,
         }
+        _has_process_hooks = _has_message_hooks(
+            _hooks, HookPoints.AGENT_PROCESS, "before"
+        )
         _process_before_ctx = await _hooks.run_before(
             HookPoints.AGENT_PROCESS,
             **_process_before_payload,
@@ -928,6 +957,9 @@ class LocalAgent(BaseAgent):
         )
         if "messages" in _process_before_ctx:
             final_messages = _process_before_ctx["messages"]
+        if _has_process_hooks:
+            final_messages = copy.deepcopy(final_messages)
+            self._context_manager.compact_browser_observations(final_messages)
 
         _original_model = self.llm.model if self.llm else None
         if _modified_model_id != _original_model:

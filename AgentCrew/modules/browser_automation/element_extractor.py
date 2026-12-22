@@ -293,7 +293,10 @@ def extract_visible_text(interface) -> str:
 
 
 def extract_clickable_elements(
-    chrome_interface, resolve_uuid: Callable[[str], str]
+    chrome_interface,
+    resolve_uuid: Callable[[str], str],
+    *,
+    rows: list[dict[str, Any]] | None = None,
 ) -> tuple[str, set[str]]:
     """
     Extract all clickable elements from the current webpage in a concise format.
@@ -307,7 +310,9 @@ def extract_clickable_elements(
     """
     try:
         js_code = js_loader.get_extract_clickable_elements_js()
-        elements_data = _evaluate_elements(chrome_interface, js_code)
+        elements_data = (
+            rows if rows is not None else _evaluate_elements(chrome_interface, js_code)
+        )
 
         if not elements_data:
             return (
@@ -350,7 +355,11 @@ def extract_clickable_elements(
 
 
 def extract_elements_by_text(
-    chrome_interface, resolve_uuid: Callable[[str], str], text: str
+    chrome_interface,
+    resolve_uuid: Callable[[str], str],
+    text: str,
+    *,
+    rows: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int]:
     """Extract elements containing specified text using XPath."""
     try:
@@ -360,7 +369,11 @@ def extract_elements_by_text(
         )
         elements_data = [
             element
-            for element in _evaluate_elements(chrome_interface, js_code)
+            for element in (
+                rows
+                if rows is not None
+                else _evaluate_elements(chrome_interface, js_code)
+            )
             if not _is_password_element(element)
         ]
 
@@ -411,7 +424,10 @@ def extract_elements_by_text(
 
 
 def extract_input_elements(
-    chrome_interface, resolve_uuid: Callable[[str], str]
+    chrome_interface,
+    resolve_uuid: Callable[[str], str],
+    *,
+    rows: list[dict[str, Any]] | None = None,
 ) -> tuple[str, set[str]]:
     """
     Extract all input elements from the current webpage in a concise format.
@@ -425,7 +441,9 @@ def extract_input_elements(
     """
     try:
         js_code = js_loader.get_extract_input_elements_js()
-        elements_data = _evaluate_elements(chrome_interface, js_code)
+        elements_data = (
+            rows if rows is not None else _evaluate_elements(chrome_interface, js_code)
+        )
 
         if not elements_data:
             return (
@@ -498,7 +516,10 @@ def extract_input_elements(
 
 
 def extract_scrollable_elements(
-    chrome_interface, resolve_uuid: Callable[[str], str]
+    chrome_interface,
+    resolve_uuid: Callable[[str], str],
+    *,
+    rows: list[dict[str, Any]] | None = None,
 ) -> tuple[str, set[str]]:
     """
     Extract all scrollable elements from the current webpage.
@@ -516,7 +537,11 @@ def extract_scrollable_elements(
         )
         elements_data = [
             element
-            for element in _evaluate_elements(chrome_interface, js_code)
+            for element in (
+                rows
+                if rows is not None
+                else _evaluate_elements(chrome_interface, js_code)
+            )
             if not _is_password_element(element)
         ]
 
@@ -560,3 +585,29 @@ def extract_scrollable_elements(
             "\n\n## Scrollable Elements\n\nError extracting scrollable elements.\n",
             set(),
         )
+
+
+def legacy_semantic_rows(rows: list[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
+    """Adapt value-free discovery rows to the established full-mode tables."""
+    result = []
+    for row in rows:
+        if kind not in row.get("kinds", []):
+            continue
+        label = (
+            row.get("name")
+            or row.get("label")
+            or row.get("placeholder")
+            or row.get("text", "")
+        )
+        context = row.get("context", "")
+        description = f"{label} — {context}" if context else label
+        result.append(
+            {
+                **row,
+                "xpath": row["mapping_path"],
+                "text": description,
+                "description": description,
+                "scrollDirections": "vertical/horizontal",
+            }
+        )
+    return result

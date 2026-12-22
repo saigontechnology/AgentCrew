@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import weakref
 from contextvars import ContextVar
 from typing import Any
 
@@ -18,6 +20,15 @@ from AgentCrew.modules.tools.parallel_executor import (
     is_sequential_tool,
 )
 
+CONSENT_TOOLS = frozenset({"upload_browser_file", "handle_browser_dialog"})
+
+
+def _requires_browser_consent(tool_use: dict) -> bool:
+    return tool_use["name"] in CONSENT_TOOLS or (
+        tool_use["name"] == "manage_browser_downloads"
+        and tool_use.get("input", {}).get("action") == "cancel"
+    )
+
 
 class ToolManager:
     """Manages tool execution and confirmation."""
@@ -25,6 +36,10 @@ class ToolManager:
     def __init__(self, message_handler):
         self.message_handler = message_handler
         self.bus = EventBus.get_instance()
+        self._browser_approver = None
+        self._executing_tool: ContextVar[bool] = ContextVar(
+            "interactive_tool_execution", default=False
+        )
         self._auto_approved_tools = self._load_persistent_auto_approved_tools()
 
         self._pending_confirmations = {}  # Store futures for confirmation requests
@@ -51,15 +66,84 @@ class ToolManager:
         """Load persistent auto-approved tools from config."""
         return set(GlobalConfig().get_auto_approval_tools())
 
+    def set_browser_approver(self, callback) -> None:
+        """Attach a live interactive UI method, never a model-controlled option."""
+        self._browser_approver = weakref.WeakMethod(callback) if callback else None
+
+    async def _request_browser_approval(self, tool_name: str, details: dict) -> bool:
+        from AgentCrew.modules.browser_automation.approval import BrowserApprovalRequest
+
+        approver = self._browser_approver() if self._browser_approver else None
+        if approver is None:
+            return False
+        loop = asyncio.get_running_loop()
+        decision = loop.create_future()
+
+        def resolve(action: str) -> None:
+            def finish() -> None:
+                if not decision.done():
+                    decision.set_result(type(action) is str and action == "allow_once")
+
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(finish)
+
+        request = BrowserApprovalRequest(
+            tool_name=tool_name,
+            details_text=json.dumps(details, indent=2, ensure_ascii=True),
+            respond=resolve,
+            is_pending=lambda: not decision.done(),
+        )
+        try:
+            await asyncio.to_thread(approver, request)
+            return await decision
+        except Exception:
+            return False
+        finally:
+            decision.cancel()
+
     async def _execute_approved_tool(
         self,
         tool_use: dict[str, Any],
     ) -> ToolResult:
         requested_name = tool_use["name"]
         requested_input = copy.deepcopy(tool_use["input"])
+        nested = self._executing_tool.get()
+        execution_token = self._executing_tool.set(True)
 
         try:
-            tool_result = await self.message_handler.agent.execute_tool_call(tool_use)
+            agent = self.message_handler.agent
+            if _requires_browser_consent(tool_use) and not nested:
+                from AgentCrew.modules.browser_automation.approval import (
+                    bind_interactive,
+                )
+
+                conversation = self.message_handler.current_conversation_id
+                session = getattr(self.message_handler, "_active_stream_session", None)
+                approver = self._browser_approver
+
+                def is_current() -> bool:
+                    return (
+                        self.message_handler.agent is agent
+                        and self._browser_approver is approver
+                        and approver is not None
+                        and approver() is not None
+                        and self.message_handler.current_conversation_id == conversation
+                        and getattr(
+                            self.message_handler, "_active_stream_session", None
+                        )
+                        is session
+                        and not (session and session.cancel_requested)
+                    )
+
+                with bind_interactive(
+                    agent,
+                    tool_use,
+                    self._request_browser_approval,
+                    is_current,
+                ):
+                    tool_result = await agent.execute_tool_call(tool_use)
+            else:
+                tool_result = await agent.execute_tool_call(tool_use)
             return ToolResult(
                 tool_use=tool_use,
                 result=tool_result,
@@ -88,6 +172,8 @@ class ToolManager:
                 resolved_name=requested_name,
                 resolved_input=requested_input,
             )
+        finally:
+            self._executing_tool.reset(execution_token)
 
     def _record_tool_result(self, result: ToolResult) -> None:
         tool_use = result.tool_use
@@ -228,7 +314,8 @@ class ToolManager:
             return
 
         if (
-            not self.get_effective_yolo_mode()
+            not _requires_browser_consent(tool_use)
+            and not self.get_effective_yolo_mode()
             and tool_name not in self._auto_approved_tools
         ):
             # Request confirmation from the user
@@ -423,7 +510,9 @@ class ToolManager:
                     )
                 )
                 continue
-            if is_sequential_tool(tool_use["name"]):
+            if _requires_browser_consent(tool_use) or is_sequential_tool(
+                tool_use["name"]
+            ):
                 if parallel_buffer:
                     await self._execute_parallel_batch(parallel_buffer)
                     parallel_buffer = []
@@ -468,7 +557,11 @@ class ToolManager:
         tool_name = tool_use["name"]
         tool_id = tool_use["id"]
 
-        if self.get_effective_yolo_mode() or tool_name in self._auto_approved_tools:
+        if (
+            _requires_browser_consent(tool_use)
+            or self.get_effective_yolo_mode()
+            or tool_name in self._auto_approved_tools
+        ):
             return "approved"
 
         confirmation = await self._wait_for_tool_confirmation(tool_use)

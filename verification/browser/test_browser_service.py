@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from AgentCrew.modules.browser_automation import service as browser
+from AgentCrew.modules.browser_automation.element_identity import ElementReference
 from AgentCrew.modules.browser_automation.targets import BrowserPageSession
 from AgentCrew.modules.browser_automation.visual import VisualFrame
 
@@ -60,6 +61,14 @@ def service(monkeypatch):
             uuid_to_xpath_mapping={f"{target_id}-uuid": f"//{target_id}"},
             xpath_to_uuid_mapping={f"//{target_id}": f"{target_id}-uuid"},
             last_page_content=f"{target_id} content",
+        )
+        session.document_contexts.document_id = index
+        session.document_contexts.execution_context_id = index
+        session.element_references.remember(
+            f"{target_id}-uuid", ElementReference(f"{target_id}-node", index, index, f"//{target_id}")
+        )
+        interface.Runtime.evaluate.return_value = (
+            {"result": {"result": {"value": {"success": True, "rows": [], "frames": [], "document_generation": f"doc-{index}"}}}}, []
         )
         instance._registry.add(session)
         instance._visual_frames[target_id] = VisualFrame(
@@ -193,7 +202,7 @@ def test_dom_operations_route_to_requested_page(
     first = service._registry.get("first")
     result = getattr(service, method)(*args, target_id="first")
     assert result["success"] is True
-    xpath = None if method == "scroll" else "//first"
+    xpath = None if method == "scroll" else first.element_references.by_uuid["first-uuid"]
     getattr(actions, helper).assert_called_once_with(
         first.chrome_interface, xpath, **kwargs
     )
@@ -207,14 +216,14 @@ def test_input_type_method_and_scoped_scroll(service, actions):
     assert service.input_data("first-uuid", "private value", "first", "type")["success"]
     actions.input_text.assert_called_once_with(
         service._registry.get("first").chrome_interface,
-        "//first",
+        service._registry.get("first").element_references.by_uuid["first-uuid"],
         value="private value",
         method="type",
     )
     assert service.scroll("up", 123, "first-uuid", "first")["success"]
     actions.scroll.assert_called_once_with(
         service._registry.get("first").chrome_interface,
-        "//first",
+        service._registry.get("first").element_references.by_uuid["first-uuid"],
         direction="up",
         amount=123,
     )
@@ -243,7 +252,7 @@ def test_wait_contract_and_frame_preservation(service, actions, condition):
         service._registry.get("first").chrome_interface,
         condition,
         text,
-        "//first" if element_uuid else None,
+        service._registry.get("first").element_references.by_uuid[element_uuid] if element_uuid else None,
         1234,
     )
     assert set(service._visual_frames) == {"first", "second"}
@@ -502,6 +511,10 @@ def test_full_content_accepts_controls_without_markdown(
             ),
         )
     monkeypatch.setattr(service, "_painted_surfaces", Mock(return_value=[]))
+    service._registry.get("first").chrome_interface.Runtime.evaluate.return_value = (
+        {"result": {"result": {"value": {"success": True, "frames": [], "document_generation": "doc-1",
+            "rows": [{"reference": "control-node", "xpath": "//control", "kinds": [control]}]}}}}, []
+    )
     result = service.get_page_content("first")
     assert result["success"]
     assert result["content"] == "Control"
@@ -663,7 +676,7 @@ def test_annotated_screenshot_always_cleans_attempted_overlay(
     result = service.capture_screenshot(format="jpeg", quality=70, target_id="first")
     assert result["success"] is (failure in {None, "draw-result"})
     remove.assert_called_once_with(interface)
-    draw.assert_called_once_with(interface, {"first-uuid": "//first"})
+    draw.assert_called_once_with(interface, {"first-uuid": "agentcrew-ref:first-node"}, context_id=1)
     interface.DOM.getDocument.assert_called_once_with(depth=0)
     if failure != "draw":
         interface.Page.captureScreenshot.assert_called_once_with(

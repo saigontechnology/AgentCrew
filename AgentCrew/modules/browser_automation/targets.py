@@ -6,6 +6,9 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any
 
+from .document_contexts import DocumentContexts
+from .element_identity import ElementReferences
+
 MAX_CREATED_PAGES = 8
 MAX_OWNERSHIP_DEPTH = 4
 
@@ -30,6 +33,10 @@ class BrowserPageSession:
     adopted: bool = False
     discovered_descendant: bool = False
     document_id: int | None = None
+    element_references: ElementReferences = field(default_factory=ElementReferences)
+    document_contexts: DocumentContexts = field(default_factory=DocumentContexts)
+    isolated_downloads: bool = False
+    staged_uploads: list[dict[str, Any]] = field(default_factory=list, repr=False)
 
     @property
     def owned(self) -> bool:

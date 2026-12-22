@@ -59,9 +59,24 @@ class FakeBrowser:
             timeout_seconds=timeout_seconds,
         ) | {"ready": "complete"}
 
-    def resolve_action_target(self, kind, text, target_id=None):
+    def resolve_action_target(
+        self, kind, text=None, target_id=None, *, selector=None, document_frame_id=None
+    ):
+        kwargs = (
+            {"target_id": target_id}
+            if target_id is not None or selector is None
+            else {}
+        )
+        if selector is not None:
+            kwargs["selector"] = selector
+        if document_frame_id is not None:
+            kwargs["document_frame_id"] = document_frame_id
         self.calls.append(
-            ("resolve_action_target", (kind, text), {"target_id": target_id})
+            (
+                "resolve_action_target",
+                (kind, text) if selector is None else (kind,),
+                kwargs,
+            )
         )
         return dict(self.resolve_result)
 
@@ -115,8 +130,14 @@ class FakeBrowser:
     def perform_visual_action(self, **kwargs):
         return self._record("perform_visual_action", **kwargs)
 
-    def get_page_content(self, target_id=None, mode="full"):
+    def get_page_content(
+        self, target_id=None, mode="full", *, since=None, document_frame_id=None
+    ):
         kwargs = {"mode": mode} if mode != "full" else {}
+        if since is not None:
+            kwargs["since"] = since
+        if document_frame_id is not None:
+            kwargs["document_frame_id"] = document_frame_id
         return self._record("get_page_content", target_id=target_id, **kwargs)
 
     def capture_screenshot(self, **kwargs):
@@ -376,20 +397,24 @@ def test_resolve_prefers_exact_match_and_does_not_click(monkeypatch):
     service._sync_document_identity = Mock()
     service._chrome_interface = Mock()
     service.click_element = Mock(side_effect=AssertionError("clicked"))
-    monkeypatch.setattr(
-        "AgentCrew.modules.browser_automation.service._evaluate_elements",
-        lambda _interface, _js: [
-            {"xpath": "//exact", "text": "Sign in"},
-            {"xpath": "//partial", "text": "Sign in later"},
-        ],
+    service._semantic_rows = Mock(
+        return_value={
+            "success": True,
+            "rows": [
+                {"uuid": "exact", "text": "Sign in", "kinds": ["clickable"]},
+                {"uuid": "partial", "text": "Sign in later", "kinds": ["clickable"]},
+            ],
+        }
     )
+    service._checked_reference = Mock(return_value=object())
 
     result = service.resolve_action_target("clickable", "  sign   in ")
 
     assert result["success"] is True
     assert result["kind"] == "clickable"
     assert result["text"] == "Sign in"
-    assert service.uuid_to_xpath_mapping[result["uuid"]] == "//exact"
+    assert result["uuid"] == "exact"
+    service._checked_reference.assert_called_once_with("exact")
     service.click_element.assert_not_called()
 
 
@@ -399,29 +424,35 @@ def test_resolve_accepts_truncated_prefix_and_rejects_duplicates(monkeypatch):
     service._sync_document_identity = Mock()
     service._chrome_interface = Mock()
     truncated = "A" * 50 + "..."
-    monkeypatch.setattr(
-        "AgentCrew.modules.browser_automation.service._evaluate_elements",
-        lambda _interface, _js: [{"xpath": "//long", "text": truncated}],
+    service._semantic_rows = Mock(
+        return_value={
+            "success": True,
+            "rows": [{"uuid": "long", "text": truncated, "kinds": ["clickable"]}],
+        }
     )
+    service._checked_reference = Mock(return_value=object())
 
     matched = service.resolve_action_target("clickable", "A" * 60)
 
     assert matched["success"] is True
-    assert service.xpath_to_uuid_mapping["//long"] == matched["uuid"]
+    assert matched["uuid"] == "long"
+    service._checked_reference.assert_called_once_with("long")
 
-    monkeypatch.setattr(
-        "AgentCrew.modules.browser_automation.service._evaluate_elements",
-        lambda _interface, _js: [
-            {"xpath": "//a", "text": "Save draft"},
-            {"xpath": "//b", "text": "Save now"},
+    service._semantic_rows.return_value = {
+        "success": True,
+        "rows": [
+            {"uuid": "a", "text": "Save draft", "kinds": ["clickable"]},
+            {"uuid": "b", "text": "Save now", "kinds": ["clickable"]},
         ],
-    )
+    }
     ambiguous = service.resolve_action_target("clickable", "Save")
 
     assert ambiguous["success"] is False
-    assert ambiguous["candidates"] == ["Save draft", "Save now"]
-    assert "//a" not in service.xpath_to_uuid_mapping
-    assert "//b" not in service.xpath_to_uuid_mapping
+    assert [row["text"] for row in ambiguous["candidates"]] == [
+        "Save draft",
+        "Save now",
+    ]
+    service._checked_reference.assert_called_once_with("long")
 
 
 def test_resolve_input_matches_name_and_ready_wait_polls_without_script(monkeypatch):
@@ -430,20 +461,20 @@ def test_resolve_input_matches_name_and_ready_wait_polls_without_script(monkeypa
     service._sync_document_identity = Mock()
     service._chrome_interface = Mock()
     service.execute_script = Mock(side_effect=AssertionError("execute_script"))
-    monkeypatch.setattr(
-        "AgentCrew.modules.browser_automation.service._evaluate_elements",
-        lambda _interface, js: (
-            [{"xpath": "//input", "description": "Email", "name": "email"}]
-            if "inputElements" in js or "Field name" in js
-            else []
-        ),
+    service._semantic_rows = Mock(
+        return_value={
+            "success": True,
+            "rows": [{"uuid": "email-input", "name": "email", "kinds": ["input"]}],
+        }
     )
+    service._checked_reference = Mock(return_value=object())
 
     resolved = service.resolve_action_target("input", "email")
 
     assert resolved["success"] is True
     assert resolved["kind"] == "input"
-    assert service.uuid_to_xpath_mapping[resolved["uuid"]] == "//input"
+    assert resolved["uuid"] == "email-input"
+    service._checked_reference.assert_called_once_with("email-input")
     service.execute_script.assert_not_called()
 
     states = iter(["loading", "complete"])

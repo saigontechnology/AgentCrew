@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from AgentCrew.modules.browser_automation import service as browser
+from AgentCrew.modules.browser_automation.element_identity import ElementReference
 from AgentCrew.modules.browser_automation.js_loader import JavaScriptExecutor
 from AgentCrew.modules.browser_automation.service import BrowserAutomationService
 from AgentCrew.modules.browser_automation.visual import (
@@ -227,16 +228,27 @@ def test_visual_context_does_not_draw_dom_boxes(monkeypatch):
     JavaScriptExecutor.draw_element_boxes.assert_not_called()
 
 
-def test_click_element_still_uses_uuid_xpath():
+def test_click_element_uses_verified_uuid_reference(monkeypatch):
+    from AgentCrew.modules.browser_automation import dom_actions
+
     service = _service()
+    reference = ElementReference("captured-button", 1, 1, "//button")
     service.uuid_to_xpath_mapping = {"abc": "//button"}
-    resolved = Mock(return_value={"success": True, "uuid": "abc"})
-    service._click_element_resolved = resolved
+    service._element_references.remember("abc", reference)
+    service._document_contexts.document_id = 1
+    service._document_contexts.execution_context_id = 1
+    service.chrome_interface.Runtime.evaluate.return_value = (
+        {"result": {"result": {"value": {"success": True}}}}, []
+    )
+    dispatch = Mock(return_value={"success": True})
+    monkeypatch.setattr(dom_actions, "click", dispatch)
+    service._dispatch_visual_point = Mock()
 
     result = service.click_element("abc")
 
     assert result["success"] is True
-    resolved.assert_called_once_with("abc", "//button")
+    dispatch.assert_called_once_with(service.chrome_interface, reference)
+    service._dispatch_visual_point.assert_not_called()
 
 
 def test_painted_hint_mentions_visual_tool(monkeypatch):

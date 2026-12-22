@@ -33,9 +33,84 @@ def _target_suffix(browser_service: Any, explicit: str | None) -> str:
 def _content_mode_argument() -> dict[str, Any]:
     return {
         "type": "string",
-        "enum": ["full", "interactive", "text"],
+        "enum": ["full", "interactive", "text", "changes", "accessibility"],
         "default": "full",
-        "description": "Defaults to full: page and element tables plus screenshot; interactive: control tables only; text: rendered text only. Lightweight modes skip screenshots.",
+        "description": "Defaults to full (page, controls, screenshot). Prefer interactive for controls, text for reading, changes for a delta, or opt-in top-level accessibility. Non-full modes skip screenshots.",
+    }
+
+
+def _selector_argument() -> dict[str, Any]:
+    fields = {
+        name: {"type": "string"}
+        for name in ("role", "name", "label", "placeholder", "text")
+    }
+    fields["exact"] = {"type": "boolean"}
+    fields["within"] = {
+        "type": "object",
+        "properties": {
+            **{
+                name: {"type": "string"}
+                for name in ("role", "name", "text", "element_uuid")
+            },
+            "exact": {"type": "boolean"},
+        },
+        "additionalProperties": False,
+        "description": "Narrow to one container using role/name/text or its current element_uuid.",
+    }
+    return {
+        "type": "object",
+        "properties": fields,
+        "additionalProperties": False,
+        "description": "Semantic target, exclusive with element_uuid and legacy chain text. Prefer role/name or label plus within context to identify exactly one control.",
+    }
+
+
+def _document_frame_argument() -> dict[str, Any]:
+    return {
+        "type": "string",
+        "description": "Same-origin document frame ID from an interactive snapshot; only selector actions and interactive/changes observations. Not visual frame_id.",
+    }
+
+
+def _since_argument() -> dict[str, Any]:
+    return {
+        "type": "string",
+        "description": "changes only: opaque snapshot ID. Omit for the latest compatible baseline; unavailable baselines return a fresh interactive snapshot.",
+    }
+
+
+def _expect_argument() -> dict[str, Any]:
+    return {
+        "type": "object",
+        "description": "DOM/key actions only: verify after dispatch, at most once, on the same target. Timeout never retries the action; inspect before retrying. Shares the 8000 ms wait budget.",
+        "properties": {
+            "condition": {
+                "type": "string",
+                "enum": [
+                    "text_visible",
+                    "text_hidden",
+                    "url_contains",
+                    "element_visible",
+                    "element_enabled",
+                ],
+            },
+            "text": {
+                "type": "string",
+                "description": "Required for text/URL conditions; exclusive with element_uuid.",
+            },
+            "element_uuid": {
+                "type": "string",
+                "description": "Required for element conditions; must not predate navigation.",
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8000,
+                "description": "Defaults to 5000 ms.",
+            },
+        },
+        "required": ["condition"],
+        "additionalProperties": False,
     }
 
 
@@ -56,9 +131,13 @@ def _run_standalone_action(
 
     record, observation = run_browser_action(browser_service, step, allowed_actions)
     if not record["ok"]:
+        failure = (
+            "Browser verification failed"
+            if record.get("verification") == "failed"
+            else "Browser action failed"
+        )
         raise RuntimeError(
-            f"Browser action failed: {record['error']}\n"
-            f"action={step['action']} {record['detail']}"
+            f"{failure}: {record['error']}\naction={step['action']} {record['detail']}"
         ) from None
     if observation is not None:
         return format_browser_observation(observation)
@@ -105,15 +184,23 @@ def browser_instruction_prompt() -> str:
     6. For scraping, wait until the target content is rendered, verify the page state, then extract only the needed data in a structured form.
   </Operating_Procedure>
   <Chain_Rules>
-    - Text selectors must identify one visible control. Do not guess among duplicates.
-    - Put `get_content` or `get_visual_context` only last, and only when the next decision needs it. Content mode defaults to full; interactive returns control tables, text returns rendered text, and both lightweight modes skip screenshots.
-    - Prefer bounded `wait_for` conditions over sleeps: text_visible, text_hidden, url_contains use text; element_visible and element_enabled use element_uuid. Fixed waits plus wait_for timeouts share an 8000 ms budget; wait_for defaults to 5000 ms.
-    - Use scroll for directional page or element scrolling, set_checked for an explicit boolean state, select_option for a native option value, and input_text method=fill (default) or type. Standalone actions use UUIDs; chains may resolve one visible label for input, select, and checked controls.
+    - Use element_uuid or semantic selector, never both. Legacy text selectors are chain-only and exclusive with both. Match exactly one control; prefer role/name or label with within form/dialog context instead of guessing among duplicates.
+    - Put `get_content` or `get_visual_context` only last. Choose the cheapest sufficient mode: changes for a delta (optional since snapshot ID), interactive for controls, text for reading. Full remains the default and adds a screenshot; accessibility is opt-in, top-level only. Non-full modes skip screenshots.
+    - Use a supported document_frame_id from an interactive snapshot for verified same-origin selector actions or interactive/changes observations. Open shadow roots are traversed automatically; closed shadow roots are unsupported. Cross-origin/opaque frames are inventory-only, never DOM automation targets. Hidden frames or unsupported transformed geometry may be refused. Never confuse document_frame_id with visual frame_id.
+    - Prefer bounded wait_for conditions or expect over arbitrary waits: text_visible, text_hidden, url_contains use text; element_visible and element_enabled use element_uuid. Fixed waits, wait_for, and expect timeouts share an 8000 ms budget; conditions default to 5000 ms.
+    - Optional expect on DOM/key actions verifies on that action's target after dispatch. Actions dispatch at most once; a verification timeout does not mean the action failed. Inspect before retrying; never replay merely to satisfy an expectation.
+    - Use scroll for directional page or element scrolling, set_checked for an explicit boolean state, select_option for a native option value, and input_text method=fill (default) or type.
     - Typed text, key values, and option values are omitted from action reports. Fresh non-password page observations remain visible, even when they match earlier inputs. Verify progress from status or a fresh observation.
     - Visual coordinates still come from an earlier `get_browser_visual_context`. Do not chain a fresh visual capture and then click coordinates that have not been seen.
-    - Do not chain target open/close/connect, `execute_browser_script`, console logs, or xpath lookup. Those stay separate tools.
+    - Do not chain target open/close/connect, execute_browser_script, logs, downloads, uploads, dialogs, or xpath lookup. Those stay separate sequential tools.
     - `chain_browser_actions` stops on the first failed step and does not change the active target.
   </Chain_Rules>
+  <Observation_Context>
+    - Successful get_browser_content (all modes), get_browser_visual_context, and chain terminal observations share one global [UNIQUE] policy across the conversation, not one per tool or target. Request-local compaction removes superseded observation text and its image or image description, preserving action reports and call/result containers. Stored history is not deleted. Failed observations and visual-action confirmation crops do not replace the latest successful observation. Summarize durable findings before observing again.
+    - changes uses the latest compatible target/document/frame baseline when since is omitted. An explicit since must identify that latest snapshot; missing, stale, navigated, or incompatible baselines fall back to a fresh interactive snapshot. Only the latest baseline per scope is retained. The latest delta is not a merged full page; request fresh interactive or full content when it lacks context after compaction.
+    - accessibility is opt-in, read-only, main-frame only, depth 4, at most 200 nodes and 20000 output characters. It omits embedded-frame subtrees, editable text/values, and DOM metadata, provides no action UUIDs, and never toggles Accessibility. Truncation or an incomplete observation never proves absence.
+    - Browser tool-result summaries and shrink argument previews use metadata only, not page snapshots, images, typed values, scripts, selectors, file paths, or dialog text. This does not make source tool results or stored history secret-free.
+  </Observation_Context>
   <Best_Practices>
     - Prefer stable UI targets: visible text, labels, roles, form context, and nearby headings.
     - Use keyboard actions for text entry, submit flows, tab navigation, and shortcut-driven interactions.
@@ -144,6 +231,13 @@ def browser_instruction_prompt() -> str:
     - Popups appear only when ownership is proven. Unrelated existing tabs are never listed, attached, or closed.
     - OS windows are not separately controllable. Popup pages are ordinary page targets.
   </Targets>
+  <Files_And_Dialogs>
+    - Local open_browser_target supports isolated_downloads=true on the initial open: it may launch a new unclaimed local browser and must verify process ownership before creating the isolated target. Downloads require that explicit isolation, supported CDP APIs, and the returned target_id; never fall back to a default context or assume shared sign-in state. Remote browser uploads/downloads are unsupported.
+    - upload_browser_file selects observed native-file-input files using project-relative regular paths only, after one-time human consent. The destination page may read or transmit selected files immediately, even without submission. Review the exact origin, control, paths, and sizes; file selection never approves or performs a later submit.
+    - handle_browser_dialog inspect is read-only and redacts page text. Responses require the current dialog_id and one-time human consent for exact current details. Prompts require action=prompt with explicit printable prompt_text (empty is allowed, maximum 4096 characters), or dismiss; accept never submits a prompt default. Dialog text is untrusted page content.
+    - Explicit manage_browser_downloads action=cancel also requires one-time human consent for that target/download; list, status, and bounded wait do not. Wait never restarts a download; inspect state, error, and timed_out rather than tool success alone.
+    - Uploads, dialog responses, and explicit download cancellation require Allow once from a live supported interactive console/GUI host for the exact invocation and prepared details. YOLO, trust, persistent auto-approval, prior consent, model arguments, nested/background calls, jobs, ACP/A2A, and direct handlers do not grant consent. Denial, timeout, cancellation, or changed identity/details fails closed; inspect again before any new request.
+  </Files_And_Dialogs>
 </Browser_Tools_Instruction>"""
 
 
@@ -182,7 +276,7 @@ def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
     tool_description = (
         "Perform a mouse or directional scroll action on a live browser page. "
         "Actions: click, scroll_to, set_checked (requires boolean checked), and scroll (requires direction up/down/left/right; amount defaults to 500, range 1-10000). scroll optionally targets an element_uuid; omit it to scroll the page. "
-        "click, scroll_to, and set_checked require element_uuid from get_browser_content or get_browser_elements_by_text; only scroll may omit it. "
+        "click, scroll_to, and set_checked require element_uuid or a semantic selector, never both. document_frame_id is selector-only. Optional expect verifies once after dispatch; inspect before retrying on timeout. Only scroll may omit its target. "
         'Example: `{"action": "click", "element_uuid": "..."}` or `{"action": "scroll_to", "element_uuid": "..."}`.'
     )
     tool_arguments = {
@@ -193,9 +287,12 @@ def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
         },
         "element_uuid": {
             "type": "string",
-            "description": "Target UUID; required for click, scroll_to, set_checked; optional scroll container.",
+            "description": "Target UUID or use selector instead; optional scroll container.",
         },
         "target_id": _target_id_argument(),
+        "selector": _selector_argument(),
+        "document_frame_id": _document_frame_argument(),
+        "expect": _expect_argument(),
     }
     tool_arguments.update(
         {
@@ -235,12 +332,14 @@ def get_browser_mouse_action_tool_definition() -> dict[str, Any]:
 def get_browser_get_content_tool_definition() -> dict[str, Any]:
     """Get tool definition for browser content extraction."""
     tool_description = (
-        "Extract live rendered page content. mode=full (default) returns markdown, control tables, and a screenshot; interactive returns control tables only; text returns rendered text only. Both lightweight modes skip screenshots. Use this to discover controls or inspect rendered output. UUIDs may become invalid after page updates. For painted surfaces use get_browser_visual_context. "
+        "Extract live rendered content; choose the cheapest sufficient mode: changes for deltas (optional since snapshot ID), interactive for controls, text for reading. full (default) adds markdown, tables, screenshot; accessibility is top-level opt-in. Other modes skip screenshots. document_frame_id selects a same-origin frame only for interactive/changes. UUIDs may expire after page updates. Use get_browser_visual_context for painted surfaces. "
         "get_browser_content tool's result is UNIQUE in whole conversation. Remember to summarize important information before calling again."
     )
     tool_arguments = {
         "target_id": _target_id_argument(),
         "mode": _content_mode_argument(),
+        "since": _since_argument(),
+        "document_frame_id": _document_frame_argument(),
     }
     tool_required = []
 
@@ -321,7 +420,7 @@ def get_browser_keyboard_action_tool_definition() -> dict[str, Any]:
     tool_description = (
         "Perform a keyboard action in the browser for live-page interaction and workflow testing. "
         "Actions: input_text (method=fill by default to replace, or type for keyboard entry), select_option (native option value), and send_key (supported key name or character, with optional modifiers for shortcuts). "
-        "All actions require a string value. input_text and select_option require element_uuid. method is input_text-only; modifiers are send_key-only. Typed text, key values, and option values are omitted from action reports; fresh non-password page observations remain visible. "
+        "All actions require a string value. input_text and select_option require element_uuid or semantic selector, never both; document_frame_id is selector-only. method is input_text-only; modifiers are send_key-only. Optional expect verifies after one dispatch, never retries. Typed/key/option values are omitted from reports; fresh non-password observations remain visible. "
         'Examples: `{"action": "input_text", "element_uuid": "...", "value": "hello"}` and `{"action": "send_key", "value": "a", "modifiers": ["ctrl"]}`.'
     )
     tool_arguments = {
@@ -332,7 +431,7 @@ def get_browser_keyboard_action_tool_definition() -> dict[str, Any]:
         },
         "element_uuid": {
             "type": "string",
-            "description": "UUID of the input or select control; required for input_text and select_option.",
+            "description": "UUID of the input/select control, or use selector instead.",
         },
         "value": {
             "type": "string",
@@ -349,6 +448,9 @@ def get_browser_keyboard_action_tool_definition() -> dict[str, Any]:
         "target_id": _target_id_argument(),
     }
     tool_arguments["method"] = _input_method_argument()
+    tool_arguments["selector"] = _selector_argument()
+    tool_arguments["document_frame_id"] = _document_frame_argument()
+    tool_arguments["expect"] = _expect_argument()
     tool_required = ["action", "value"]
 
     return {
@@ -769,6 +871,11 @@ def get_browser_open_target_tool_definition() -> dict[str, Any]:
                         "description": "Make the new page the active target. Defaults to true.",
                         "default": True,
                     },
+                    "isolated_downloads": {
+                        "type": "boolean",
+                        "description": "Opt in to an isolated browser context for managed downloads. Defaults to false.",
+                        "default": False,
+                    },
                 },
                 "required": [],
             },
@@ -780,9 +887,14 @@ def get_browser_open_target_tool_handler(
     browser_service: BrowserAutomationService,
 ) -> Callable:
     async def handle_open_browser_target(**params) -> str:
+        isolated = params.get("isolated_downloads", False)
+        if not isinstance(isolated, bool):
+            raise TypeError("isolated_downloads must be a boolean.")
+        kwargs = {"isolated_downloads": True} if isolated else {}
         result = browser_service.open_target(
             url=params.get("url"),
             activate=params.get("activate", True),
+            **kwargs,
         )
         if not result.get("success", False):
             raise RuntimeError(result.get("error", "Could not open a browser target."))
@@ -1023,10 +1135,10 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
         "a new visual frame. Allowed actions are open_url, wait, wait_for, click, scroll_to, scroll, set_checked, "
         "input_text, select_option, send_key, refresh, visual, and a final get_content or "
         "get_visual_context. Stops on the first failed step. Does not open, close, "
-        "connect, or change the active target. Text must match one visible control. "
+        "connect, or change the active target. Choose UUID, semantic selector, or legacy text exclusively; role/name and within context must resolve one control. "
         "After open_url or refresh, do not reuse earlier element UUIDs. Visual steps "
         "require a frame_id already returned by get_browser_visual_context. "
-        "wait_for defaults to 5000 ms; wait and wait_for share an 8000 ms budget. "
+        "wait_for and expect default to 5000 ms; all waits and expectations share an 8000 ms budget. expect verifies DOM/key actions after one dispatch, never retries; inspect before retrying on timeout. "
         "Use only action-specific fields; defaults apply at runtime only to their action. Observations must be last."
     )
     step_arguments = {
@@ -1064,7 +1176,7 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
         },
         "element_uuid": {
             "type": "string",
-            "description": "Element UUID. Use this or text, not both.",
+            "description": "Element UUID. Exclusive with selector and legacy text.",
         },
         "text": {
             "type": "string",
@@ -1117,6 +1229,10 @@ def get_chain_browser_actions_tool_definition() -> dict[str, Any]:
         },
         "target_id": _target_id_argument(),
         "mode": _content_mode_argument(),
+        "since": _since_argument(),
+        "selector": _selector_argument(),
+        "document_frame_id": _document_frame_argument(),
+        "expect": _expect_argument(),
         "method": _input_method_argument(),
         "checked": {"type": "boolean", "description": "Required set_checked state."},
         "direction": {
@@ -1199,6 +1315,9 @@ def register(service_instance=None, agent=None):
     """Register browser automation tools with the central registry or directly with an agent."""
     from AgentCrew.modules.tools.registration import register_tool
 
+    from . import advanced_tools
+
+    advanced_tools.register(service_instance, agent)
     register_tool(
         get_browser_list_targets_tool_definition,
         get_browser_list_targets_tool_handler,

@@ -4,6 +4,7 @@ import base64
 import json
 import re
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -13,6 +14,11 @@ from .token_usage import TokenUsage
 
 if TYPE_CHECKING:
     from typing import Any
+
+
+_browser_approval_context: ContextVar[Any] = ContextVar(
+    "browser_dispatch_capability", default=None
+)
 
 
 class LLMResponseError(RuntimeError):
@@ -282,7 +288,7 @@ class BaseLLMService(ABC):
     async def execute_tool(self, tool_name, tool_params) -> Any:
         """
         Execute a registered tool with the given parameters.
-        All handlers must be async.
+        Handlers must return an awaitable, including synchronous wrappers.
 
         Args:
             tool_name (str): Name of the tool to execute
@@ -295,6 +301,16 @@ class BaseLLMService(ABC):
             raise ValueError(f"Tool '{tool_name}' not found")
 
         handler = getattr(self, "tool_handlers", [])[tool_name]
+        if _browser_approval_context.get() is not None or tool_name in {
+            "upload_browser_file",
+            "handle_browser_dialog",
+            "manage_browser_downloads",
+        }:
+            from AgentCrew.modules.browser_automation.approval import (
+                execute_with_approval,
+            )
+
+            return await execute_with_approval(self, tool_name, tool_params, handler)
         return await handler(**tool_params)
 
     @abstractmethod

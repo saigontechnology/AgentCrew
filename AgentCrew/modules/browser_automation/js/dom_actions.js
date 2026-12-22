@@ -1,4 +1,13 @@
+function domRegistry() { return globalThis.__agentcrewSemanticDOM || null; }
+
+function domParent(node) {
+  return node.parentElement || (node.getRootNode && node.getRootNode().host) || null;
+}
+
 function domFind(xpath) {
+  if (xpath && xpath.startsWith("agentcrew-ref:")) {
+    return domRegistry() ? domRegistry().resolve(xpath.slice(14)) : null;
+  }
   return document.evaluate(xpath, document, null,
     XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
 }
@@ -8,19 +17,22 @@ function domFailure(code, retry = false) {
 }
 
 function domIdentity(element, xpath) {
+  if (xpath && xpath.startsWith("agentcrew-ref:")) {
+    return !!domRegistry() && domRegistry().valid(xpath.slice(14), element);
+  }
   return element && element.nodeType === 1 && element.isConnected &&
     element.ownerDocument === document && domFind(xpath) === element;
 }
 
 function domEnabled(element) {
-  for (let node = element; node; node = node.parentElement) {
+  for (let node = element; node; node = domParent(node)) {
     if (node.inert || (node.getAttribute("aria-disabled") || "").trim().toLowerCase() === "true") return false;
   }
   return !element.disabled && !element.matches(":disabled");
 }
 
 function domReadonly(element) {
-  for (let node = element; node; node = node.parentElement) {
+  for (let node = element; node; node = domParent(node)) {
     if ((node.getAttribute("aria-readonly") || "").trim().toLowerCase() === "true") return true;
   }
   return element.readOnly === true;
@@ -31,8 +43,8 @@ function domPainted(element) {
   if (typeof element.checkVisibility === "function" &&
       !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true,
         contentVisibilityAuto: true })) return false;
-  for (let node = element; node; node = node.parentElement) {
-    const style = getComputedStyle(node);
+  for (let node = element; node; node = domParent(node)) {
+    const style = node.ownerDocument.defaultView.getComputedStyle(node);
     if (style.display === "none" || style.visibility === "hidden" ||
         style.visibility === "collapse" || Number(style.opacity) === 0 ||
         style.contentVisibility === "hidden") return false;
@@ -42,9 +54,10 @@ function domPainted(element) {
 
 function domRectVisible(rect, element) {
   let left = Math.max(0, rect.left), top = Math.max(0, rect.top);
-  let right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
-  for (let node = element.parentElement; node; node = node.parentElement) {
-    const style = getComputedStyle(node);
+  const win = element.ownerDocument.defaultView;
+  let right = Math.min(win.innerWidth, rect.right), bottom = Math.min(win.innerHeight, rect.bottom);
+  for (let node = domParent(element); node; node = domParent(node)) {
+    const style = node.ownerDocument.defaultView.getComputedStyle(node);
     const clip = node.getBoundingClientRect();
     if (/(hidden|clip|scroll|auto)/.test(style.overflowX)) {
       left = Math.max(left, clip.left);
@@ -67,6 +80,7 @@ function domKind(element) {
   const tag = element.tagName.toLowerCase();
   if (tag === "select" && !element.multiple) return "select";
   if (tag === "input") {
+    if (element.type === "file") return "file";
     if (element.type === "checkbox") return "checkbox";
     if (element.type === "number") return "number";
     return ["text", "search", "email", "url", "tel", "password"].includes(element.type)
@@ -92,10 +106,12 @@ function domValue(element) {
 }
 
 function domFocused(element) {
-  const active = document.activeElement;
+  if (domRegistry() && !domRegistry().focused(element)) return false;
+  let active = element.ownerDocument.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
   if (active !== element && !element.contains(active)) return false;
   if (element.isContentEditable) {
-    const selection = window.getSelection();
+    const selection = element.ownerDocument.defaultView.getSelection();
     return selection && selection.rangeCount > 0 &&
       element.contains(selection.anchorNode) && element.contains(selection.focusNode);
   }
@@ -107,6 +123,15 @@ function domAction(element, xpath, operation, options) {
     if (element !== window) return domFailure("target_changed");
   } else if (!domIdentity(element, xpath)) {
     return domFailure("target_changed");
+  }
+  if (operation === "scroll_into_view") {
+    element.scrollIntoView({behavior: "instant", block: "center", inline: "center"});
+    return domIdentity(element, xpath) ? {success: true} : domFailure("target_changed");
+  }
+  if (operation === "file_input") {
+    if (element.tagName !== "INPUT" || element.type !== "file") return domFailure("unsupported");
+    const state = domState(element, "file");
+    return state.success ? {...state, multiple: element.multiple, accept: element.accept} : state;
   }
   if (operation === "verify_input") {
     return { success: true, verified: domValue(element) === options.value &&
@@ -165,7 +190,7 @@ function domAction(element, xpath, operation, options) {
       return domFailure("option");
     }
     if (element.value === options.value) return { success: true, changed: false };
-    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set;
+    const setter = Object.getOwnPropertyDescriptor(element.ownerDocument.defaultView.HTMLSelectElement.prototype, "value").set;
     setter.call(element, options.value);
     return triggerInputEvents(element, xpath, true);
   }
@@ -176,6 +201,7 @@ function domCondition(condition, text, xpath) {
   if (condition === "url_contains") return { success: true, matched: location.href.includes(text) };
   if (condition === "element_visible" || condition === "element_enabled") {
     const element = domFind(xpath);
+    if (xpath && xpath.startsWith("agentcrew-ref:") && !element) return domFailure("target_changed");
     return { success: true, matched: !!element && element.nodeType === 1 &&
       (condition === "element_visible" ? domVisible(element) :
         domEnabled(element) && !domReadonly(element)) };

@@ -4,6 +4,7 @@ import asyncio
 import functools
 import json
 import os
+import stat
 import sys
 import time
 import webbrowser
@@ -219,6 +220,13 @@ class ApplicationSetup:
         )
 
         self._project_root = canonical_project_root()
+        self._project_root_identity = None
+        try:
+            root_info = os.stat(self._project_root, follow_symlinks=False)
+            if stat.S_ISDIR(root_info.st_mode):
+                self._project_root_identity = (root_info.st_dev, root_info.st_ino)
+        except (OSError, NotImplementedError):
+            pass
         self._project_trust_resolver = ProjectTrustResolver(
             self._project_root, trusted_project_plugins
         )
@@ -786,8 +794,15 @@ class ApplicationSetup:
 
         try:
             from AgentCrew.modules.browser_automation import BrowserAutomationService
+            from AgentCrew.modules.browser_automation.file_transfers import (
+                CapturedProjectRoot,
+            )
 
-            browser_automation_service = BrowserAutomationService()
+            browser_automation_service = BrowserAutomationService(
+                project_root=CapturedProjectRoot(
+                    self._project_root, self._project_root_identity
+                )
+            )
         except Exception as e:
             self._notify(
                 f"\u26a0\ufe0f Browser automation service not available: {e!s}"

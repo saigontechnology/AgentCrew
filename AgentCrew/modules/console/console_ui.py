@@ -66,6 +66,9 @@ class ConsoleUI:
         from .ui_effects import UIEffects
 
         self.message_handler = message_handler
+        self.message_handler.tool_manager.set_browser_approver(
+            self._on_browser_approval
+        )
         self.runtime = runtime
         self._turn_lock = asyncio.Lock()
         self._closing = threading.Event()
@@ -385,6 +388,13 @@ class ConsoleUI:
 
     def _on_tool_error(self, **data):
         self.tool_display.display_tool_error(data)
+
+    def _on_browser_approval(self, request):
+        try:
+            self.ui_effects.stop_loading_animation()
+            self.confirmation_handler.display_browser_approval_request(request)
+        except Exception:
+            request.respond("deny")
 
     def _on_tool_confirmation(
         self,
@@ -1178,6 +1188,7 @@ class ConsoleUI:
                     continue  # Continue the loop instead of breaking
         finally:
             self._closing.set()
+            self.message_handler.tool_manager.set_browser_approver(None)
             self.message_handler.request_stop_stream()
             # Clean up input thread when exiting
             self.input_handler.stop()
