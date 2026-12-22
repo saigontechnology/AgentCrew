@@ -31,6 +31,7 @@ from mcp.types import (
 )
 
 from AgentCrew.modules.agents.context_manager import AgentContextManager
+from AgentCrew.modules.agents.local_agent import LocalAgent
 from AgentCrew.modules.mcpclient.auth import (
     FileTokenStorage,
     InlineTokenStorage,
@@ -746,8 +747,292 @@ class TestMCPService:
 
         assert "## MCP Resources" in prompt
         assert "Get resource tool: `docs__get_resource`" in prompt
+        assert "Refresh resources tool: `docs__refresh_resources`" in prompt
+        assert "docs__get_resource" in prompt
+        assert "docs__refresh_resources" in prompt
+        assert "may be stale" in prompt
+        assert "refresh_resources tool first" in prompt
         assert "file:///tmp/guide.md" in prompt
         assert "Developer guide" in prompt
+
+    @pytest.mark.asyncio
+    async def test_refresh_resources_replaces_cached_lists_and_closes_session(
+        self, monkeypatch
+    ):
+        service = MCPService()
+        old_resources = [{"uri": "file:///old.md", "name": "old"}]
+        service.server_resources["docs"] = old_resources
+        cached_tools = {
+            "read": Tool(
+                name="read",
+                description="Read a file",
+                input_schema={"type": "object"},
+            )
+        }
+        service.tools_cache["docs"] = cached_tools
+        cached_prompts = [Prompt(name="summarize", description="Summarize")]
+        service.server_prompts["docs"] = cached_prompts
+        registering_agent = SimpleNamespace(
+            is_active=True,
+            mcp_resources={"docs": old_resources},
+            _mcp_registry_lock=threading.RLock(),
+        )
+        other_agent = LocalAgent("Other", "other", None, {}, [])
+        other_agent.is_active = True
+        other_agent.mcp_resources["docs"] = old_resources
+        inactive_agent = LocalAgent("Idle", "idle", None, {}, [])
+        inactive_agent.is_active = False
+        inactive_agent.mcp_resources["docs"] = old_resources
+        unrelated_agent = LocalAgent("Plain", "plain", None, {}, [])
+        unrelated_agent.is_active = True
+        monkeypatch.setattr(
+            "AgentCrew.modules.mcpclient.service.AgentManager.get_instance",
+            lambda: SimpleNamespace(
+                agents={
+                    "Other": other_agent,
+                    "Idle": inactive_agent,
+                    "Plain": unrelated_agent,
+                }
+            ),
+        )
+        session = FakeListResourcesSession(
+            {
+                "first": ListResourcesResult(
+                    resources=[
+                        Resource(
+                            uri="file:///tmp/guide.md",
+                            name="guide.md",
+                            title="Guide",
+                            description="Developer guide",
+                            mime_type="text/markdown",
+                        )
+                    ],
+                    next_cursor="page2",
+                ),
+                "page2": ListResourcesResult(
+                    resources=[
+                        Resource(
+                            uri="file:///tmp/other.md",
+                            name="other.md",
+                            mime_type="text/markdown",
+                        )
+                    ]
+                ),
+            }
+        )
+        scope = RecordingScope()
+        service._create_session = _stub_create_session(session, scope)
+        service._get_server_config = lambda server_name: MCPServerConfig(
+            name="docs",
+            command="python",
+            args=["server.py"],
+            enabledForAgents=["Engineer"],
+        )
+        listed_sessions = []
+        original_list_all = service._list_all_resources
+
+        async def spy_list_all(active_session):
+            listed_sessions.append(active_session)
+            return await original_list_all(active_session)
+
+        service._list_all_resources = spy_list_all
+        definition = service._get_refresh_resources_tool_definition("docs")
+
+        handler = service._create_refresh_resources_handler(
+            "docs", registering_agent, require_active=False
+        )()
+        result = await handler()
+
+        expected = [
+            {
+                "uri": "file:///tmp/guide.md",
+                "name": "guide.md",
+                "title": "Guide",
+                "description": "Developer guide",
+                "mimeType": "text/markdown",
+            },
+            {
+                "uri": "file:///tmp/other.md",
+                "name": "other.md",
+                "mimeType": "text/markdown",
+            },
+        ]
+        assert definition["function"]["name"] == "docs__refresh_resources"
+        assert definition["function"]["parameters"]["required"] == []
+        assert definition["function"]["parameters"]["properties"] == {}
+        assert "may be stale" in definition["function"]["description"]
+        assert "docs__get_resource" in definition["function"]["description"]
+        assert "exact uri" in definition["function"]["description"]
+        assert listed_sessions == [session]
+        assert session.list_resources_calls == [None, "page2"]
+        assert result == {"server": "docs", "resources": expected}
+        assert service.server_resources["docs"] == expected
+        assert service.server_resources["docs"] is not old_resources
+        assert result["resources"] is service.server_resources["docs"]
+        assert old_resources == [{"uri": "file:///old.md", "name": "old"}]
+        assert registering_agent.mcp_resources["docs"] is service.server_resources["docs"]
+        assert other_agent.mcp_resources["docs"] is service.server_resources["docs"]
+        assert inactive_agent.mcp_resources["docs"] is old_resources
+        assert "docs" not in unrelated_agent.mcp_resources
+        assert scope.closed == 1
+        assert service.tools_cache["docs"] is cached_tools
+        assert service.server_prompts["docs"] is cached_prompts
+
+    @pytest.mark.asyncio
+    async def test_refresh_resources_failed_session_preserves_cached_lists(
+        self, monkeypatch
+    ):
+        service = MCPService()
+        old_resources = [{"uri": "file:///old.md", "name": "old"}]
+        service.server_resources["docs"] = old_resources
+        cached_tools = {"read": object()}
+        service.tools_cache["docs"] = cached_tools
+        agent = SimpleNamespace(
+            is_active=True,
+            mcp_resources={"docs": old_resources},
+            _mcp_registry_lock=threading.RLock(),
+        )
+        monkeypatch.setattr(
+            "AgentCrew.modules.mcpclient.service.AgentManager.get_instance",
+            lambda: SimpleNamespace(agents={"Engineer": agent}),
+        )
+
+        class FailingListSession:
+            async def list_resources(self, cursor=None, params=None):
+                raise RuntimeError("list failed")
+
+        session = FailingListSession()
+        scope = RecordingScope()
+        service._create_session = _stub_create_session(session, scope)
+        service._get_server_config = lambda server_name: MCPServerConfig(
+            name="docs",
+            command="python",
+            args=["server.py"],
+            enabledForAgents=["Engineer"],
+        )
+
+        handler = service._create_refresh_resources_handler(
+            "docs", agent, require_active=False
+        )()
+        with pytest.raises(ValueError, match="Failed to refresh MCP resources"):
+            await handler()
+
+        assert service.server_resources["docs"] is old_resources
+        assert agent.mcp_resources["docs"] is old_resources
+        assert service.tools_cache["docs"] is cached_tools
+        assert scope.closed == 1
+
+    @pytest.mark.asyncio
+    async def test_refresh_resources_missing_config_does_not_touch_caches(self):
+        service = MCPService()
+        old_resources = [{"uri": "file:///old.md", "name": "old"}]
+        service.server_resources["docs"] = old_resources
+        agent = SimpleNamespace(
+            is_active=True,
+            mcp_resources={"docs": old_resources},
+            _mcp_registry_lock=threading.RLock(),
+        )
+        service._get_server_config = lambda server_name: None
+
+        async def fail_create(server_config):
+            raise AssertionError("session should not be created")
+
+        service._create_session = fail_create
+        handler = service._create_refresh_resources_handler(
+            "docs", agent, require_active=False
+        )()
+
+        with pytest.raises(ValueError, match="Cannot find config for MCP server 'docs'"):
+            await handler()
+
+        assert service.server_resources["docs"] is old_resources
+        assert agent.mcp_resources["docs"] is old_resources
+
+    @pytest.mark.asyncio
+    async def test_refresh_resources_skips_inactive_registering_agent_when_required(
+        self, monkeypatch
+    ):
+        service = MCPService()
+        old_resources = [{"uri": "file:///old.md", "name": "old"}]
+        service.server_resources["docs"] = old_resources
+        agent = SimpleNamespace(
+            is_active=False,
+            mcp_resources={"docs": old_resources},
+            _mcp_registry_lock=threading.RLock(),
+        )
+        monkeypatch.setattr(
+            "AgentCrew.modules.mcpclient.service.AgentManager.get_instance",
+            lambda: SimpleNamespace(agents={}),
+        )
+        session = FakeListResourcesSession(
+            {
+                "first": ListResourcesResult(
+                    resources=[
+                        Resource(
+                            uri="file:///tmp/guide.md",
+                            name="guide.md",
+                            mime_type="text/markdown",
+                        )
+                    ]
+                )
+            }
+        )
+        scope = RecordingScope()
+        service._create_session = _stub_create_session(session, scope)
+        service._get_server_config = lambda server_name: MCPServerConfig(
+            name="docs",
+            command="python",
+            args=["server.py"],
+            enabledForAgents=["Engineer"],
+        )
+
+        handler = service._create_refresh_resources_handler(
+            "docs", agent, require_active=True
+        )()
+        result = await handler()
+
+        assert result["resources"][0]["uri"] == "file:///tmp/guide.md"
+        assert service.server_resources["docs"] is result["resources"]
+        assert service.server_resources["docs"] is not old_resources
+        assert agent.mcp_resources["docs"] is old_resources
+        assert scope.closed == 1
+
+    @pytest.mark.asyncio
+    async def test_register_tools_for_agent_registers_refresh_without_memory_hook(
+        self, monkeypatch
+    ):
+        service = MCPService()
+        tool = Tool(
+            name="read",
+            description="Read a file",
+            input_schema={"type": "object"},
+        )
+        service.tools_cache["docs"] = {tool.name: tool}
+        service.server_resources["docs"] = [
+            {"uri": "file:///tmp/guide.md", "name": "guide.md"}
+        ]
+        agent = LocalAgent("Engineer", "engineer", None, {}, [])
+        agent.is_active = True
+        recorded = []
+        monkeypatch.setattr(
+            "AgentCrew.modules.memory.resources.register_resource_tool",
+            lambda name: recorded.append(name),
+        )
+
+        await service.register_tools_for_agent(
+            MCPServerConfig(
+                name="docs",
+                command="python",
+                args=["server.py"],
+                enabledForAgents=["Engineer"],
+            ),
+            "Engineer",
+            agent=agent,
+        )
+
+        assert "docs__get_resource" in agent.tool_definitions
+        assert "docs__refresh_resources" in agent.tool_definitions
+        assert recorded == ["docs__get_resource"]
 
     @pytest.mark.asyncio
     async def test_list_all_resources_paginates_with_next_cursor(self):

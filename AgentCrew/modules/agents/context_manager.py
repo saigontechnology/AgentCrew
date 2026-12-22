@@ -360,9 +360,12 @@ You must analyze and plan out the steps then execute it with your available tool
                     resource_blocks.append("- Resource\n" + "\n".join(fields))
             if resource_blocks:
                 tool_name = f"{server_name}__get_resource"
+                refresh_tool_name = f"{server_name}__refresh_resources"
                 server_blocks.append(
                     f"### Server: `{server_name}`\n"
-                    f"Get resource tool: `{tool_name}`\n\n" + "\n".join(resource_blocks)
+                    f"Get resource tool: `{tool_name}`\n"
+                    f"Refresh resources tool: `{refresh_tool_name}`\n\n"
+                    + "\n".join(resource_blocks)
                 )
 
         if not server_blocks:
@@ -370,7 +373,7 @@ You must analyze and plan out the steps then execute it with your available tool
 
         return (
             "## MCP Resources\n"
-            "Available MCP resources are listed by server. To fetch a resource, call the matching server-scoped get_resource tool with the exact uri.\n\n"
+            "Available MCP resources are listed by server. If the injected list may be stale, call the matching server-scoped refresh_resources tool first, then call get_resource with an exact uri from the refreshed result. To fetch a resource, call the matching server-scoped get_resource tool with the exact uri.\n\n"
             f"{'\n\n'.join(server_blocks)}"
         )
 

@@ -616,6 +616,11 @@ class MCPService:
                     self._register_get_resource_tool(
                         agent, combined_server_id, server_config.name
                     )
+                    self._register_refresh_resources_tool(
+                        agent,
+                        server_config.name,
+                        require_active=require_active,
+                    )
 
                 for tool in filtered_tools:
 
@@ -854,6 +859,158 @@ class MCPService:
             self._create_get_resource_handler(combined_server_id, server_name),
             self,
         )
+
+    def _get_refresh_resources_tool_definition(self, server_name: str) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": f"{server_name}__refresh_resources",
+                "description": (
+                    "Call this when the injected MCP resource list for server "
+                    f"'{server_name}' may be stale. Then call "
+                    f"{server_name}__get_resource with an exact uri from the "
+                    "refreshed result."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                },
+            },
+        }
+
+    def _register_refresh_resources_tool(
+        self,
+        agent: LocalAgent,
+        server_name: str,
+        *,
+        require_active: bool,
+    ) -> None:
+        agent.register_tool(
+            lambda: self._get_refresh_resources_tool_definition(server_name),
+            self._create_refresh_resources_handler(
+                server_name,
+                agent,
+                require_active=require_active,
+            ),
+            self,
+        )
+
+    def _create_refresh_resources_handler(
+        self,
+        server_name: str,
+        agent: LocalAgent,
+        *,
+        require_active: bool,
+    ) -> Callable:
+        """Create a lazy handler that re-lists resources and replaces cached snapshots."""
+
+        def handler_factory(service_instance=None):
+            async def refresh_resources(**_params) -> dict[str, Any]:
+                server_config = self._get_server_config(server_name)
+                if not server_config:
+                    raise ValueError(
+                        f"Cannot find config for MCP server '{server_name}'"
+                    )
+
+                session = None
+                ctx = None
+                try:
+                    session, ctx = await self._create_session(server_config)
+                    listed = await self._list_all_resources(session)
+                    refreshed = [
+                        self._format_resource_for_agent(resource)
+                        for resource in listed
+                    ]
+                except Exception as error:
+                    logger.warning(
+                        "MCPService: Resource refresh failed for '{}': {}",
+                        server_name,
+                        error,
+                    )
+                    raise ValueError(
+                        "Failed to refresh MCP resources for server "
+                        f"'{server_name}': {error}"
+                    ) from error
+                finally:
+                    if session and ctx:
+                        await self._close_session(session, ctx)
+
+                await self._replace_server_resources(server_name, refreshed)
+                self._publish_refreshed_mcp_resources(
+                    server_name,
+                    refreshed,
+                    agent,
+                    require_active=require_active,
+                )
+                logger.info(
+                    "MCPService: Refreshed {} resources for '{}'",
+                    len(refreshed),
+                    server_name,
+                )
+                return {"server": server_name, "resources": refreshed}
+
+            return refresh_resources
+
+        return handler_factory
+
+    async def _replace_server_resources(
+        self, server_name: str, resources: list[dict[str, Any]]
+    ) -> None:
+        """Swap one server's resource snapshot without interleaving discovery writes."""
+        lock = self._server_discovery_lock(server_name)
+        status = lock.try_acquire()
+        acquired = status == "owner"
+        if status == "contended":
+            await asyncio.to_thread(lock.acquire_for, threading.get_ident())
+            acquired = True
+        try:
+            self.server_resources[server_name] = resources
+        finally:
+            if acquired:
+                lock.release()
+
+    def _publish_refreshed_mcp_resources(
+        self,
+        server_name: str,
+        resources: list[dict[str, Any]],
+        registering_agent: LocalAgent,
+        *,
+        require_active: bool,
+    ) -> None:
+        self._assign_refreshed_mcp_resources(
+            registering_agent,
+            server_name,
+            resources,
+            require_active=require_active,
+            only_if_present=False,
+        )
+        for other in list(AgentManager.get_instance().agents.values()):
+            if other is registering_agent or not isinstance(other, LocalAgent):
+                continue
+            self._assign_refreshed_mcp_resources(
+                other,
+                server_name,
+                resources,
+                require_active=True,
+                only_if_present=True,
+            )
+
+    def _assign_refreshed_mcp_resources(
+        self,
+        agent: LocalAgent,
+        server_name: str,
+        resources: list[dict[str, Any]],
+        *,
+        require_active: bool,
+        only_if_present: bool,
+    ) -> None:
+        with agent._mcp_registry_lock:
+            if require_active and not agent.is_active:
+                return
+            if only_if_present and server_name not in agent.mcp_resources:
+                return
+            agent.mcp_resources[server_name] = resources
 
     def _create_get_resource_handler(
         self, combined_server_id: str, server_name: str
