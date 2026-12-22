@@ -1,4 +1,3 @@
-
 import io
 import json
 import unittest
@@ -158,6 +157,218 @@ class FirecrawlSearchServiceTest(unittest.IsolatedAsyncioTestCase):
 
         names = [c.args[0]()["function"]["name"] for c in register_tool.call_args_list]
         self.assertEqual(names, ["search_web", "fetch_webpage"])
+
+
+class WebSearchProviderSelectionTest(unittest.TestCase):
+    def _resolve(self, env: dict[str, str]) -> str:
+        from AgentCrew.setup import resolve_web_search_provider
+
+        with patch.dict("os.environ", env, clear=True):
+            return resolve_web_search_provider()
+
+    def test_defaults_to_firecrawl_when_no_keys_provided(self):
+        self.assertEqual(self._resolve({}), "firecrawl")
+
+    def test_switches_to_tavily_when_only_tavily_key_provided(self):
+        self.assertEqual(self._resolve({"TAVILY_API_KEY": "tvly-key"}), "tavily")
+
+    def test_switches_to_keenable_when_only_keenable_key_provided(self):
+        self.assertEqual(self._resolve({"KEENABLE_API_KEY": "kn-key"}), "keenable")
+
+    def test_uses_firecrawl_when_only_firecrawl_key_provided(self):
+        self.assertEqual(self._resolve({"FIRECRAWL_API_KEY": "fc-key"}), "firecrawl")
+
+    def test_key_priority_order_tavily_then_firecrawl_then_keenable(self):
+        self.assertEqual(
+            self._resolve(
+                {
+                    "TAVILY_API_KEY": "tvly-key",
+                    "FIRECRAWL_API_KEY": "fc-key",
+                    "KEENABLE_API_KEY": "kn-key",
+                }
+            ),
+            "tavily",
+        )
+        self.assertEqual(
+            self._resolve(
+                {
+                    "TAVILY_API_KEY": "tvly-key",
+                    "FIRECRAWL_API_KEY": "fc-key",
+                }
+            ),
+            "tavily",
+        )
+        self.assertEqual(
+            self._resolve(
+                {
+                    "TAVILY_API_KEY": "tvly-key",
+                    "KEENABLE_API_KEY": "kn-key",
+                }
+            ),
+            "tavily",
+        )
+        self.assertEqual(
+            self._resolve(
+                {
+                    "FIRECRAWL_API_KEY": "fc-key",
+                    "KEENABLE_API_KEY": "kn-key",
+                }
+            ),
+            "firecrawl",
+        )
+
+    def test_whitespace_keys_are_ignored(self):
+        self.assertEqual(
+            self._resolve({"TAVILY_API_KEY": "   ", "KEENABLE_API_KEY": "kn-key"}),
+            "keenable",
+        )
+        self.assertEqual(
+            self._resolve(
+                {
+                    "TAVILY_API_KEY": " ",
+                    "FIRECRAWL_API_KEY": "",
+                    "KEENABLE_API_KEY": "\t",
+                }
+            ),
+            "firecrawl",
+        )
+
+    def test_explicit_provider_overrides_keys(self):
+        all_keys = {
+            "TAVILY_API_KEY": "tvly-key",
+            "FIRECRAWL_API_KEY": "fc-key",
+            "KEENABLE_API_KEY": "kn-key",
+        }
+        self.assertEqual(
+            self._resolve({**all_keys, "WEB_SEARCH_PROVIDER": "firecrawl"}),
+            "firecrawl",
+        )
+        self.assertEqual(
+            self._resolve({**all_keys, "WEB_SEARCH_PROVIDER": "keenable"}),
+            "keenable",
+        )
+        self.assertEqual(
+            self._resolve({"WEB_SEARCH_PROVIDER": "TAVILY"}),
+            "tavily",
+        )
+
+    def test_setup_services_instantiates_expected_provider(self):
+        import sys
+        from types import SimpleNamespace
+
+        from AgentCrew.modules.agents import AgentManager
+        from AgentCrew.modules.config import ConfigManagement
+        from AgentCrew.modules.config.global_config import GlobalConfig
+        from AgentCrew.modules.llm.model_registry import ModelRegistry
+        from AgentCrew.modules.llm.model_selection import RuntimeModelInput
+        from AgentCrew.modules.llm.service_manager import ServiceManager
+        from AgentCrew.setup import ApplicationSetup
+
+        class FakeTavily:
+            pass
+
+        class FakeFirecrawl:
+            pass
+
+        class FakeKeenable:
+            pass
+
+        class _Broken:
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError("unused in test")
+
+        fake_web_search = SimpleNamespace(
+            TavilySearchService=FakeTavily,
+            FirecrawlSearchService=FakeFirecrawl,
+            KeenableSearchService=FakeKeenable,
+        )
+        fake_modules = {
+            "AgentCrew.modules.clipboard": SimpleNamespace(
+                ClipboardService=lambda: SimpleNamespace()
+            ),
+            "AgentCrew.modules.web_search": fake_web_search,
+            "AgentCrew.modules.code_analysis": SimpleNamespace(
+                CodeAnalysisService=_Broken
+            ),
+            "AgentCrew.modules.browser_automation": SimpleNamespace(
+                BrowserAutomationService=_Broken
+            ),
+            "AgentCrew.modules.file_editing": SimpleNamespace(
+                FileEditingService=_Broken
+            ),
+            "AgentCrew.modules.command_execution": SimpleNamespace(
+                CommandExecutionService=SimpleNamespace(
+                    get_instance=staticmethod(
+                        lambda: (_ for _ in ()).throw(RuntimeError())
+                    )
+                )
+            ),
+            "AgentCrew.modules.skills": SimpleNamespace(SkillsService=_Broken),
+            "AgentCrew.modules.image_generation": SimpleNamespace(
+                ImageGenerationService=_Broken
+            ),
+        }
+
+        fake_llm = SimpleNamespace(
+            provider_name="openai",
+            model="gpt-5",
+            reasoning_effort=None,
+            set_think=lambda *a, **k: None,
+        )
+        fake_manager = SimpleNamespace(
+            get_service_for_selection=lambda *a, **k: fake_llm,
+            initialize_auxiliary_service=lambda *a, **k: None,
+            close_service=lambda *a, **k: None,
+        )
+        fake_registry = SimpleNamespace(
+            get_model=lambda *a, **k: None,
+            get_provider_models=lambda *a, **k: [],
+            get_default_model_for_provider=lambda *a, **k: "gpt-5",
+        )
+        runtime = RuntimeModelInput(
+            provider="openai",
+            explicit_provider=True,
+            explicit_model_id="gpt-5",
+            detected_model_id=None,
+        )
+
+        cases = [
+            ({}, FakeFirecrawl),
+            ({"TAVILY_API_KEY": "tvly-key"}, FakeTavily),
+            ({"KEENABLE_API_KEY": "kn-key"}, FakeKeenable),
+            ({"FIRECRAWL_API_KEY": "fc-key", "KEENABLE_API_KEY": "kn-key"}, FakeFirecrawl),
+            (
+                {
+                    "TAVILY_API_KEY": "tvly-key",
+                    "FIRECRAWL_API_KEY": "fc-key",
+                    "KEENABLE_API_KEY": "kn-key",
+                },
+                FakeTavily,
+            ),
+            (
+                {"TAVILY_API_KEY": "tvly-key", "WEB_SEARCH_PROVIDER": "keenable"},
+                FakeKeenable,
+            ),
+        ]
+
+        for env, expected_cls in cases:
+            with (
+                self.subTest(env=env),
+                patch.dict("os.environ", env, clear=True),
+                patch.dict(sys.modules, fake_modules),
+                patch.object(ModelRegistry, "get_instance", return_value=fake_registry),
+                patch.object(ServiceManager, "get_instance", return_value=fake_manager),
+                patch.object(GlobalConfig, "get_last_used_model", return_value=None),
+                patch.object(GlobalConfig, "get_last_used_provider", return_value=None),
+                patch.object(GlobalConfig, "set_last_used_model", return_value=None),
+            ):
+                AgentManager._instance = None
+                setup = ApplicationSetup(
+                    ConfigManagement(), trusted_project_plugins=False
+                )
+                services = setup.setup_services(runtime, need_memory=False)
+                self.assertIsInstance(services["web_search"], expected_cls)
+                AgentManager._instance = None
 
 
 if __name__ == "__main__":

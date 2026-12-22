@@ -20,7 +20,7 @@ class FirecrawlSearchService:
 
     def __init__(self, timeout: float = 30):
         load_dotenv()
-        self.api_key = os.getenv("FIRECRAWL_API_KEY") or None
+        self.api_key = (os.getenv("FIRECRAWL_API_KEY") or "").strip() or None
         self.timeout = timeout
 
     def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:

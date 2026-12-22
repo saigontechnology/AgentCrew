@@ -55,6 +55,26 @@ PROVIDER_LIST = [
 ]
 
 
+def resolve_web_search_provider() -> str:
+    """Resolve the active web search provider from environment configuration.
+
+    An explicit ``WEB_SEARCH_PROVIDER`` value (``tavily``, ``firecrawl``, or
+    ``keenable``) always takes precedence. Otherwise, configured API keys are
+    checked in priority order: Tavily -> Firecrawl -> Keenable. When no search
+    API key is configured, Firecrawl is used as the keyless default.
+    """
+    explicit = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
+    if explicit in {"tavily", "firecrawl", "keenable"}:
+        return explicit
+    if os.getenv("TAVILY_API_KEY", "").strip():
+        return "tavily"
+    if os.getenv("FIRECRAWL_API_KEY", "").strip():
+        return "firecrawl"
+    if os.getenv("KEENABLE_API_KEY", "").strip():
+        return "keenable"
+    return "firecrawl"
+
+
 def common_options(func):
     @click.option(
         "--provider",
@@ -744,19 +764,19 @@ class ApplicationSetup:
         clipboard_service = ClipboardService()
 
         try:
-            web_search_provider = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
-            if web_search_provider == "keenable":
-                from AgentCrew.modules.web_search import KeenableSearchService
-
-                search_service = KeenableSearchService()
-            elif web_search_provider == "firecrawl":
-                from AgentCrew.modules.web_search import FirecrawlSearchService
-
-                search_service = FirecrawlSearchService()
-            else:
+            web_search_provider = resolve_web_search_provider()
+            if web_search_provider == "tavily":
                 from AgentCrew.modules.web_search import TavilySearchService
 
                 search_service = TavilySearchService()
+            elif web_search_provider == "keenable":
+                from AgentCrew.modules.web_search import KeenableSearchService
+
+                search_service = KeenableSearchService()
+            else:
+                from AgentCrew.modules.web_search import FirecrawlSearchService
+
+                search_service = FirecrawlSearchService()
         except ValueError as e:
             self._notify(
                 f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
