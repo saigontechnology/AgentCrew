@@ -166,6 +166,57 @@ class DelegatePreviewVerification(unittest.TestCase):
         self.assertFalse(self.effects._delegate_calls)
         self.assertIsNone(self.effects._delegate_live)
 
+    def level_style(self, label, level):
+        token = f":{level}"
+        start = label.plain.index(token)
+        end = start + len(token)
+        matches = [
+            span.style
+            for span in label.spans
+            if span.start == start and span.end == end
+        ]
+        self.assertEqual(matches, [self.module.RICH_STYLE_GREEN])
+        return matches[0]
+
+    def test_thinking_level_stays_green_and_is_per_run(self):
+        self.effects.update_delegate_progress(
+            "one", "ResearchAgent", "start", "find facts", thinking_level="high"
+        )
+        self.effects.update_delegate_progress(
+            "two", "WriterAgent", "start", "draft", thinking_level="low"
+        )
+        self.effects.update_delegate_progress(
+            "three", "Quiet", "start", "idle", thinking_level=""
+        )
+        self.update("one", "thinking", "considering\n")
+        self.update("one", "response", "facts")
+        self.assert_tool_ignored("one", "read_file")
+        self.effects.update_delegate_progress(
+            "one", "ResearchAgent", "start", "find facts", thinking_level="xhigh"
+        )
+        rows = self.rows()
+        self.assertEqual(rows[0].plain, "#1 ResearchAgent:high 0:00: find facts")
+        self.assertEqual(rows[1].plain, "considering")
+        self.assertEqual(rows[2].plain, "facts")
+        self.assertEqual(rows[3].plain, "#2 WriterAgent:low 0:00: draft")
+        self.assertEqual(rows[4].plain, "#3 Quiet 0:00: idle")
+        self.assertEqual(self.level_style(rows[0], "high"), self.module.RICH_STYLE_GREEN)
+        self.assertNotEqual(self.level_style(rows[0], "high"), "bold yellow")
+        self.assertEqual(self.level_style(rows[3], "low"), self.module.RICH_STYLE_GREEN)
+        self.effects.update_delegate_progress(
+            "one", "ResearchAgent", "finish", "", thinking_level="medium"
+        )
+        completed = self.rows()[0]
+        self.assertEqual(
+            completed.plain, "#1 ResearchAgent:high 0:00: find facts ✅ Completed"
+        )
+        self.assertEqual(self.level_style(completed, "high"), self.module.RICH_STYLE_GREEN)
+        self.assertEqual(self.rows()[3].plain, "#2 WriterAgent:low 0:00: draft")
+        self.assertEqual(
+            self.effects._delegate_agents["one"].thinking_level, "high"
+        )
+        self.assertIsNone(self.effects._delegate_agents["three"].thinking_level)
+
     def test_unknown_runs_do_not_create_live_output(self):
         self.assert_tool_ignored("unknown", "x" * 100000)
         for kind in ("thinking", "response", "finish"):

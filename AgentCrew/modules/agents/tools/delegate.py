@@ -25,14 +25,16 @@ class _DelegateProgressPublisher:
         self.run_id = run_id
         self.agent_name = agent_name
         self.timeout = timeout
-        self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self.queue: asyncio.Queue[tuple[str, str, str | None]] = asyncio.Queue()
         self.task: asyncio.Task | None = None
         self.finished = False
 
-    def enqueue(self, kind: str, text: str) -> None:
+    def enqueue(
+        self, kind: str, text: str, *, thinking_level: str | None = None
+    ) -> None:
         if self.finished:
             return
-        self.queue.put_nowait((kind, text))
+        self.queue.put_nowait((kind, text, thinking_level))
         if kind == "finish":
             self.finished = True
         if self.task is None:
@@ -41,16 +43,22 @@ class _DelegateProgressPublisher:
 
     async def _publish(self) -> None:
         while True:
-            kind, text = await self.queue.get()
+            kind, text, thinking_level = await self.queue.get()
             try:
+                payload = {
+                    "run_id": self.run_id,
+                    "agent_name": self.agent_name,
+                    "kind": kind,
+                    "text": text,
+                }
+                if (
+                    kind == "start"
+                    and isinstance(thinking_level, str)
+                    and thinking_level
+                ):
+                    payload["thinking_level"] = thinking_level
                 dispatch = asyncio.create_task(
-                    self.bus.emit(
-                        AppEvents.DELEGATE_PROGRESS,
-                        run_id=self.run_id,
-                        agent_name=self.agent_name,
-                        kind=kind,
-                        text=text,
-                    )
+                    self.bus.emit(AppEvents.DELEGATE_PROGRESS, **payload)
                 )
                 try:
                     done, _ = await asyncio.wait({dispatch}, timeout=self.timeout)
@@ -403,8 +411,10 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
             DELEGATE_PROGRESS_TIMEOUT,
         )
 
-        async def progress(kind: str, text: str) -> None:
-            publisher.enqueue(kind, text)
+        async def progress(
+            kind: str, text: str, *, thinking_level: str | None = None
+        ) -> None:
+            publisher.enqueue(kind, text, thinking_level=thinking_level)
 
         async def cleanup() -> None:
             try:
@@ -477,7 +487,15 @@ def get_delegate_tool_handler(agent_manager: AgentManager) -> Callable:
             clone.set_system_prompt(target_agent.system_prompt or "")
             if target_agent.custom_system_prompt:
                 clone.set_custom_system_prompt(target_agent.custom_system_prompt)
-            await progress("start", task_description)
+            await progress(
+                "start",
+                task_description,
+                thinking_level=(
+                    delegated_reasoning.level
+                    if delegated_reasoning is not None
+                    else None
+                ),
+            )
             await clone.activate_async()
             delegate_history = [
                 {

@@ -64,6 +64,7 @@ class DelegateRun:
     completed: bool = False
     started_at: float = field(default_factory=time.monotonic)
     completed_at: float | None = None
+    thinking_level: str | None = None
 
 
 class UIEffects:
@@ -278,9 +279,11 @@ class UIEffects:
                 description = description[:77].rstrip() + "..."
             end = run.completed_at if run.completed_at is not None else time.monotonic()
             elapsed = format_elapsed(end - run.started_at)
-            label = Text(
-                f"#{index} {run.agent_name} {elapsed}:", style="bold yellow"
-            ).append(f" {description}", style=RICH_STYLE_GRAY)
+            label = Text(f"#{index} {run.agent_name}", style="bold yellow")
+            if run.thinking_level:
+                label.append(f":{run.thinking_level}", style=RICH_STYLE_GREEN)
+            label.append(f" {elapsed}:", style="bold yellow")
+            label.append(f" {description}", style=RICH_STYLE_GRAY)
             if run.completed:
                 label.append(" ✅ Completed", style=RICH_STYLE_GREEN)
             preview.append(label)
@@ -332,7 +335,12 @@ class UIEffects:
             self.update_delegate_progress(run_id, agent_name, "finish", "")
 
     def update_delegate_progress(
-        self, run_id: str, agent_name: str, kind: str, text: str
+        self,
+        run_id: str,
+        agent_name: str,
+        kind: str,
+        text: str,
+        thinking_level: str | None = None,
     ) -> None:
         """Update the shared live preview for a single delegate run."""
         if kind == "tool":
@@ -360,7 +368,14 @@ class UIEffects:
                             False,
                         )
                         break
-                self._delegate_agents[run_id] = DelegateRun(agent_name, text)
+                level = (
+                    thinking_level
+                    if isinstance(thinking_level, str) and thinking_level
+                    else None
+                )
+                self._delegate_agents[run_id] = DelegateRun(
+                    agent_name, text, thinking_level=level
+                )
             elif run_id not in self._delegate_agents:
                 return
             elif kind == "finish":
