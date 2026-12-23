@@ -226,7 +226,8 @@ def test_interactive_handler_does_not_retry_terminal_auth_failure(runtime):
         status_event("RUNNING"), status_event("ERROR", AUTH_ERROR)
     )
     session = StreamSession(session_id=1)
-    handler = SimpleNamespace(
+    handler = object.__new__(MessageHandler)
+    handler.__dict__.update(
         agent=runtime.agent,
         bus=SimpleNamespace(emit=AsyncMock()),
         hooks=SimpleNamespace(run_after=AsyncMock()),
@@ -237,10 +238,6 @@ def test_interactive_handler_does_not_retry_terminal_auth_failure(runtime):
         current_conversation_id=None,
         streamline_messages=[],
         last_assisstant_response_idx=0,
-        MAX_EMPTY_RESPONSE_RETRIES=MessageHandler.MAX_EMPTY_RESPONSE_RETRIES,
-    )
-    handler._run_stream_response = lambda *args, **kwargs: (
-        MessageHandler._run_stream_response(handler, *args, **kwargs)
     )
 
     response, _usage = asyncio.run(handler._run_stream_response(session))

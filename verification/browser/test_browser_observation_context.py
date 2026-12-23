@@ -87,6 +87,10 @@ def _encoded(messages):
     return json.dumps(messages, sort_keys=True)
 
 
+def _noop_enhance_messages(messages, *, skill_snapshot=None):
+    """Leave messages unchanged while accepting the preprocessing snapshot."""
+
+
 def test_registered_browser_tools_match_summary_classification():
     registered = []
     agent = SimpleNamespace(
@@ -391,7 +395,7 @@ def test_preprocessing_does_not_mutate_history_and_prunes_before_vision(
     agent._defer_tool_registration = False
     agent.llm.get_system_prompt = lambda: ""
     agent._context_manager = AgentContextManager(agent)
-    agent._context_manager.enhance_messages = lambda messages: None
+    agent._context_manager.enhance_messages = _noop_enhance_messages
 
     async def after(point, **kwargs):
         envelope = await _async_after(point, **kwargs)
@@ -1181,7 +1185,7 @@ def test_agent_process_hook_replacement_is_compacted_in_actual_request(
     agent.llm.get_system_prompt = lambda: ""
     agent.llm.stream_assistant_response = stream
     agent._context_manager = AgentContextManager(agent)
-    agent._context_manager.enhance_messages = lambda messages: None
+    agent._context_manager.enhance_messages = _noop_enhance_messages
     agent.pre_process_message = lambda messages: LocalAgent.pre_process_message(
         agent, messages
     )
@@ -1450,7 +1454,7 @@ def _request_agent(*, enabled=False, tokens=0):
     agent._defer_tool_registration = False
     agent.llm.get_system_prompt = lambda: ""
     agent._context_manager = AgentContextManager(agent)
-    agent._context_manager.enhance_messages = lambda messages: None
+    agent._context_manager.enhance_messages = _noop_enhance_messages
     agent.pre_process_message = lambda messages: LocalAgent.pre_process_message(
         agent, messages
     )

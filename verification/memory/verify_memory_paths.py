@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
-from types import ModuleType
 from unittest.mock import Mock, patch
 
 from click.testing import CliRunner
@@ -142,7 +141,11 @@ class MemoryPathChecks(unittest.TestCase):
 
     def test_a2a_memory_path_option_prepares_root_for_both_engines(self):
         for module_name in ("AgentCrew.main", "AgentCrew.main_docker"):
-            with patch.object(sys, "unraisablehook", sys.unraisablehook):
+            with (
+                patch.object(sys, "unraisablehook", sys.unraisablehook),
+                patch("socket.has_ipv6", False),
+            ):
+                app_module = importlib.import_module("AgentCrew.app")
                 command = importlib.import_module(module_name).a2a_server
             for engine in ("chroma", "sqlite"):
                 for inline in (False, True):
@@ -151,7 +154,6 @@ class MemoryPathChecks(unittest.TestCase):
                         path = self.root / name / engine / str(inline) / "memory"
                         os.environ["MEMORYDB_PATH"] = str(self.root / "not-selected")
                         created = []
-                        app_module = ModuleType("AgentCrew.app")
                         application = Mock()
 
                         def run_server(
@@ -164,13 +166,14 @@ class MemoryPathChecks(unittest.TestCase):
                             )
 
                         application.run_server.side_effect = run_server
-                        app_module.AgentCrewApplication = Mock(return_value=application)
                         arguments = (
                             [f"--memory-path={path}"]
                             if inline
                             else ["--memory-path", str(path)]
                         )
-                        with patch.dict(sys.modules, {"AgentCrew.app": app_module}):
+                        with patch.object(
+                            app_module, "AgentCrewApplication", return_value=application
+                        ):
                             result = CliRunner().invoke(command, arguments)
                         self.assertEqual(result.exit_code, 0, repr(result.exception))
                         application.run_server.assert_called_once()
