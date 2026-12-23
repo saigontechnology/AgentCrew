@@ -484,7 +484,7 @@ def a2a_server(
     trusted_project_plugins,
 ):
     """Start an A2A server exposing all SwissKnife agents"""
-    from AgentCrew.app import AgentCrewApplication
+    from AgentCrew.app import run_a2a_server_cli
 
     if memory_path:
         os.environ["MEMORYDB_PATH"] = memory_path
@@ -495,8 +495,8 @@ def a2a_server(
             k, v = opt.split("=", 1)
             store_options[k.strip()] = v.strip()
 
-    app = AgentCrewApplication(trusted_project_plugins)
-    app.run_server(
+    run_a2a_server_cli(
+        trusted_project_plugins=trusted_project_plugins,
         host=host,
         port=port,
         base_url=base_url,

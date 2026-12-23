@@ -256,12 +256,7 @@ class ToolExecutor:
             if r is None:
                 continue
             msg = agent.format_message(
-                MessageType.ToolResult,
-                {
-                    "tool_use": r.tool_use,
-                    "tool_result": r.result,
-                    "is_error": r.is_error,
-                },
+                MessageType.ToolResult, r.to_message_data()
             )
             if msg:
                 await self._session_store.append_history(context_id, msg, owner)

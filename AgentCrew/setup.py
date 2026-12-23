@@ -771,6 +771,83 @@ class ApplicationSetup:
 
         clipboard_service = ClipboardService()
 
+        search_service = self._setup_web_search()
+
+        try:
+            from AgentCrew.modules.code_analysis import CodeAnalysisService
+
+            code_analysis_llm = llm_manager.initialize_auxiliary_service(
+                llm_service, memory_llm
+            )
+            try:
+                code_analysis_service = CodeAnalysisService(
+                    llm_service=code_analysis_llm
+                )
+            except Exception:
+                llm_manager.close_service(code_analysis_llm)
+                raise
+            if own_llms:
+                self._track_standalone_llm(code_analysis_llm)
+        except Exception as e:
+            self._notify(f"\u26a0\ufe0f Code analysis tool not available: {e!s}")
+            code_analysis_service = None
+
+        project_tools = self._setup_project_tools()
+
+        image_generation_service, voice_service = self._setup_media_services(
+            with_voice, run_async
+        )
+
+        self.services = {
+            "llm": llm_service,
+            "memory": memory_service,
+            "tool_result_summary": tool_result_summary_service,
+            "llm_service_status": {
+                "Memory extraction": "active" if need_memory else "disabled",
+                "Tool-result summary": (
+                    "disabled"
+                    if not (context_shrink_enabled and tool_result_summary_enabled)
+                    else "active"
+                    if tool_result_summary_service is not None
+                    else "not configured"
+                ),
+            },
+            "clipboard": clipboard_service,
+            "code_analysis": code_analysis_service,
+            "web_search": search_service,
+            "context_persistent": context_service,
+            "browser": project_tools["browser"],
+            "file_editing": project_tools["file_editing"],
+            "command_execution": project_tools["command_execution"],
+            "skills": project_tools["skills"],
+            "voice": voice_service,
+            "image_generation": image_generation_service,
+        }
+
+        from AgentCrew.modules.agents.manager import AgentManager, AgentMode
+
+        self.agent_manager = AgentManager.get_instance()
+        self.services["agent_manager"] = self.agent_manager
+
+        self.agent_manager.context_shrink_enabled = global_config.get(
+            "global_settings", {}
+        ).get("auto_context_shrink", True)
+        self.agent_manager.shrink_excluded_list = global_config.get(
+            "global_settings", {}
+        ).get("shrink_excluded", [])
+
+        agent_mode_str = global_config.get("global_settings", {}).get(
+            "agent_mode", "transfer"
+        )
+        try:
+            self.agent_manager.agent_mode = AgentMode(agent_mode_str)
+        except ValueError:
+            self.agent_manager.agent_mode = AgentMode.TRANSFER
+
+        return self.services
+
+    def _setup_web_search(self) -> Any:
+        """Initialize the selected web search provider with optional fallbacks."""
         try:
             web_search_provider = resolve_web_search_provider()
             if web_search_provider == "tavily":
@@ -799,25 +876,10 @@ class ApplicationSetup:
             self._notify(f"\u26a0\ufe0f Web search tools not available: {e!s}")
             search_service = None
 
-        try:
-            from AgentCrew.modules.code_analysis import CodeAnalysisService
+        return search_service
 
-            code_analysis_llm = llm_manager.initialize_auxiliary_service(
-                llm_service, memory_llm
-            )
-            try:
-                code_analysis_service = CodeAnalysisService(
-                    llm_service=code_analysis_llm
-                )
-            except Exception:
-                llm_manager.close_service(code_analysis_llm)
-                raise
-            if own_llms:
-                self._track_standalone_llm(code_analysis_llm)
-        except Exception as e:
-            self._notify(f"\u26a0\ufe0f Code analysis tool not available: {e!s}")
-            code_analysis_service = None
-
+    def _setup_project_tools(self) -> dict[str, Any]:
+        """Initialize optional project tools with the resolved launch trust."""
         try:
             from AgentCrew.modules.browser_automation import BrowserAutomationService
             from AgentCrew.modules.browser_automation.file_transfers import (
@@ -867,6 +929,17 @@ class ApplicationSetup:
             self._notify(f"\u26a0\ufe0f Skills service not available: {e!s}")
             skills_service = None
 
+        return {
+            "browser": browser_automation_service,
+            "file_editing": file_editing_service,
+            "command_execution": command_execution_service,
+            "skills": skills_service,
+        }
+
+    def _setup_media_services(
+        self, with_voice: bool, run_async=None
+    ) -> tuple[Any, Any]:
+        """Initialize image generation and optional voice services."""
         try:
             from AgentCrew.modules.image_generation import ImageGenerationService
 
@@ -917,53 +990,7 @@ class ApplicationSetup:
         if voice_service is not None and run_async is not None:
             voice_service.audio_handler.run_async = run_async
 
-        self.services = {
-            "llm": llm_service,
-            "memory": memory_service,
-            "tool_result_summary": tool_result_summary_service,
-            "llm_service_status": {
-                "Memory extraction": "active" if need_memory else "disabled",
-                "Tool-result summary": (
-                    "disabled"
-                    if not (context_shrink_enabled and tool_result_summary_enabled)
-                    else "active"
-                    if tool_result_summary_service is not None
-                    else "not configured"
-                ),
-            },
-            "clipboard": clipboard_service,
-            "code_analysis": code_analysis_service,
-            "web_search": search_service,
-            "context_persistent": context_service,
-            "browser": browser_automation_service,
-            "file_editing": file_editing_service,
-            "command_execution": command_execution_service,
-            "skills": skills_service,
-            "voice": voice_service,
-            "image_generation": image_generation_service,
-        }
-
-        from AgentCrew.modules.agents.manager import AgentManager, AgentMode
-
-        self.agent_manager = AgentManager.get_instance()
-        self.services["agent_manager"] = self.agent_manager
-
-        self.agent_manager.context_shrink_enabled = global_config.get(
-            "global_settings", {}
-        ).get("auto_context_shrink", True)
-        self.agent_manager.shrink_excluded_list = global_config.get(
-            "global_settings", {}
-        ).get("shrink_excluded", [])
-
-        agent_mode_str = global_config.get("global_settings", {}).get(
-            "agent_mode", "transfer"
-        )
-        try:
-            self.agent_manager.agent_mode = AgentMode(agent_mode_str)
-        except ValueError:
-            self.agent_manager.agent_mode = AgentMode.TRANSFER
-
-        return self.services
+        return image_generation_service, voice_service
 
     def setup_agents(
         self,

@@ -10,6 +10,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import nullcontext
+from dataclasses import dataclass
 from heapq import nsmallest
 from pathlib import Path, PurePosixPath
 
@@ -56,6 +57,17 @@ _SECRETS = re.compile(
 
 def _valid_name(name: object) -> bool:
     return isinstance(name, str) and len(name) <= 64 and bool(_NAME.fullmatch(name))
+
+
+@dataclass(frozen=True)
+class SkillCatalogSnapshot:
+    """Immutable discovery metadata for one preprocessing pass, not activation."""
+
+    entries: tuple[tuple[str, str], ...]
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(name for name, _ in self.entries)
 
 
 class SkillsService:
@@ -396,6 +408,16 @@ class SkillsService:
             self.refresh()
             return self._catalog()
 
+    def get_catalog_snapshot(self) -> SkillCatalogSnapshot:
+        """Discover once and copy ordered metadata while holding the service lock."""
+        with self._lock:
+            self.refresh()
+            return SkillCatalogSnapshot(
+                tuple(
+                    (skill["name"], skill["description"]) for skill in self._catalog()
+                )
+            )
+
     def _catalog(self) -> list[dict]:
         return [
             {"name": s["name"], "description": s["description"]}
@@ -405,21 +427,28 @@ class SkillsService:
             )
         ]
 
-    def catalog_prompt(self, context_tokens: int | None = None) -> str:
-        """Bound the complete metadata prompt, including policy and diagnostics."""
+    def catalog_prompt(
+        self,
+        context_tokens: int | None = None,
+        *,
+        snapshot: SkillCatalogSnapshot | None = None,
+    ) -> str:
+        """Render bounded metadata, refreshing unless a request snapshot is supplied."""
         budget = (
             min(8000, max(0, int(context_tokens * 0.02 * 4)))
             if context_tokens
             else 8000
         )
-        if not self._skills or budget <= len(CATALOG_POLICY) + 80:
+        if snapshot is None:
+            snapshot = self.get_catalog_snapshot()
+        catalog = snapshot.entries
+        if not catalog or budget <= len(CATALOG_POLICY) + 80:
             return ""
         lines = []
         remaining = budget - len(CATALOG_POLICY) - 80
-        catalog = self.get_catalog()
-        for skill in catalog:
-            description = " ".join(skill["description"].split())
-            line = f"- {skill['name']}: {description}\n"
+        for name, description in catalog:
+            description = " ".join(description.split())
+            line = f"- {name}: {description}\n"
             if len(line) <= remaining:
                 lines.append(line)
                 remaining -= len(line)

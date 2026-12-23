@@ -39,6 +39,29 @@ def _gui_application():
     return QApplication(sys.argv)
 
 
+class _MissingA2AProviderError(ValueError):
+    """A2A startup requires a configured LLM provider and API key."""
+
+
+def run_a2a_server_cli(
+    trusted_project_plugins: bool | None = None, **server_options: Any
+) -> None:
+    """Apply the shared Click failure policy to A2A startup and execution."""
+    try:
+        app = AgentCrewApplication(trusted_project_plugins)
+        app.run_server(**server_options)
+    except (click.Abort, click.exceptions.Exit, EOFError):
+        raise
+    except _MissingA2AProviderError as error:
+        raise click.ClickException(
+            "A2A server failed. Configure an LLM provider and its API key."
+        ) from error
+    except Exception as error:
+        raise click.ClickException(
+            f"A2A server failed ({type(error).__name__}). Check the server configuration."
+        ) from error
+
+
 class AgentCrewApplication:
     def __init__(self, trusted_project_plugins: bool | None = None):
         self.config_manager = ConfigManagement()
@@ -311,63 +334,59 @@ class AgentCrewApplication:
     ) -> None:
         from AgentCrew.modules.a2a.server import A2AServer
 
-        try:
-            with self._host_lifecycle() as runner:
-                if not base_url:
-                    base_url = f"http://{host}:{port}"
+        with self._host_lifecycle() as runner:
+            if not base_url:
+                base_url = f"http://{host}:{port}"
 
-                runtime_model = self.setup.resolve_runtime_model(provider, model_id)
-                if runtime_model.provider is None:
-                    raise ValueError(
-                        "No LLM API key found. Please set either ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, DEEPINFRA_API_KEY, TOGETHER_API_KEY, REFUSELESS_API_KEY, or OPENCODE_API_KEY"
-                    )
-
-                need_memory = bool(memory_path)
-                services = self.setup.setup_services(
-                    runtime_model,
-                    memory_llm=memory_llm,
-                    need_memory=need_memory,
-                    reason_effort=reason_effort,
-                    application_owned_llms=True,
-                    run_async=runner.run,
+            runtime_model = self.setup.resolve_runtime_model(provider, model_id)
+            if runtime_model.provider is None:
+                raise _MissingA2AProviderError(
+                    "No LLM API key found. Please set either ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, DEEPINFRA_API_KEY, TOGETHER_API_KEY, REFUSELESS_API_KEY, or OPENCODE_API_KEY"
                 )
 
-                if mcp_config:
-                    os.environ["MCP_CONFIG_PATH"] = mcp_config
+            need_memory = bool(memory_path)
+            services = self.setup.setup_services(
+                runtime_model,
+                memory_llm=memory_llm,
+                need_memory=need_memory,
+                reason_effort=reason_effort,
+                application_owned_llms=True,
+                run_async=runner.run,
+            )
 
-                os.environ["AGENTCREW_DISABLE_GUI"] = "true"
+            if mcp_config:
+                os.environ["MCP_CONFIG_PATH"] = mcp_config
 
-                self.setup.setup_agents(
-                    services,
-                    agent_config,
-                    use_standalone_provider=runtime_model.provider,
-                    runtime_model=runtime_model,
-                    reason_effort=reason_effort,
-                )
+            os.environ["AGENTCREW_DISABLE_GUI"] = "true"
 
-                if self.agent_manager is None:
-                    raise ValueError("Agent manager is not initialized")
+            self.setup.setup_agents(
+                services,
+                agent_config,
+                use_standalone_provider=runtime_model.provider,
+                runtime_model=runtime_model,
+                reason_effort=reason_effort,
+            )
 
-                self.agent_manager.enforce_transfer = False
+            if self.agent_manager is None:
+                raise ValueError("Agent manager is not initialized")
 
-                server = A2AServer(
-                    agent_manager=self.agent_manager,
-                    host=host,
-                    port=port,
-                    base_url=base_url,
-                    api_key=api_key,
-                    store_type=store_type,
-                    store_options=store_options,
-                )
+            self.agent_manager.enforce_transfer = False
 
-                click.echo(f"Starting A2A server on {host}:{port}")
-                click.echo(
-                    f"Available agents: {', '.join(self.agent_manager.agents.keys())}"
-                )
-                runner.run(server.serve())
-        except Exception as e:
-            logger.exception("Failed to run A2A server")
-            click.echo(f"❌ Error: {e!s}", err=True)
+            server = A2AServer(
+                agent_manager=self.agent_manager,
+                host=host,
+                port=port,
+                base_url=base_url,
+                api_key=api_key,
+                store_type=store_type,
+                store_options=store_options,
+            )
+
+            click.echo(f"Starting A2A server on {host}:{port}")
+            click.echo(
+                f"Available agents: {', '.join(self.agent_manager.agents.keys())}"
+            )
+            runner.run(server.serve())
 
     def run_acp(
         self,

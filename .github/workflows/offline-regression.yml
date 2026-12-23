@@ -1,0 +1,39 @@
+name: Offline regression
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+
+jobs:
+  offline-regression:
+    name: Offline regression (Python 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      UV_NO_CACHE: "1"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Provision locked core and development dependencies
+        run: uv sync --frozen --no-default-groups --group dev --python 3.12
+
+      - name: Run guarded offline regressions
+        id: offline-tests
+        shell: bash
+        run: bash verification/run_offline.sh

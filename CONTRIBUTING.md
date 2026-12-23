@@ -29,7 +29,8 @@ We welcome various types of contributions:
 
 ### Prerequisites
 
-- Python 3.8 or higher
+- Python 3.12 or higher (the offline regression check runs on Python 3.12)
+- [uv](https://docs.astral.sh/uv/)
 - Git
 - Basic understanding of AI/LLM concepts (helpful but not required)
 
@@ -45,41 +46,74 @@ We welcome various types of contributions:
 2. **Set up a Python environment:**
 
    ```bash
-   uv sync
-   uv run AgentCrew/main.py chat
+   uv sync --frozen --no-default-groups --group dev --python 3.12
    ```
 
-3. **Configure API Keys** (for testing)
-   - Copy the example configuration file
-   - Add your test API keys (use test/sandbox keys when possible)
+   This provisions the core application and development dependencies from the
+   tracked `uv.lock`, without optional extras. Initial provisioning may access
+   the network; the regression tests below must not.
 
-### Running Tests
+3. **Configure API Keys only for manual provider/integration work**
+   - The offline regression check needs no provider credentials, live services,
+     browser, or application startup.
+   - For manual integration work, copy the example configuration and use
+     test/sandbox keys when possible. Never commit credentials.
+
+### Running Offline Regression Tests
+
+The `Offline regression` workflow runs on every pull request and pushes to
+`main` and `develop`, using Python 3.12 on Ubuntu 24.04. Its stable GitHub check
+name is **`Offline regression (Python 3.12)`**. Dependency provisioning uses the
+frozen tracked lock with core + dev only. Missing verification files, collection
+errors, test failures, and attempted network access fail the check; nothing is
+conditionally skipped.
+
+After provisioning the environment above, run the same command as CI from the
+repository root (Bash required):
 
 ```bash
-# Run all tests
-python -m pytest
-
-# Run specific test file
-python -m pytest tests/test_specific_module.py
-
-# Run with coverage
-python -m pytest --cov=AgentCrew --cov-report=html
+bash verification/run_offline.sh
 ```
+
+To reuse an already-provisioned environment elsewhere, set
+`UV_PROJECT_ENVIRONMENT` to its absolute path before running the command. The
+command does not sync dependencies or update `uv.lock`.
+
+The runner clears inherited environment variables before launching pytest, uses
+fresh temporary HOME/XDG/data and pytest directories, disables pytest's cache,
+bytecode generation, and plugin autoload, and explicitly loads pytest-asyncio.
+An audit hook installed before pytest imports blocks socket network operations
+and fails the run even if a test catches the blocking exception. Local asyncio
+socketpairs remain available. This is an in-process Python network guard, not an
+OS sandbox for native code or child processes; keep fixtures mocked and do not
+launch external programs or live services.
+
+The single explicit offline allowlist lives in `verification/run_offline.sh`.
+Do not run the deprecated `tests/` directory or discover all of `verification/`:
+other verification scripts may require live services, optional dependencies, or
+real user state. Review each fixture's imports and side effects before adding
+its explicit path to the runner.
+
+#### Requiring the check before merging
+
+Adding the workflow does not itself make it mandatory. After its first run, a
+repository administrator should target `main` and `develop` in **Settings →
+Rules → Rulesets** (or classic branch protection under **Settings → Branches**),
+enable **Require status checks to pass**, and select
+**`Offline regression (Python 3.12)`** from GitHub Actions. Keep this job name
+stable and avoid path filters or conditional test skips that could leave the
+required check pending.
 
 ### Code Quality Checks
 
 Before submitting your contribution, ensure your code passes quality checks:
 
 ```bash
-# Code formatting (if using black)
-black AgentCrew/ tests/
-
-# Linting (if using flake8 or ruff)
-flake8 AgentCrew/ tests/
-
-# Type checking (if using mypy)
-mypy AgentCrew/
+uvx ruff check --statistics AgentCrew/ verification/
+uvx ruff format --check AgentCrew/ verification/
 ```
+
+Scope these commands to changed files when working alongside unrelated changes.
 
 ## 🐛 Reporting Issues
 
@@ -168,7 +202,7 @@ For Qt GUI improvements:
 
 - [ ] Fork the repository and create a feature branch
 - [ ] Write clear, descriptive commit messages
-- [ ] Ensure all tests pass
+- [ ] Ensure the offline regression check above passes
 - [ ] Update documentation if needed
 - [ ] Add tests for new functionality
 - [ ] Check that your changes don't break existing features
@@ -200,7 +234,9 @@ For Qt GUI improvements:
 
 ### Test Organization
 
-- Place tests in the `tests/` directory
+- Place reviewed regression fixtures under the relevant `verification/` subdirectory
+- Do not add to or run the deprecated `tests/` directory
+- Add offline-safe fixtures to the `verification/run_offline.sh` allowlist; keep live integration checks separate
 - Mirror the source code structure in test files
 - Use descriptive test names that explain what is being tested
 - Group related tests in test classes

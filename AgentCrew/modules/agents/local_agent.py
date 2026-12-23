@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from AgentCrew.modules.llm import BaseLLMService
     from AgentCrew.modules.llm.model_selection import ModelSelection
     from AgentCrew.modules.llm.reasoning_selection import ReasoningSelection
+    from AgentCrew.modules.skills.service import SkillCatalogSnapshot
 
 
 def _has_message_hooks(registry, point: str, phase: str) -> bool:
@@ -687,7 +688,7 @@ class LocalAgent(BaseAgent):
             user_message, messages, current_response, session_id
         )
 
-    def _refresh_agent_skills(self) -> None:
+    def _refresh_agent_skills(self) -> SkillCatalogSnapshot | None:
         """Refresh skills from disk and update LLM tool definitions if needed.
 
         Handles all state transitions:
@@ -701,16 +702,16 @@ class LocalAgent(BaseAgent):
         if not skills_service or {"skills", "activate_skill"} & self.excluded_tools:
             return
 
-        skills_service.refresh()
-        skill_names = tuple(skills_service.get_skill_names())
+        snapshot = skills_service.get_catalog_snapshot()
+        skill_names = snapshot.names
         changed = skill_names != getattr(self, "_skill_schema_names", None)
         self._skill_schema_names = skill_names
-        has_skills = skills_service.has_skills()
+        has_skills = bool(snapshot.entries)
         has_tool = "activate_skill" in self.tool_definitions
 
         # Quick exit when nothing changed
         if has_skills == has_tool and not changed:
-            return
+            return snapshot
 
         # State changed — update tool definitions
         if has_tool:
@@ -719,11 +720,12 @@ class LocalAgent(BaseAgent):
         if has_skills:
             from AgentCrew.modules.skills.tool import register as register_skills
 
-            register_skills(skills_service, self)
+            register_skills(skills_service, self, snapshot=snapshot)
 
         # Re-sync to LLM only when already past deferred sync
         if not self._defer_tool_registration:
             self._tool_registrar.sync_to_llm()
+        return snapshot
 
     async def _sync_mcp_tools_after_discovery(self) -> None:
         """Final-sync tools after background MCP discovery (bounded, fail-open).
@@ -772,7 +774,7 @@ class LocalAgent(BaseAgent):
             return None
 
         messages = copy.deepcopy(messages)
-        self._refresh_agent_skills()
+        skill_snapshot = self._refresh_agent_skills()
 
         if self._defer_tool_registration:
             await self._sync_mcp_tools_after_discovery()
@@ -815,7 +817,9 @@ class LocalAgent(BaseAgent):
 
         self._context_manager.shrink_tool_results(messages)
         enhancing_messages = messages[:]
-        self._context_manager.enhance_messages(enhancing_messages)
+        self._context_manager.enhance_messages(
+            enhancing_messages, skill_snapshot=skill_snapshot
+        )
         from AgentCrew.modules.utils import VisionPreprocessingUtils
 
         # ── context.build after hook ─────────────────────────────────

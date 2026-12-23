@@ -15,7 +15,7 @@ from .validators import SCRIPT_VALIDATORS
 if TYPE_CHECKING:
     from AgentCrew.modules.agents.local_agent import LocalAgent
 
-    from .service import SkillsService
+    from .service import SkillCatalogSnapshot, SkillsService
 
 _skill_activation: ContextVar[tuple[object, str | None, dict] | None] = ContextVar(
     "agentcrew_skill_activation", default=None
@@ -73,7 +73,12 @@ def compact_skill_results(messages: list) -> None:
         )
 
 
-def get_activate_skill_tool_definition(skills_service: "SkillsService"):
+def get_activate_skill_tool_definition(
+    skills_service: "SkillsService", *, snapshot: "SkillCatalogSnapshot | None" = None
+):
+    names = (
+        skills_service.get_skill_names() if snapshot is None else list(snapshot.names)
+    )
     return {
         "type": "function",
         "function": {
@@ -85,9 +90,7 @@ def get_activate_skill_tool_definition(skills_service: "SkillsService"):
             ),
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "name": {"type": "string", "enum": skills_service.get_skill_names()}
-                },
+                "properties": {"name": {"type": "string", "enum": names}},
                 "required": ["name"],
                 "additionalProperties": False,
             },
@@ -383,12 +386,21 @@ def sync_craft_skill_registration(
     return registered
 
 
-def register(service_instance: "SkillsService", agent=None):
+def register(
+    service_instance: "SkillsService",
+    agent=None,
+    *,
+    snapshot: "SkillCatalogSnapshot | None" = None,
+):
     from AgentCrew.modules.tools.registration import register_tool
 
-    if service_instance.has_skills():
+    if snapshot is None:
+        snapshot = service_instance.get_catalog_snapshot()
+    if snapshot.entries:
         register_tool(
-            lambda: get_activate_skill_tool_definition(service_instance),
+            lambda: get_activate_skill_tool_definition(
+                service_instance, snapshot=snapshot
+            ),
             partial(get_activate_skill_tool_handler, agent=agent),
             service_instance,
             agent,

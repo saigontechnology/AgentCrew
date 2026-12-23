@@ -40,6 +40,8 @@ from .prompt_evolution_coordinator import PromptEvolutionCoordinator
 from .tool_manager import ToolManager
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from AgentCrew.modules.utils.file_handler import FileHandler
 
 
@@ -405,6 +407,50 @@ class MessageHandler:
 
     MAX_EMPTY_RESPONSE_RETRIES = 5
 
+    async def _read_stream_item(
+        self,
+        session: StreamSession,
+        stream_iter: AsyncIterator[tuple[str, str | None, tuple | None]],
+    ) -> tuple[str, str | None, tuple | None]:
+        """Read one item, applying the opening timeout only before the first chunk."""
+        if session.first_chunk_received:
+            return await stream_iter.__anext__()
+        try:
+            next_item = await asyncio.wait_for(
+                stream_iter.__anext__(), timeout=session.first_chunk_timeout
+            )
+        except TimeoutError:
+            session.finalize("timed_out")
+            await self.bus.emit(
+                AppEvents.STREAM_OPEN_TIMEOUT,
+                session_id=session.session_id,
+                timeout=session.first_chunk_timeout,
+            )
+            raise TimeoutError(
+                f"Timed out waiting {session.first_chunk_timeout}s for the model stream to open"
+            )
+        session.mark_streaming()
+        return next_item
+
+    async def _finalize_stream_response(
+        self,
+        response: str,
+        usage: TokenUsage,
+        *,
+        store_memory: bool,
+    ) -> None:
+        """Finalize turn accounting and history before notifying completion hooks."""
+        self._finalize_current_turn(usage, store_memory=store_memory)
+
+        from AgentCrew.modules.events.hook_payloads import ResponseCompleteResult
+        from AgentCrew.modules.events.hooks import HookPoints
+
+        result: ResponseCompleteResult = {
+            "response": response,
+            "memory_stored": store_memory,
+        }
+        await self.hooks.run_after(HookPoints.RESPONSE_COMPLETE, result=result)
+
     async def _run_stream_response(
         self,
         session: StreamSession,
@@ -471,29 +517,9 @@ class MessageHandler:
             self.stream_generator = response_stream
             stream_iter = response_stream.__aiter__()
 
-            async def get_next_stream_item():
-                if session.first_chunk_received:
-                    return await stream_iter.__anext__()
-                try:
-                    next_item = await asyncio.wait_for(
-                        stream_iter.__anext__(), timeout=session.first_chunk_timeout
-                    )
-                except TimeoutError:
-                    session.finalize("timed_out")
-                    await self.bus.emit(
-                        AppEvents.STREAM_OPEN_TIMEOUT,
-                        session_id=session.session_id,
-                        timeout=session.first_chunk_timeout,
-                    )
-                    raise TimeoutError(
-                        f"Timed out waiting {session.first_chunk_timeout}s for the model stream to open"
-                    )
-                session.mark_streaming()
-                return next_item
-
             while True:
                 try:
-                    next_item = await get_next_stream_item()
+                    next_item = await self._read_stream_item(session, stream_iter)
                 except StopAsyncIteration:
                     break
 
@@ -534,25 +560,11 @@ class MessageHandler:
                             AppEvents.RESPONSE_COMPLETED,
                             response=assistant_response,
                         )
-                    self._finalize_current_turn(
+                    await self._finalize_stream_response(
+                        assistant_response,
                         token_usage,
                         store_memory=False,
                     )
-                    # ── response.complete after hook ──────────────
-                    from AgentCrew.modules.events.hook_payloads import (
-                        ResponseCompleteResult,
-                    )
-                    from AgentCrew.modules.events.hooks import HookPoints
-
-                    _rc_result: ResponseCompleteResult = {
-                        "response": assistant_response,
-                        "memory_stored": False,
-                    }
-                    await self.hooks.run_after(
-                        HookPoints.RESPONSE_COMPLETE,
-                        result=_rc_result,
-                    )
-                    # ─────────────────────────────────────────────
                     await self.bus.emit(
                         AppEvents.STREAM_CANCELED,
                         session_id=session.session_id,
@@ -706,24 +718,11 @@ class MessageHandler:
                 response=assistant_response,
             )
 
-            self._finalize_current_turn(
+            await self._finalize_stream_response(
+                assistant_response,
                 token_usage,
                 store_memory=True,
             )
-
-            # ── response.complete after hook ────────────────────
-            from AgentCrew.modules.events.hook_payloads import ResponseCompleteResult
-            from AgentCrew.modules.events.hooks import HookPoints
-
-            _rc_result: ResponseCompleteResult = {
-                "response": assistant_response,
-                "memory_stored": True,
-            }
-            await self.hooks.run_after(
-                HookPoints.RESPONSE_COMPLETE,
-                result=_rc_result,
-            )
-            # ─────────────────────────────────────────────────────
 
             if not tool_loop_guard.tools_enabled:
                 self.agent_manager.defered_transfer = ""
@@ -811,23 +810,11 @@ class MessageHandler:
                     AppEvents.RESPONSE_COMPLETED,
                     response=assistant_response,
                 )
-            self._finalize_current_turn(
+            await self._finalize_stream_response(
+                assistant_response,
                 token_usage,
                 store_memory=False,
             )
-            # ── response.complete after hook ────────────────────
-            from AgentCrew.modules.events.hook_payloads import ResponseCompleteResult
-            from AgentCrew.modules.events.hooks import HookPoints
-
-            _rc_result: ResponseCompleteResult = {
-                "response": assistant_response,
-                "memory_stored": False,
-            }
-            await self.hooks.run_after(
-                HookPoints.RESPONSE_COMPLETE,
-                result=_rc_result,
-            )
-            # ─────────────────────────────────────────────────────
             await self.bus.emit(
                 AppEvents.STREAM_CANCELED,
                 session_id=session.session_id,

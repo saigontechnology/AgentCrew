@@ -249,6 +249,7 @@ class TurnExecutor:
                     result.tool_use,
                     result.result,
                     result.is_error,
+                    is_rejected=result.is_rejected,
                 )
             parallel_buffer = []
 

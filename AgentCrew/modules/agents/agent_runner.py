@@ -184,29 +184,27 @@ async def _run_agent_loop(
 
     parallel_buffer: list[dict[str, Any]] = []
 
+    async def flush_parallel() -> None:
+        if not parallel_buffer:
+            return
+        results = await execute_tools_in_parallel(
+            parallel_buffer, agent.execute_tool_call
+        )
+        for result in results:
+            message = agent.format_message(
+                MessageType.ToolResult, result.to_message_data()
+            )
+            if message:
+                history.append(message)
+        parallel_buffer.clear()
+
     for index, tool_use in enumerate(tool_uses):
         if progress_callback is not None:
             await progress_callback("tool", tool_use["name"])
         # --- Validate each tool exactly once before dispatch --------------
         error_text = tool_round.errors[index] or agent.validate_tool_use(tool_use)
         if error_text is not None:
-            # Flush buffered valid tools first to preserve order
-            if parallel_buffer:
-                results = await execute_tools_in_parallel(
-                    parallel_buffer, agent.execute_tool_call
-                )
-                for r in results:
-                    msg = agent.format_message(
-                        MessageType.ToolResult,
-                        {
-                            "tool_use": r.tool_use,
-                            "tool_result": r.result,
-                            "is_error": r.is_error,
-                        },
-                    )
-                    if msg:
-                        history.append(msg)
-                parallel_buffer = []
+            await flush_parallel()
             error_msg = agent.format_message(
                 MessageType.ToolResult,
                 {
@@ -220,22 +218,7 @@ async def _run_agent_loop(
             continue
 
         if is_sequential_tool(tool_use["name"]):
-            if parallel_buffer:
-                results = await execute_tools_in_parallel(
-                    parallel_buffer, agent.execute_tool_call
-                )
-                for r in results:
-                    msg = agent.format_message(
-                        MessageType.ToolResult,
-                        {
-                            "tool_use": r.tool_use,
-                            "tool_result": r.result,
-                            "is_error": r.is_error,
-                        },
-                    )
-                    if msg:
-                        history.append(msg)
-                parallel_buffer = []
+            await flush_parallel()
 
             try:
                 tool_result = await agent.execute_tool_call(tool_use)
@@ -275,21 +258,7 @@ async def _run_agent_loop(
         else:
             parallel_buffer.append(tool_use)
 
-    if parallel_buffer:
-        results = await execute_tools_in_parallel(
-            parallel_buffer, agent.execute_tool_call
-        )
-        for r in results:
-            msg = agent.format_message(
-                MessageType.ToolResult,
-                {
-                    "tool_use": r.tool_use,
-                    "tool_result": r.result,
-                    "is_error": r.is_error,
-                },
-            )
-            if msg:
-                history.append(msg)
+    await flush_parallel()
 
     tool_round.raise_if_terminal()
     return await _run_agent_loop(

@@ -11,6 +11,8 @@ from loguru import logger
 from .message_metadata import get_context_usage, is_tool_loop_recovery
 
 if TYPE_CHECKING:
+    from AgentCrew.modules.skills.service import SkillCatalogSnapshot
+
     from .local_agent import LocalAgent
 
 SHRINK_LENGTH_THRESHOLD = 10
@@ -292,7 +294,9 @@ class AgentContextManager:
     def __init__(self, agent: LocalAgent) -> None:
         self._agent = agent
 
-    def build_adaptive_context(self) -> list[str]:
+    def build_adaptive_context(
+        self, *, skill_snapshot: SkillCatalogSnapshot | None = None
+    ) -> list[str]:
         """Build the adaptive behavior dict (cwd, git branch, open files, etc.)."""
 
         agent = self._agent
@@ -314,17 +318,20 @@ You must analyze and plan out the steps then execute it with your available tool
         skills_service = agent.services.get("skills")
         if (
             skills_service
-            and skills_service.has_skills()
             and "skills" not in agent.excluded_tools
             and "activate_skill" not in agent.excluded_tools
         ):
-            from AgentCrew.modules.llm.model_registry import ModelRegistry
+            if skill_snapshot is None:
+                skill_snapshot = skills_service.get_catalog_snapshot()
+            if skill_snapshot.entries:
+                from AgentCrew.modules.llm.model_registry import ModelRegistry
 
-            catalog = skills_service.catalog_prompt(
-                ModelRegistry.get_model_limit(agent.get_model())
-            )
-            if catalog:
-                adaptive_messages.append(catalog)
+                catalog = skills_service.catalog_prompt(
+                    ModelRegistry.get_model_limit(agent.get_model()),
+                    snapshot=skill_snapshot,
+                )
+                if catalog:
+                    adaptive_messages.append(catalog)
 
         from AgentCrew.modules.memory.context_persistent import (
             ContextPersistenceService,
@@ -392,7 +399,12 @@ You must analyze and plan out the steps then execute it with your available tool
             logger.warning(f"Failed to get directory structure: {e}")
             return ""
 
-    def enhance_messages(self, final_messages: list[dict[str, Any]]) -> None:
+    def enhance_messages(
+        self,
+        final_messages: list[dict[str, Any]],
+        *,
+        skill_snapshot: SkillCatalogSnapshot | None = None,
+    ) -> None:
         """Inject system prompt and adaptive context into the message list in place."""
         agent = self._agent
 
@@ -410,7 +422,7 @@ You must analyze and plan out the steps then execute it with your available tool
         if is_tool_loop_recovery(final_messages[last_user_index]):
             return
 
-        adaptive_messages = self.build_adaptive_context()
+        adaptive_messages = self.build_adaptive_context(skill_snapshot=skill_snapshot)
         is_user_request = len(
             final_messages[last_user_index].get("content", [])
         ) > 0 and (

@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -6,6 +7,9 @@ from typing import Any
 from AgentCrew.modules.events.hooks import CancelOperation
 
 _trace_collector: Any = None
+
+MAX_PARALLEL_TOOLS = 8
+MAX_PARALLEL_DELEGATES = 4
 
 
 SEQUENTIAL_TOOLS = frozenset(
@@ -58,48 +62,90 @@ class ToolResult:
     resolved_name: str | None = None
     resolved_input: dict[str, Any] | None = None
 
+    def to_message_data(self) -> dict[str, Any]:
+        """Preserve execution classification at message-formatting boundaries."""
+        return {
+            "tool_use": self.tool_use,
+            "tool_result": self.result,
+            "is_error": self.is_error,
+            "is_rejected": self.is_rejected,
+        }
+
 
 async def execute_tools_in_parallel(
     tool_uses: list[dict[str, Any]],
     executor: Callable[[dict], Awaitable[Any]],
 ) -> list[ToolResult]:
-    if _trace_collector is not None:
-        collector = _trace_collector
-        batch = collector.next_batch()
-        executions = [
-            collector.execute_in_batch(
-                lambda tool: _safe_execute(executor, tool), tool, batch, ordinal
-            )
-            for ordinal, tool in enumerate(tool_uses)
-        ]
-        if len(executions) == 1:
-            return [await executions[0]]
-        return list(await asyncio.gather(*executions))
-    if len(tool_uses) == 1:
-        return [await _safe_execute(executor, tool_uses[0])]
+    async def execute(tool_use: dict[str, Any]) -> ToolResult:
+        return await _safe_execute(executor, tool_use)
 
-    tasks = [_safe_execute(executor, tu) for tu in tool_uses]
-    return list(await asyncio.gather(*tasks))
+    return await _execute_tool_batch(tool_uses, execute)
 
 
 async def execute_tool_tasks_in_parallel(
     tool_uses: list[dict[str, Any]],
     executor: Callable[[dict[str, Any]], Awaitable[ToolResult]],
 ) -> list[ToolResult]:
-    if _trace_collector is not None:
-        collector = _trace_collector
-        batch = collector.next_batch()
-        executions = [
-            collector.execute_in_batch(executor, tool, batch, ordinal)
-            for ordinal, tool in enumerate(tool_uses)
-        ]
-        if len(executions) == 1:
-            return [await executions[0]]
-        return list(await asyncio.gather(*executions))
-    if len(tool_uses) == 1:
-        return [await executor(tool_uses[0])]
+    return await _execute_tool_batch(tool_uses, executor)
 
-    return list(await asyncio.gather(*(executor(tool_use) for tool_use in tool_uses)))
+
+async def _execute_tool_batch(
+    tool_uses: list[dict[str, Any]],
+    executor: Callable[[dict[str, Any]], Awaitable[ToolResult]],
+) -> list[ToolResult]:
+    """Roll a bounded, batch-local window with a separate delegate allowance."""
+    collector = _trace_collector
+    batch = collector.next_batch() if collector is not None else None
+
+    async def execute(tool_use: dict[str, Any], ordinal: int) -> ToolResult:
+        if collector is not None:
+            return await collector.execute_in_batch(executor, tool_use, batch, ordinal)
+        return await executor(tool_use)
+
+    if len(tool_uses) == 1:
+        return [await execute(tool_uses[0], 0)]
+
+    ordinary: deque[tuple[int, dict[str, Any]]] = deque()
+    delegates: deque[tuple[int, dict[str, Any]]] = deque()
+    for ordinal, tool_use in enumerate(tool_uses):
+        queue = delegates if tool_use.get("name") == "delegate" else ordinary
+        queue.append((ordinal, tool_use))
+
+    in_flight: dict[asyncio.Task[ToolResult], tuple[int, bool]] = {}
+    results: dict[int, ToolResult] = {}
+    active_delegates = 0
+    try:
+        while ordinary or delegates or in_flight:
+            while len(in_flight) < MAX_PARALLEL_TOOLS:
+                delegate_ready = (
+                    bool(delegates) and active_delegates < MAX_PARALLEL_DELEGATES
+                )
+                if delegate_ready and (not ordinary or delegates[0][0] < ordinary[0][0]):
+                    ordinal, tool_use = delegates.popleft()
+                    is_delegate = True
+                elif ordinary:
+                    ordinal, tool_use = ordinary.popleft()
+                    is_delegate = False
+                else:
+                    break
+                task = asyncio.create_task(execute(tool_use, ordinal))
+                in_flight[task] = (ordinal, is_delegate)
+                active_delegates += is_delegate
+
+            done, _ = await asyncio.wait(in_flight, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                ordinal, _ = in_flight[task]
+                results[ordinal] = task.result()
+            for task in done:
+                _, is_delegate = in_flight.pop(task)
+                active_delegates -= is_delegate
+    finally:
+        for task in in_flight:
+            task.cancel()
+        if in_flight:
+            await asyncio.gather(*in_flight, return_exceptions=True)
+
+    return [results[ordinal] for ordinal in range(len(tool_uses))]
 
 
 async def _safe_execute(
