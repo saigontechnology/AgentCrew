@@ -315,7 +315,7 @@ def register(service_instance=None, agent=None):
         agent,
     )
     if not hasattr(service_instance, "crawl"):
-        # Keenable has search and fetch but no crawl
+        # Only Tavily has crawl
         return
     register_tool(
         get_web_crawl_tool_definition,

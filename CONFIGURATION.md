@@ -193,10 +193,11 @@ They can also be set directly as environment variables.
 | `GITHUB_COPILOT_API_KEY` | GitHub Copilot provider credential. Use `agentcrew copilot-auth` for the supported Copilot login flow. |
 | `FIREWORKS_API_KEY` | Fireworks AI provider credential. |
 | `REFUSELESS_API_KEY` | Refuseless OpenAI-compatible chat provider credential. |
-| `TAVILY_API_KEY` | Tavily web-search feature credential; not an LLM provider credential. Takes first priority when `WEB_SEARCH_PROVIDER` is unset (`tavily` > `firecrawl` > `keenable`). |
-| `WEB_SEARCH_PROVIDER` | Optional explicit search provider override (`tavily`, `firecrawl`, or `keenable`). When unset, AgentCrew picks by configured key priority (`TAVILY_API_KEY` -> `FIRECRAWL_API_KEY` -> `KEENABLE_API_KEY`), defaulting to keyless [Firecrawl](https://firecrawl.dev) when no search API key is set. `crawl_website` is only available with Tavily. |
+| `TAVILY_API_KEY` | Tavily web-search feature credential; not an LLM provider credential. Takes first priority when `WEB_SEARCH_PROVIDER` is unset (`tavily` > `firecrawl` > `keenable` > `searchapi`). |
+| `WEB_SEARCH_PROVIDER` | Optional explicit search provider override (`tavily`, `firecrawl`, `keenable`, or `searchapi`). When unset, AgentCrew picks by configured key priority (`TAVILY_API_KEY` -> `FIRECRAWL_API_KEY` -> `KEENABLE_API_KEY` -> `SEARCHAPI_API_KEY`), defaulting to keyless [Firecrawl](https://firecrawl.dev) when no search API key is set. `crawl_website` is only available with Tavily. |
 | `FIRECRAWL_API_KEY` | Optional [Firecrawl](https://firecrawl.dev) key for higher rate limits on `search_web` and `fetch_webpage` (second in key priority after `TAVILY_API_KEY`). With a key, the same key also reaches data providers through [Firecrawl Alexandria](https://alexandria.firecrawl.dev/benchmarks/company-enrichment). |
 | `KEENABLE_API_KEY` | Optional [Keenable](https://keenable.ai) key for `search_web` and `fetch_webpage` (third in key priority after `TAVILY_API_KEY` and `FIRECRAWL_API_KEY`; works keyless when `WEB_SEARCH_PROVIDER=keenable`). |
+| `SEARCHAPI_API_KEY` | Optional [SearchApi](https://www.searchapi.io/docs/google) key for Google results in `search_web` (fourth in key priority). SearchApi has no page fetch, so `fetch_webpage` uses Firecrawl, with `FIRECRAWL_API_KEY` when set. |
 | `VOYAGE_API_KEY` | Voyage embedding credential for the normal memory path. |
 | `ELEVENLABS_API_KEY` | ElevenLabs voice-synthesis credential. |
 | `CURSOR_API_KEY` | Cursor Agent SDK credential. It can also be set directly in the environment. |

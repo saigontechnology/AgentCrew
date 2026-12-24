@@ -57,6 +57,7 @@ result = pytest.main([
     "verification/runtime/test_skill_snapshot.py",
     "verification/runtime/test_stream_response.py",
     "verification/runtime/test_setup_services.py",
+    "verification/web_search/test_searchapi_service.py",
 ])
 if network_attempts:
     print(
