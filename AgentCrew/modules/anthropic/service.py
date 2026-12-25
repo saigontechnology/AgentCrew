@@ -285,7 +285,7 @@ class AnthropicService(BaseLLMService):
                     claude_msg["content"] = [tool_result]
                 else:
                     # Regular content
-                    if msg["content"] is str:
+                    if isinstance(msg["content"], str):
                         claude_msg["content"] = [
                             {"type": "text", "text": msg["content"]}
                         ]
@@ -293,6 +293,24 @@ class AnthropicService(BaseLLMService):
                         claude_msg["content"] = self._convert_content_to_claude_format(
                             msg["content"]
                         )
+
+            # Anthropic rejects empty/whitespace-only text blocks
+            content = claude_msg.get("content")
+            if isinstance(content, list):
+                content = [
+                    b
+                    for b in content
+                    if not (
+                        isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and not str(b.get("text", "")).strip()
+                    )
+                ]
+                if not content:
+                    content = [{"type": "text", "text": "(empty)"}]
+                claude_msg["content"] = content
+            elif isinstance(content, str) and not content.strip():
+                claude_msg["content"] = [{"type": "text", "text": "(empty)"}]
 
             self._validate_message_content(
                 claude_msg["role"], claude_msg.get("content")
