@@ -234,9 +234,61 @@ class AnthropicService(BaseLLMService):
                     )
                 AnthropicService._validate_message_content(role, block.get("content"))
 
+    @staticmethod
+    def _is_replayable_thinking(block: Any) -> bool:
+        """A thinking block can only be replayed with its own text and signature."""
+        if not isinstance(block, dict):
+            return False
+        if block.get("type") == "redacted_thinking":
+            return bool(block.get("data"))
+        return bool(
+            str(block.get("thinking", "")).strip()
+            and isinstance(block.get("signature"), str)
+            and block["signature"]
+        )
+
+    @classmethod
+    def _sanitize_thinking_blocks(
+        cls, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Remove thinking blocks Anthropic would reject with an invalid signature.
+
+        Signatures are bound to the exact thinking text, model and account, so
+        blocks that are unsigned, empty, or produced by another provider or model
+        cannot be validated. Thinking from turns before the latest user message is
+        ignored by the API, so it is dropped. Only the current tool-use turn keeps
+        its signed blocks.
+        """
+        last_user_idx = -1
+        for idx, msg in enumerate(messages):
+            if msg.get("role") in ("user", "consolidated"):
+                last_user_idx = idx
+
+        sanitized: list[dict[str, Any]] = []
+        for idx, msg in enumerate(messages):
+            content = msg.get("content")
+            if msg.get("role") != "assistant" or not isinstance(content, list):
+                sanitized.append(msg)
+                continue
+            kept = []
+            for block in content:
+                is_thinking = isinstance(block, dict) and block.get("type") in (
+                    "thinking",
+                    "redacted_thinking",
+                )
+                if is_thinking and (
+                    idx < last_user_idx or not cls._is_replayable_thinking(block)
+                ):
+                    continue
+                kept.append(block)
+            if len(kept) != len(content):
+                msg = {**msg, "content": kept}
+            sanitized.append(msg)
+        return sanitized
+
     def _convert_internal_format(self, messages: list[dict[str, Any]]) -> Any:
         claude_messages = []
-        for msg in messages:
+        for msg in self._sanitize_thinking_blocks(messages):
             claude_msg = {"role": msg.get("role", "")}
             if claude_msg["role"] == "tool" or claude_msg["role"] == "consolidated":
                 claude_msg["role"] = "user"
