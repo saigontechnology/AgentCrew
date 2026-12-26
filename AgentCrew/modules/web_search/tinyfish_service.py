@@ -27,6 +27,9 @@ class TinyfishSearchService:
         self.api_key = (os.getenv("TINYFISH_API_KEY") or "").strip()
         if not self.api_key:
             raise ValueError("TINYFISH_API_KEY not found in environment variables")
+        # http.client quotes a bad header value, key included, in its error
+        if any(c.isspace() or not c.isprintable() for c in self.api_key):
+            raise ValueError("TINYFISH_API_KEY contains spaces or control characters")
         self.timeout = timeout
 
     def _headers(self) -> dict[str, str]:

@@ -852,8 +852,8 @@ class ApplicationSetup:
 
     def _setup_web_search(self) -> Any:
         """Initialize the selected web search provider with optional fallbacks."""
+        web_search_provider = resolve_web_search_provider()
         try:
-            web_search_provider = resolve_web_search_provider()
             if web_search_provider == "tavily":
                 from AgentCrew.modules.web_search import TavilySearchService
 
@@ -871,6 +871,13 @@ class ApplicationSetup:
 
                 search_service = FirecrawlSearchService()
         except ValueError as e:
+            if web_search_provider == "tinyfish":
+                self._notify(
+                    f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
+                    "   Create a TinyFish API key at https://agent.tinyfish.ai/api-keys\n"
+                    "   and set it via the TINYFISH_API_KEY environment variable or config.json."
+                )
+                return None
             self._notify(
                 f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
                 "   Without web search, agents cannot look up current information, recent events,\n"

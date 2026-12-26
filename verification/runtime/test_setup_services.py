@@ -276,6 +276,16 @@ def test_optional_failures_do_not_stop_other_services(startup, monkeypatch, name
         h.manager.close_service.assert_not_called()
 
 
+def test_missing_tinyfish_key_points_to_tinyfish(startup, monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "tinyfish")
+    startup.errors["search.tinyfish"] = ValueError("TINYFISH_API_KEY not found in environment variables")
+    services = startup.run(need_memory=False)
+    assert services["web_search"] is None
+    assert len(startup.notices) == 1
+    assert "https://agent.tinyfish.ai/api-keys" in startup.notices[0]
+    assert "tavily" not in startup.notices[0].lower()
+
+
 @pytest.mark.parametrize("shrink,summary", [(False, True), (True, False), (False, False)])
 def test_disabled_optional_work_is_not_imported(startup, monkeypatch, shrink, summary):
     h = startup

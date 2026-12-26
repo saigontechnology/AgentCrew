@@ -155,19 +155,23 @@ class TinyfishSearchServiceTest(unittest.IsolatedAsyncioTestCase):
             service.format_search_results(results).startswith("Search error")
         )
 
-    def test_search_error_does_not_echo_the_key(self):
-        service = self.make_service()
-        error = urllib.error.HTTPError(
-            "https://api.search.tinyfish.ai/?query=python",
-            401,
-            "Unauthorized",
-            {},
-            None,
-        )
-        with patch("urllib.request.urlopen", side_effect=error):
-            results = service.search("python")
+    def test_a_key_with_inner_whitespace_is_refused_without_echoing_it(self):
+        for bad in ("tf-SECRET\nabc", "tf-SECRET abc", "tf-SECRET\x00abc"):
+            with self.assertRaises(ValueError) as caught:
+                self.make_service(api_key=bad)
+            self.assertNotIn("SECRET", str(caught.exception))
 
-        self.assertNotIn("tf-test-key", results["error"])
+    async def test_errors_never_carry_the_key(self):
+        service = self.make_service()
+        error = urllib.error.URLError("boom")
+        with patch("urllib.request.urlopen", side_effect=error):
+            search = await get_web_search_tool_handler(service)(query="python")
+            fetch = await get_web_extract_tool_handler(service)(
+                url="https://python.org/"
+            )
+
+        self.assertNotIn("tf-test-key", search)
+        self.assertNotIn("tf-test-key", fetch)
 
     async def test_search_handler_formats_results(self):
         service = self.make_service()
