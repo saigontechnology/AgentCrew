@@ -29,7 +29,7 @@ def startup(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENTCREW_PERSISTENCE_DIR", str(tmp_path / "persistents"))
     for key in (
         "WEB_SEARCH_PROVIDER", "TAVILY_API_KEY", "FIRECRAWL_API_KEY",
-        "KEENABLE_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+        "KEENABLE_API_KEY", "TINYFISH_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
         "DEEPINFRA_API_KEY", "ELEVENLABS_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -95,7 +95,7 @@ def startup(monkeypatch, tmp_path):
         module(name, **{attribute: factory(name)})
     module("web_search", **{
         f"{provider}SearchService": factory(f"search.{provider.lower()}")
-        for provider in ("Tavily", "Keenable", "Firecrawl")
+        for provider in ("Tavily", "Keenable", "Firecrawl", "Tinyfish")
     })
     module("command_execution", CommandExecutionService=SimpleNamespace(
         get_instance=factory("command_execution")
@@ -238,7 +238,7 @@ def test_success_preserves_order_registration_trust_and_ownership(
     assert not h.notices
 
 
-@pytest.mark.parametrize("provider", ["tavily", "keenable", "firecrawl"])
+@pytest.mark.parametrize("provider", ["tavily", "keenable", "firecrawl", "tinyfish"])
 def test_search_provider_selection(startup, monkeypatch, provider):
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", provider)
     services = startup.run(need_memory=False)
