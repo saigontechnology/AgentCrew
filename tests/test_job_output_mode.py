@@ -59,6 +59,7 @@ def job_setup(monkeypatch):
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
     monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
     monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
+    monkeypatch.delenv("TINYFISH_API_KEY", raising=False)
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", "tavily")
     monkeypatch.delenv(OUTPUT_MODE_ENV, raising=False)
 

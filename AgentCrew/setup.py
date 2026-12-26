@@ -59,13 +59,14 @@ PROVIDER_LIST = [
 def resolve_web_search_provider() -> str:
     """Resolve the active web search provider from environment configuration.
 
-    An explicit ``WEB_SEARCH_PROVIDER`` value (``tavily``, ``firecrawl``, or
-    ``keenable``) always takes precedence. Otherwise, configured API keys are
-    checked in priority order: Tavily -> Firecrawl -> Keenable. When no search
-    API key is configured, Firecrawl is used as the keyless default.
+    An explicit ``WEB_SEARCH_PROVIDER`` value (``tavily``, ``firecrawl``,
+    ``keenable``, or ``tinyfish``) always takes precedence. Otherwise, configured
+    API keys are checked in priority order: Tavily -> Firecrawl -> Keenable ->
+    TinyFish. When no search API key is configured, Firecrawl is used as the
+    keyless default.
     """
     explicit = os.getenv("WEB_SEARCH_PROVIDER", "").strip().lower()
-    if explicit in {"tavily", "firecrawl", "keenable"}:
+    if explicit in {"tavily", "firecrawl", "keenable", "tinyfish"}:
         return explicit
     if os.getenv("TAVILY_API_KEY", "").strip():
         return "tavily"
@@ -73,6 +74,8 @@ def resolve_web_search_provider() -> str:
         return "firecrawl"
     if os.getenv("KEENABLE_API_KEY", "").strip():
         return "keenable"
+    if os.getenv("TINYFISH_API_KEY", "").strip():
+        return "tinyfish"
     return "firecrawl"
 
 
@@ -492,6 +495,7 @@ class ApplicationSetup:
             "TAVILY_API_KEY",
             "KEENABLE_API_KEY",
             "FIRECRAWL_API_KEY",
+            "TINYFISH_API_KEY",
             "VOYAGE_API_KEY",
             "ELEVENLABS_API_KEY",
             "CURSOR_API_KEY",
@@ -848,8 +852,8 @@ class ApplicationSetup:
 
     def _setup_web_search(self) -> Any:
         """Initialize the selected web search provider with optional fallbacks."""
+        web_search_provider = resolve_web_search_provider()
         try:
-            web_search_provider = resolve_web_search_provider()
             if web_search_provider == "tavily":
                 from AgentCrew.modules.web_search import TavilySearchService
 
@@ -858,11 +862,22 @@ class ApplicationSetup:
                 from AgentCrew.modules.web_search import KeenableSearchService
 
                 search_service = KeenableSearchService()
+            elif web_search_provider == "tinyfish":
+                from AgentCrew.modules.web_search import TinyfishSearchService
+
+                search_service = TinyfishSearchService()
             else:
                 from AgentCrew.modules.web_search import FirecrawlSearchService
 
                 search_service = FirecrawlSearchService()
         except ValueError as e:
+            if web_search_provider == "tinyfish":
+                self._notify(
+                    f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
+                    "   Create a TinyFish API key at https://agent.tinyfish.ai/api-keys\n"
+                    "   and set it via the TINYFISH_API_KEY environment variable or config.json."
+                )
+                return None
             self._notify(
                 f"\u26a0\ufe0f Web search tools not available: {e!s}\n"
                 "   Without web search, agents cannot look up current information, recent events,\n"
