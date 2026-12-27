@@ -370,6 +370,28 @@ class AnthropicService(BaseLLMService):
             claude_messages.append(claude_msg)
         return claude_messages
 
+    @staticmethod
+    def _format_refusal_message(message: Any) -> str:
+        """Describe an API refusal, including the reason when the API provides one."""
+        details = []
+        stop_details = getattr(message, "stop_details", None)
+        category = getattr(stop_details, "category", None)
+        explanation = getattr(stop_details, "explanation", None)
+        if category:
+            details.append(f"category: {category}")
+        if explanation:
+            details.append(f"reason: {explanation}")
+        message_id = getattr(message, "id", None)
+        if isinstance(message_id, str) and message_id:
+            details.append(f"message id: {message_id}")
+        text = (
+            "Request has been refused. Please create new conversation or "
+            "rollback to older message."
+        )
+        if details:
+            text += f" ({'; '.join(details)})"
+        return text
+
     def process_stream_chunk(
         self,
         chunk,
@@ -431,9 +453,7 @@ class AnthropicService(BaseLLMService):
                 hasattr(chunk.message, "stop_reason")
                 and chunk.message.stop_reason == "refusal"
             ):
-                raise ValueError(
-                    "Request has been refused. Please create new conversation or rollback to older message."
-                )
+                raise ValueError(self._format_refusal_message(chunk.message))
 
             elif (
                 hasattr(chunk.message, "stop_reason")
