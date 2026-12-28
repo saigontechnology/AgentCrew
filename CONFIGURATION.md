@@ -836,6 +836,16 @@ export OPENAI_API_KEY="YOUR_OPENAI_API_KEY"
 
 ### A2A Server Authentication
 
+`agentcrew a2a-server` binds to `127.0.0.1` by default. It runs agent tools
+without the interactive chat approval prompt used by console and GUI. Browser
+file uploads, dialog responses, and download cancellations still require
+one-time approval from a live interactive console or GUI and fail closed in A2A
+server mode.
+
+Set `--api-key` or `A2A_SERVER_API_KEY` for any non-localhost bind. Without it,
+anyone who can reach the port can ask an agent to run its tools. The Docker CLI
+keeps `0.0.0.0` so published container ports work; that is a non-localhost bind.
+
 ```bash
 A2A_SERVER_API_KEY="YOUR_A2A_SERVER_API_KEY" agentcrew a2a-server --host 127.0.0.1 --port 41241
 ```

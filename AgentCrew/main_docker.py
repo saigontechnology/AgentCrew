@@ -120,8 +120,18 @@ def chat(
     )
 
 
+# Docker CLI stays on 0.0.0.0 so published ports work, unlike the host CLI.
+# Set --api-key when the port is reachable outside the container.
 @cli.command()
-@click.option("--host", default="0.0.0.0", help="Host to bind the server to")
+@click.option(
+    "--host",
+    default="0.0.0.0",
+    help=(
+        "Host to bind the server to. Unlike the host CLI, the Docker CLI "
+        "stays on 0.0.0.0 so published ports work. Set --api-key when the "
+        "port is reachable outside the container."
+    ),
+)
 @click.option("--port", default=41241, help="Port to bind the server to")
 @click.option("--base-url", default=None, help="Base URL for agent endpoints")
 @common_options

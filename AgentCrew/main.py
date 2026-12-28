@@ -450,7 +450,14 @@ def chat(
 
 
 @cli.command()
-@click.option("--host", default="0.0.0.0", help="Host to bind the server to")
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    help=(
+        "Host to bind the server to. The default is localhost. "
+        "A non-localhost bind should use --api-key."
+    ),
+)
 @click.option("--port", default=41241, help="Port to bind the server to")
 @click.option("--base-url", default=None, help="Base URL for agent endpoints")
 @common_options

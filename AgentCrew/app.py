@@ -318,7 +318,7 @@ class AgentCrewApplication:
 
     def run_server(
         self,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         port: int = 41241,
         base_url: str | None = None,
         provider: str | None = None,

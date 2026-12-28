@@ -2,6 +2,7 @@
 
 import asyncio
 import builtins
+import inspect
 import os
 import socket
 import sys
@@ -16,7 +17,9 @@ from click.testing import CliRunner
 from loguru import logger
 
 ROOT = Path(__file__).resolve().parents[2]
-DIAGNOSTIC = "Error: A2A server failed (RuntimeError). Check the server configuration.\n"
+DIAGNOSTIC = (
+    "Error: A2A server failed (RuntimeError). Check the server configuration.\n"
+)
 MISSING_PROVIDER_DIAGNOSTIC = (
     "Error: A2A server failed. Configure an LLM provider and its API key.\n"
 )
@@ -99,6 +102,7 @@ def runtime(tmp_path, monkeypatch):
     server_factory = Mock(return_value=server)
     cleanup = Mock(side_effect=lambda: events.append("mcp-cleanup"))
     logs = Mock()
+    a2a_server_cls = server_code.A2AServer
     monkeypatch.setattr(app_code, "logger", logs)
     monkeypatch.setattr(app_code, "ConfigManagement", config_factory)
     monkeypatch.setattr(app_code, "ApplicationSetup", setup_factory)
@@ -115,6 +119,7 @@ def runtime(tmp_path, monkeypatch):
         setup_factory=setup_factory,
         server=server,
         server_factory=server_factory,
+        a2a_server_cls=a2a_server_cls,
         cleanup=cleanup,
         events=events,
         logs=logs,
@@ -254,7 +259,9 @@ def test_cli_missing_provider_preserves_typed_cause(cli_module, runtime):
     cause = result.exception.__cause__
     assert isinstance(cause, runtime.app_code._MissingA2AProviderError)
     assert isinstance(cause, ValueError)
-    assert f"Error: {result.exception.format_message()}\n" == MISSING_PROVIDER_DIAGNOSTIC
+    assert (
+        f"Error: {result.exception.format_message()}\n" == MISSING_PROVIDER_DIAGNOSTIC
+    )
     runtime.setup.setup_services.assert_not_called()
     runtime.setup.shutdown.assert_awaited_once()
     runtime.cleanup.assert_called_once()
@@ -374,10 +381,14 @@ def test_primary_error_survives_both_cleanup_failures(cli_module, runtime, stand
         assert isinstance(result.exception, click.ClickException)
         assert result.exception.__cause__ is primary
     for detail in (
-        "primary-private-value", "secondary-private-value", "manager-private-value"
+        "primary-private-value",
+        "secondary-private-value",
+        "manager-private-value",
     ):
         assert detail not in result.output
-    runtime.logs.exception.assert_any_call("Host shutdown failed after an operation error")
+    runtime.logs.exception.assert_any_call(
+        "Host shutdown failed after an operation error"
+    )
     runtime.logs.exception.assert_any_call(
         "Host manager cleanup failed after an operation error"
     )
@@ -444,3 +455,27 @@ def test_cli_preserves_cancellation(cli_module, runtime):
     assert caught.value is cancelled
     runtime.setup.shutdown.assert_awaited_once()
     runtime.cleanup.assert_called_once()
+
+
+def test_a2a_host_defaults(cli_module, runtime):
+    host_option = next(
+        param
+        for param in cli_module.a2a_server.params
+        if isinstance(param, click.Option) and param.name == "host"
+    )
+    expected = {
+        "AgentCrew.main": "127.0.0.1",
+        "AgentCrew.main_docker": "0.0.0.0",
+    }[cli_module.__name__]
+    assert host_option.opts == ["--host"]
+    assert host_option.default == expected
+    assert (
+        inspect.signature(runtime.app_code.AgentCrewApplication.run_server)
+        .parameters["host"]
+        .default
+        == "127.0.0.1"
+    )
+    assert (
+        inspect.signature(runtime.a2a_server_cls.__init__).parameters["host"].default
+        == "127.0.0.1"
+    )

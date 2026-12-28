@@ -37,8 +37,12 @@ docker run -d \
   --name agentcrew-server \
   -p 41241:41241 \
   -e ANTHROPIC_API_KEY="your_claude_api_key" \
-  daltonnyx/agentcrew a2a-server --host 0.0.0.0 --port 41241
+  daltonnyx/agentcrew a2a-server --host 0.0.0.0 --port 41241 --api-key "your_server_auth_key"
 ```
+
+The host CLI now defaults to `127.0.0.1`. This image's `a2a-server` command
+still defaults to `0.0.0.0` so `docker run -p` can reach it. Tools run without
+the chat approval prompt, so set `--api-key` when the port is published.
 
 ## External Browser (CDP)
 
@@ -240,18 +244,23 @@ docker run -it --rm \
 
 ### A2A Server Commands
 
+The host CLI now defaults to `127.0.0.1`. This image's `a2a-server` command
+still defaults to `0.0.0.0` so `docker run -p` can reach it. Tools run without
+the chat approval prompt, so set `--api-key` when the port is published.
+
 ```bash
 # Basic server
-docker run -d -p 41241:41241 daltonnyx/agentcrew a2a-server
+docker run -d -p 41241:41241 \
+  daltonnyx/agentcrew a2a-server --host 0.0.0.0 --api-key "your_server_auth_key"
 
 # Server with specific provider and API key
 docker run -d -p 41241:41241 \
   -e OPENAI_API_KEY="your_key" \
-  daltonnyx/agentcrew a2a-server --provider openai --host 0.0.0.0 --port 41241
+  daltonnyx/agentcrew a2a-server --provider openai --host 0.0.0.0 --port 41241 --api-key "your_server_auth_key"
 
 # Server with authentication
 docker run -d -p 41241:41241 \
-  daltonnyx/agentcrew a2a-server --api-key "your_server_auth_key"
+  daltonnyx/agentcrew a2a-server --host 0.0.0.0 --api-key "your_server_auth_key"
 ```
 
 ### GitHub Copilot Authentication

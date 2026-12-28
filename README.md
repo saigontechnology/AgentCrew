@@ -259,8 +259,17 @@ agentcrew job --agent "CodeAssistant" \
 **A2A server example:**
 
 ```bash
-agentcrew a2a-server --host 0.0.0.0 --port 41241
+agentcrew a2a-server --port 41241
 ```
+
+The default bind is `127.0.0.1`. A2A server mode runs agent tools automatically
+and does not show the interactive chat approval prompt used by console and GUI.
+Browser file uploads, dialog responses, and download cancellations still require
+one-time approval from a live interactive console or GUI and fail closed in A2A
+server mode.
+
+Pass `--host 0.0.0.0` or another non-loopback address only when another machine
+must connect, and set `--api-key` or `A2A_SERVER_API_KEY` first.
 
 ### Tools — enable only what each agent needs
 
@@ -321,22 +330,28 @@ findings and writes the final report. See
 
 ### 🌐 Multi-instance agent network
 
+These servers are reached from another machine. The default bind is
+`127.0.0.1`, which would not accept that remote client. Pass a non-loopback
+`--host` and `--api-key`.
+
 ```bash
 # Server A — hosts research agents
-server-a$ agentcrew a2a-server --port 41241
+server-a$ agentcrew a2a-server --host 0.0.0.0 --port 41241 --api-key "YOUR_A2A_SERVER_API_KEY"
 
 # Server B — hosts coding agents
-server-b$ agentcrew a2a-server --port 41241
+server-b$ agentcrew a2a-server --host 0.0.0.0 --port 41241 --api-key "YOUR_A2A_SERVER_API_KEY"
 
 # Your machine — connects to both
 # ~/.AgentCrew/agents.toml:
 [[remote_agents]]
 name = "RemoteResearcher"
-url = "http://server-a:41241"
+base_url = "http://server-a:41241"
+headers = { Authorization = "Bearer YOUR_A2A_SERVER_API_KEY" }
 
 [[remote_agents]]
 name = "RemoteCoder"
-url = "http://server-b:41241"
+base_url = "http://server-b:41241"
+headers = { Authorization = "Bearer YOUR_A2A_SERVER_API_KEY" }
 ```
 
 ---

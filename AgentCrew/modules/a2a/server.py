@@ -121,7 +121,7 @@ class A2AServer:
     def __init__(
         self,
         agent_manager: AgentManager,
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         port: int = 41241,
         base_url: str | None = None,
         api_key: str | None = None,
