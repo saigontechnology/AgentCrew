@@ -270,6 +270,18 @@ COMMANDCODE_MODELS = [
         cached_token_price_1m=0.030000,
     ),
     Model(
+        id="zai-org/GLM-5.4",
+        provider="commandcode",
+        name="GLM-5.4",
+        description="Z.ai GLM-5.4 via CommandCode — multimodal flagship coding model with a 1M provider context window",
+        capabilities=["thinking", "tool_use", "vision", "stream", "structured_output"],
+        default_reasoning="high",
+        max_context_token=256_000,
+        input_token_price_1m=1.400000,
+        output_token_price_1m=4.400000,
+        cached_token_price_1m=0.260000,
+    ),
+    Model(
         id="zai-org/GLM-5.3",
         provider="commandcode",
         name="GLM-5.3",

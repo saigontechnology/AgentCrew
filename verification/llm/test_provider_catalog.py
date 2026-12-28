@@ -249,6 +249,7 @@ def test_google_neon_metadata_and_registry_selection(registry):
 
 REFUSELESS_EXPECTED = {
     "glm-5.3-abliterated": ("GLM 5.3 Abliterated", 1.00, 2.00, 0.15, 256_000),
+    "glm-5.4-abliterated": ("GLM 5.4 Abliterated", 1.20, 2.20, 0.16, 256_000),
     "glm-5.3-flash-abliterated": (
         "GLM 5.3 Flash Abliterated",
         0.12,
@@ -323,7 +324,7 @@ def test_refuseless_metadata_and_lazy_registry_selection(registry, model_id, exp
     assert model.default == (model_id == DEFAULTS["refuseless"])
     assert set(model.capabilities) == (
         {"tool_use", "thinking", "stream"}
-        if model_id == "glm-5.3-abliterated"
+        if model_id in {"glm-5.3-abliterated", "glm-5.4-abliterated"}
         else {"tool_use", "thinking", "vision", "stream"}
     )
     assert registry.set_current_model(qualified_id)
@@ -375,6 +376,7 @@ NEW_MODELS = [
     ("google", "gemini-4-carbon"),
     ("google", "gemini-4-hydrogen"),
     ("google", "gemini-4-neon"),
+    ("deepinfra", "zai-org/GLM-5.4"),
     ("deepinfra", "Qwen/Qwen4-Max"),
     ("deepinfra", "moonshotai/Kimi-K3.1-Pro"),
     ("deepinfra", "nvidia/NVIDIA-Nemotron-3.5-Super-VL"),
@@ -384,13 +386,16 @@ NEW_MODELS = [
     ("together", "nvidia/NVIDIA-Nemotron-3.5-Super-VL"),
     ("together", "zai-org/GLM-5.3"),
     ("together", "zai-org/GLM-5.3-Flash"),
+    ("opencode_go", "glm-5.4"),
     ("opencode_go", "deepseek-v4.1-flash"),
     ("opencode_go", "hy4"),
     ("opencode_go", "minimax-m3.1-flash"),
     ("opencode_go", "step-5-preview"),
+    ("fireworks", "accounts/fireworks/models/glm-5p4"),
     ("fireworks", "accounts/fireworks/models/ember-1"),
     ("fireworks", "accounts/fireworks/models/kimi-k3p1-pro"),
     ("fireworks", "accounts/fireworks/models/minimax-m3p1-flash"),
+    ("commandcode", "zai-org/GLM-5.4"),
     ("commandcode", "Qwen/Qwen4-Max"),
     ("commandcode", "claude-fable-5-2"),
     ("commandcode", "inclusionai/ling-3.1-flash-1019"),
@@ -399,6 +404,7 @@ NEW_MODELS = [
     ("commandcode", "moonshotai/Kimi-K3.1-Pro"),
     ("commandcode", "nvidia/nemotron-3.5-super-vl"),
     ("commandcode", "tencent/hy4"),
+    ("refuseless", "glm-5.4-abliterated"),
 ]
 
 REMOVED_MODELS = [

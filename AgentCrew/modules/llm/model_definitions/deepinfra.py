@@ -142,6 +142,17 @@ DEEPINFRA_MODELS = [
         output_token_price_1m=0.50,
     ),
     Model(
+        id="zai-org/GLM-5.4",
+        provider="deepinfra",
+        name="Zai GLM-5.4",
+        description="GLM-5.4 on DeepInfra — Z.ai flagship multimodal coding model with native vision and always-on reasoning",
+        capabilities=["tool_use", "thinking", "vision", "stream", "structured_output"],
+        max_context_token=256_000,
+        input_token_price_1m=1.19,
+        cached_token_price_1m=0.221,
+        output_token_price_1m=3.74,
+    ),
+    Model(
         id="zai-org/GLM-5.3",
         provider="deepinfra",
         name="Zai GLM-5.3",

@@ -31,6 +31,18 @@ OPENCODE_GO_MODELS = [
         output_token_price_1m=0.0,
     ),
     Model(
+        id="glm-5.4",
+        provider="opencode_go",
+        name="GLM-5.4",
+        description="OpenCode Go curated GLM-5.4 model over the OpenAI-compatible chat completions endpoint — multimodal flagship coding model",
+        capabilities=["tool_use", "thinking", "vision", "stream"],
+        max_context_token=400_000,
+        default=False,
+        input_token_price_1m=0.0,
+        output_token_price_1m=0.0,
+        cached_token_price_1m=0.0,
+    ),
+    Model(
         id="glm-5.3",
         provider="opencode_go",
         name="GLM-5.3",

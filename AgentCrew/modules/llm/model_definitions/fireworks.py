@@ -55,6 +55,17 @@ FIREWORKS_MODELS = [
         output_token_price_1m=0.50,
     ),
     Model(
+        id="accounts/fireworks/models/glm-5p4",
+        provider="fireworks",
+        name="GLM 5.4",
+        description="GLM-5.4 on Fireworks - Z.ai flagship multimodal coding model with image input",
+        capabilities=["tool_use", "vision", "stream", "structured_output"],
+        max_context_token=256_000,
+        input_token_price_1m=1.40,
+        cached_token_price_1m=0.26,
+        output_token_price_1m=4.40,
+    ),
+    Model(
         id="accounts/fireworks/models/glm-5p3",
         provider="fireworks",
         name="GLM 5.3",

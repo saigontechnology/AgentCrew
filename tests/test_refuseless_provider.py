@@ -25,6 +25,7 @@ from AgentCrew.setup import PROVIDER_LIST, ApplicationSetup, common_options
 
 MODEL_IDS = {
     "glm-5.3-abliterated",
+    "glm-5.4-abliterated",
     "glm-5.3-flash-abliterated",
     "deepseek-v4.1-flash-abliterated",
     "deepseek-v4.1-flash-abliterated-fast",
@@ -39,6 +40,7 @@ MODEL_IDS = {
 
 EXPECTED = {
     "glm-5.3-abliterated": ("GLM 5.3 Abliterated", 1.00, 2.00, 0.15, 256_000),
+    "glm-5.4-abliterated": ("GLM 5.4 Abliterated", 1.20, 2.20, 0.16, 256_000),
     "glm-5.3-flash-abliterated": (
         "GLM 5.3 Flash Abliterated",
         0.12,
@@ -115,7 +117,7 @@ def test_catalog_and_qualified_ids(monkeypatch):
         ) == EXPECTED[model.id]
         assert set(model.capabilities) == (
             {"tool_use", "thinking", "stream"}
-            if model.id == "glm-5.3-abliterated"
+            if model.id in {"glm-5.3-abliterated", "glm-5.4-abliterated"}
             else {"tool_use", "thinking", "vision", "stream"}
         )
         assert model.service_name is None

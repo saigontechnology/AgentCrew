@@ -23,6 +23,17 @@ REFUSELESS_MODELS = [
         cached_token_price_1m=0.15,
     ),
     Model(
+        id="glm-5.4-abliterated",
+        provider="refuseless",
+        name="GLM 5.4 Abliterated",
+        description="Refuseless GLM 5.4 for coding and cybersecurity.",
+        capabilities=["tool_use", "thinking", "stream"],
+        max_context_token=256_000,
+        input_token_price_1m=1.20,
+        output_token_price_1m=2.20,
+        cached_token_price_1m=0.16,
+    ),
+    Model(
         id="glm-5.3-flash-abliterated",
         provider="refuseless",
         name="GLM 5.3 Flash Abliterated",
