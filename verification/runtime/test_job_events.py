@@ -761,22 +761,35 @@ def test_ordinary_data_labels_and_token_counts_survive_file_redaction(tmp_path):
     path = tmp_path / "events"
     writer = JobEventWriter(str(path))
     ordinary = (
-        "metadata:ready data:ready input_tokens=12 max_tokens:64 reasoning_tokens=4"
+        "metadata:ready data:ready input_tokens=12 max_tokens:64 reasoning_tokens=4 "
+        "total_input_tokens=9 billed_input_tokens=10 billed_output_tokens=11 "
+        "billed_cached_tokens=12 billed_cache_creation_tokens=13"
     )
     payload = {
         "input_tokens": 12,
         "max_tokens": 64,
         "reasoning_tokens": 4,
+        "total_input_tokens": 9,
+        "billed_input_tokens": 10,
+        "billed_output_tokens": 11,
+        "billed_cached_tokens": 12,
+        "billed_cache_creation_tokens": 13,
         "token_usage": {"total_tokens": 80},
         "text": ordinary,
         "token": "PRIVATE_TOKEN",
+        "access_token": "PRIVATE_ACCESS_TOKEN",
         "api_key": "PRIVATE_KEY",
     }
     writer("tool.result", {"name": "read_file", "result": payload})
     writer.close()
     assert "PRIVATE_" not in path.read_text()
     value = read_events(path)[0]["result"]
-    assert value == {**payload, "token": "[REDACTED]", "api_key": "[REDACTED]"}
+    assert value == {
+        **payload,
+        "token": "[REDACTED]",
+        "access_token": "[REDACTED]",
+        "api_key": "[REDACTED]",
+    }
 
 
 @pytest.mark.parametrize(
@@ -788,6 +801,30 @@ def test_ordinary_data_labels_and_token_counts_survive_file_redaction(tmp_path):
         ),
         ("Visible Bearer SPLIT_VALUE after.", "Visible Bearer [REDACTED] after."),
         ("Visible api_key=SPLIT_VALUE after.", "Visible api_key=[REDACTED] after."),
+        (
+            "Visible https://SPLIT_USER:SPLIT_VALUE@example.invalid/path after.",
+            "Visible https://[REDACTED]@example.invalid/path after.",
+        ),
+        (
+            "Visible postgres://SPLIT_USER:SPLIT_VALUE@example.invalid/db after.",
+            "Visible postgres://[REDACTED]@example.invalid/db after.",
+        ),
+        (
+            "Visible -----BEGIN PRIVATE KEY-----\nSPLIT_VALUE\n-----END PRIVATE KEY----- after.",
+            "Visible " + OMITTED + " after.",
+        ),
+        (
+            "Visible -----BEGIN RSA PRIVATE KEY-----\nSPLIT_VALUE\n-----END RSA PRIVATE KEY----- after.",
+            "Visible " + OMITTED + " after.",
+        ),
+        (
+            "Visible https://example.invalid:8443/path?q=ready after.",
+            "Visible https://example.invalid:8443/path?q=ready after.",
+        ),
+        (
+            "total_input_tokens=9 billed_input_tokens=10 billed_output_tokens=11 billed_cached_tokens=12 billed_cache_creation_tokens=13",
+            "total_input_tokens=9 billed_input_tokens=10 billed_output_tokens=11 billed_cached_tokens=12 billed_cache_creation_tokens=13",
+        ),
         (
             "Visible data:text/plain;base64,SPLIT_VALUE after.",
             "Visible " + OMITTED + " after.",
@@ -834,6 +871,22 @@ def test_every_marker_split_is_safe_in_actual_jsonl(tmp_path, text, expected):
         ],
         list("Authorization: Bearer PRIVATE_FIRSTPRIVATE_SECOND\n"),
         list("data:text/plain;base64,PRIVATE_FIRSTPRIVATE_SECOND\n"),
+        [
+            "https://fixture-user:",
+            "PRIVATE_FIRST",
+            "PRIVATE_SECOND",
+            "@example.invalid/path\n",
+        ],
+        list("https://fixture-user:PRIVATE_FIRSTPRIVATE_SECOND@example.invalid/path\n"),
+        [
+            "-----BEGIN PRIVATE KEY-----\n",
+            "PRIVATE_FIRST",
+            "PRIVATE_SECOND\n",
+            "-----END PRIVATE KEY-----\n",
+        ],
+        list(
+            "-----BEGIN PRIVATE KEY-----\nPRIVATE_FIRSTPRIVATE_SECOND\n-----END PRIVATE KEY-----\n"
+        ),
     ],
 )
 async def test_stream_filter_is_live_and_never_writes_credential_fragments(
@@ -854,6 +907,7 @@ async def test_stream_filter_is_live_and_never_writes_credential_fragments(
             yield response, chunk, None
             raw = path.read_text()
             assert "PRIVATE_FIRST" not in raw and "PRIVATE_SECOND" not in raw
+            assert "fixture-user" not in raw
         pending.set()
         await release.wait()
 
@@ -879,6 +933,10 @@ async def test_stream_filter_is_live_and_never_writes_credential_fragments(
             safe_middle = "Bearer [REDACTED]\n"
         elif sensitive.startswith("api_key"):
             safe_middle = "api_key=[REDACTED]\n"
+        elif sensitive.startswith("https"):
+            safe_middle = "https://[REDACTED]@example.invalid/path\n"
+        elif sensitive.startswith("-----BEGIN"):
+            safe_middle = OMITTED + "\n"
         else:
             safe_middle = OMITTED + "\n"
         assert text == "Benign text is live.\n" + safe_middle + "Safe tail "
@@ -979,6 +1037,24 @@ def test_filter_carry_is_bounded_and_safe_text_does_not_wait_for_completion(tmp_
         if safe:
             writer("assistant.delta", {"text": safe})
         assert len(text_filter._pending) <= text_filter.MAX_PENDING
+    for opening, closing in (
+        ("https://fixture-user:", "@example.invalid/path safe after "),
+        ("-----BEGIN PRIVATE KEY-----\n", "\n-----END PRIVATE KEY----- safe after "),
+    ):
+        text_filter = AssistantTextFilter()
+        writer("assistant.delta", {"text": text_filter.feed(opening)})
+        for _ in range(20):
+            safe = text_filter.feed("PRIVATE_BOUNDED_FIXTURE" * 100)
+            if safe:
+                writer("assistant.delta", {"text": safe})
+            assert len(text_filter._pending) <= text_filter.MAX_PENDING
+            assert "PRIVATE_BOUNDED_FIXTURE" not in path.read_text()
+        writer(
+            "assistant.delta",
+            {"text": text_filter.feed(closing) + text_filter.finish()},
+        )
+    assert "fixture-user" not in path.read_text()
+    assert "safe after " in path.read_text()
     writer.close()
 
 
@@ -1100,3 +1176,94 @@ async def test_empty_response_retry_starts_with_fresh_filter_and_flushes_safe_te
         == response
     )
     assert response == "After empty metadata:ready data:ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["finish", "error", "cancelled"])
+@pytest.mark.parametrize(
+    "sensitive, expected",
+    [
+        ("https://fixture-user:PRIVATE_INTERRUPTED", "https://" + OMITTED),
+        ("https://fixture-user:PRIVATE_INTERRUPTED@", "https://[REDACTED]@"),
+        ("-----BEGIN PRIVATE KEY-----\nPRIVATE_INTERRUPTED\n", OMITTED),
+    ],
+)
+async def test_remaining_formats_never_flush_private_contents_on_interruption(
+    tmp_path, ending, sensitive, expected
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent([])
+    chunks = ["Visible safe prefix.\n", *list(sensitive)]
+    progress = AsyncMock()
+
+    async def items(state):
+        response = ""
+        for chunk in chunks:
+            response += chunk
+            yield response, chunk, None
+        if ending == "error":
+            raise RuntimeError("offline synthetic failure")
+        if ending == "cancelled":
+            raise asyncio.CancelledError()
+
+    agent.process_messages = lambda *args, **kwargs: AgentResponseStream(
+        agent, lambda: None, items
+    )
+    try:
+        if ending == "finish":
+            response, _usage = await run(agent, writer, progress_callback=progress)
+            assert response == "".join(chunks)
+        else:
+            with pytest.raises(
+                RuntimeError if ending == "error" else asyncio.CancelledError
+            ):
+                await run(agent, writer, progress_callback=progress)
+        first_round = read_events(path)
+        raw = path.read_text()
+        assert "PRIVATE_INTERRUPTED" not in raw and "fixture-user" not in raw
+        assert (
+            "".join(e["text"] for e in first_round if e["type"] == "assistant.delta")
+            == "Visible safe prefix.\n" + expected
+        )
+        assert [c.args for c in progress.await_args_list] == [
+            ("response", chunk) for chunk in chunks
+        ]
+        next_agent = make_agent([([], ["Next https://example.invalid/path is safe."])])
+        await run(next_agent, writer, event_round=2)
+        assert (
+            "".join(
+                e["text"]
+                for e in read_events(path)
+                if e["type"] == "assistant.delta" and e["round"] == 2
+            )
+            == "Next https://example.invalid/path is safe."
+        )
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "See https://example.invalid/path?q=ready#section then continue.",
+        "https://example.invalid",
+        "https://example.invalid:8443",
+        "http://[::1]:8080/path then continue.",
+        "prefix urn:example metadata:ready data:ready suffix",
+        "-----BEGIN CERTIFICATE-----\nPUBLIC_FIXTURE\n-----END CERTIFICATE----- next.",
+    ],
+)
+def test_safe_urls_and_public_marker_neighbors_survive_character_chunks(tmp_path, text):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    text_filter = AssistantTextFilter()
+    try:
+        for char in text:
+            safe = text_filter.feed(char)
+            if safe:
+                writer("assistant.delta", {"text": safe})
+        writer("assistant.delta", {"text": text_filter.finish()})
+        assert "".join(e["text"] for e in read_events(path)) == text
+    finally:
+        writer.close()

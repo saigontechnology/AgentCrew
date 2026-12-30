@@ -123,7 +123,9 @@ Structured text content blocks are included. Omitted content is replaced with
 - Reuse the existing tool-summary credential redactor for labeled secrets and
   bearer credentials, with additional structured credential-key protection.
   Recognized token-count/usage fields such as `input_tokens`, `max_tokens`,
-  `reasoning_tokens` and `total_tokens` are preserved, not treated as credentials.
+  `reasoning_tokens`, `total_tokens`, `total_input_tokens`, `billed_input_tokens`,
+  `billed_output_tokens`, `billed_cached_tokens` and `billed_cache_creation_tokens`
+  are preserved in tool structures and visible text, not treated as credentials.
   Genuine token/credential fields such as `token`, `access_token` and `api_key`
   remain redacted.
 - Omit image/audio/file/resource/blob blocks, bytes, opaque objects, cycles,
@@ -147,10 +149,12 @@ preserved.
 ### Assistant chunk-boundary handling
 
 A filter is created locally for each model round, including retries. It retains
-at most 256 characters of an unfinished word or candidate data-URI header between
-chunks, not the full response. Once a labeled credential/Bearer value or data-URI
-payload is recognized, its contents are suppressed incrementally, without first
-writing fragments and later attempting to retract them. Benign text continues
+at most 256 characters of an unfinished word, candidate data-URI/private-block
+header, URL authority, or private-block closing-marker lookahead between chunks,
+not the full response or private block. Once a labeled credential/Bearer value,
+data-URI payload, URL userinfo or PEM-style private-key block is recognized, its
+contents are suppressed incrementally, without first writing fragments and later
+attempting to retract them. Benign text continues
 to stream during the round; the trailing safe token/header is flushed before
 `assistant.completed` on success, error or cooperative cancellation. State is
 cleared at closure and never shared with the next tool round, empty-response
@@ -160,14 +164,29 @@ progress callback still receive the original output/chunks.
 Recognized credential labels use `:` or `=`; standalone Bearer values use a
 whitespace separator. Quoted values support escaped quotes. Authorization/Cookie
 headers conservatively suppress the rest of their line. Data-URI payloads end
-at whitespace, quotes or angle brackets. Oversized ambiguous words/headers are
-explicitly omitted rather than buffered without a bound. Delta boundaries need
-not match the provider's chunk boundaries.
+at whitespace, quotes or angle brackets. URL authorities are withheld until `@`
+identifies userinfo or a path/query/fragment boundary, delimiter or round closure
+resolves an ordinary host. Userinfo is replaced with `[REDACTED]@`; normal URLs,
+including numeric ports and bracketed IPv6 hosts, are preserved. An unfinished
+colon-bearing authority that is not a numeric host/port or bracketed IPv6 form
+is omitted on closure rather than released as a possible password.
+
+Standard `-----BEGIN ...PRIVATE KEY-----` blocks are suppressed through their
+`-----END ...PRIVATE KEY-----` marker, even across lines and character-sized
+chunks. Missing closing markers never cause buffered private contents to be
+flushed on finish, error or cancellation. Non-private complete markers, such as
+public certificate blocks, remain visible. Oversized ambiguous words, authorities
+and headers are explicitly omitted rather than buffered without a bound; an
+oversized private-block candidate is suppressed through a recognized end marker
+or round closure. Delta boundaries need not match the provider's chunk boundaries.
 
 Redaction remains conservative and heuristic, not arbitrary data-loss prevention:
 unlabeled or obfuscated secrets, encoded markers, unusual separators and other
-unrecognized forms cannot reliably be identified. Ordinary prose resembling a
-credential can be over-redacted, as can oversized ambiguous tokens/URI headers.
+unrecognized forms cannot reliably be identified. An unfinished numeric URL
+userinfo value without its `@` is indistinguishable from an ordinary numeric
+host/port, so malformed/truncated ambiguous forms are not a DLP guarantee.
+Ordinary prose resembling a credential can be over-redacted, as can oversized
+ambiguous tokens/URI headers or incomplete private-block candidates.
 Treat this private temporary file as sensitive, restrict readers, do not publish
 it, and delete it after the final drain. Visible assistant text is still the
 assistant's public output, not the thinking stream.

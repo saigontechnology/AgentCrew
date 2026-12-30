@@ -25,6 +25,11 @@ TOKEN_COUNTS = frozenset(
         "max_input_tokens",
         "max_output_tokens",
         "total_tokens",
+        "total_input_tokens",
+        "billed_input_tokens",
+        "billed_output_tokens",
+        "billed_cached_tokens",
+        "billed_cache_creation_tokens",
         "cached_tokens",
         "cache_read_tokens",
         "cache_creation_tokens",
@@ -52,6 +57,8 @@ PRIVATE_BLOCK_TYPES = frozenset(
     }
 )
 DATA_URI = re.compile(r"(?i)(?<![\w])data:[^\s\"'<>,]*,[^\s\"'<>]*")
+PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----")
+PRIVATE_KEY_END = re.compile(r"-----END [^-]*PRIVATE KEY-----")
 
 
 def _is_credential_key(key: str) -> bool:
@@ -77,13 +84,75 @@ class AssistantTextFilter:
         self._redacted = False
         self._scheme = ""
 
+    @staticmethod
+    def _safe_url_authority(authority: str) -> str:
+        """Do not release an unfinished password as a purported host/port."""
+        if ":" in authority and not re.fullmatch(
+            r"(?:\[[^\]\s@]+\](?::[0-9]{1,5})?|[^:@\s]+:[0-9]{1,5})", authority
+        ):
+            return OMITTED
+        return authority
+
     def feed(self, text: str) -> str:
-        """Return safe text now, carrying at most one token or data-URI header."""
+        """Return safe text now, retaining only bounded recognition lookahead."""
         output = []
         for char in text:
             again = True
             while again:
                 again = False
+                if self._mode == "url_slashes":
+                    if char == "/" and not self._pending:
+                        self._pending = char
+                    elif char == "/" and self._pending == "/":
+                        output.append("//")
+                        self._pending = ""
+                        self._mode = "url_authority"
+                    else:
+                        output.append(self._pending)
+                        self._pending = ""
+                        self._mode = "text"
+                        again = True
+                    continue
+                if self._mode in {"url_authority", "url_overflow"}:
+                    if char == "@":
+                        output.append(
+                            "[REDACTED]@" if self._mode == "url_authority" else "@"
+                        )
+                        self._pending = ""
+                        self._mode = "text"
+                    elif char.isspace() or char in "/?#\"'<>":
+                        if self._mode == "url_authority":
+                            output.append(self._safe_url_authority(self._pending))
+                        self._pending = ""
+                        self._mode = "text"
+                        again = True
+                    elif self._mode == "url_authority":
+                        self._pending += char
+                        if len(self._pending) > self.MAX_PENDING:
+                            output.append(OMITTED)
+                            self._pending = ""
+                            self._mode = "url_overflow"
+                    continue
+                if self._mode == "pem_header":
+                    self._pending += char
+                    if (
+                        PRIVATE_KEY_BEGIN.fullmatch(self._pending)
+                        or len(self._pending) > self.MAX_PENDING
+                    ):
+                        output.append(OMITTED)
+                        self._pending = ""
+                        self._mode = "pem_body"
+                    elif char in "\r\n" or self._pending.endswith("-----"):
+                        output.append(self._pending)
+                        self._pending = ""
+                        self._mode = "text"
+                    continue
+                if self._mode == "pem_body":
+                    self._pending = (self._pending + char)[-self.MAX_PENDING :]
+                    if char == "-" and PRIVATE_KEY_END.search(self._pending):
+                        self._pending = ""
+                        self._mode = "text"
+                    continue
                 if self._mode == "secret_wait":
                     if char.isspace():
                         if not self._redacted:
@@ -179,7 +248,10 @@ class AssistantTextFilter:
                         self._mode = "word_overflow"
                     continue
                 word, self._pending = self._pending, ""
-                if word.lower() == "data" and char == ":" and self._word_boundary:
+                if word == "-----BEGIN" and char == " ":
+                    self._pending = word + char
+                    self._mode = "pem_header"
+                elif word.lower() == "data" and char == ":" and self._word_boundary:
                     self._pending = word + char
                     self._mode = "data"
                 elif word.lower() == "bearer" and char.isspace():
@@ -196,6 +268,9 @@ class AssistantTextFilter:
                     self._header = word.lower() in {"authorization", "cookie"}
                     self._redacted = False
                     self._mode = "secret_wait" if char in ":=" else "label"
+                elif char == ":" and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", word):
+                    output.append(word + char)
+                    self._mode = "url_slashes"
                 else:
                     output.append(word + char)
             self._previous = char
@@ -203,7 +278,14 @@ class AssistantTextFilter:
 
     def finish(self) -> str:
         """Flush incomplete safe tokens; discard only already-classified values."""
-        pending = self._pending if self._mode in {"text", "data"} else ""
+        if self._mode == "url_authority":
+            pending = self._safe_url_authority(self._pending)
+        elif self._mode == "pem_header":
+            pending = OMITTED
+        else:
+            pending = (
+                self._pending if self._mode in {"text", "data", "url_slashes"} else ""
+            )
         self._pending = ""
         self._mode = "text"
         self._header = False
