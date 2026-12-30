@@ -17,6 +17,12 @@ logs. Omitting the option creates no event artifact, performs no event
 serialization or writes, and keeps the delegation progress callback unchanged.
 There are no provider-specific event changes.
 
+**This opt-in file contains unredacted visible text.** Tool arguments, tool results,
+browser text and assistant output may contain sensitive data. Use a trusted private
+per-run directory, restrict readers, never publish or retain the file as a log,
+and have the consumer drain and delete it promptly after confirmed termination.
+There is no event-redaction toggle. Existing upstream protections are unchanged.
+
 ## File ownership and lifecycle
 
 1. The caller creates a unique, trusted, private temporary directory for each
@@ -74,8 +80,8 @@ ignore unknown fields/types and reject or explicitly handle unknown versions.
 |---|---|---|
 | `job.started` | `agent: string` | File is open, before runtime setup; `job` for the lightweight agent |
 | `round.started` | `attempt`, `round` | Beginning of a model request, including empty-response recovery requests |
-| `assistant.delta` | `attempt`, `round`, `text: string` | Sanitized visible **incremental** text; bounded lookahead can regroup/delay provider chunks; never cumulative response or thinking |
-| `assistant.completed` | `attempt`, `round`, `status: string` | Stream ended/closed after safe pending text is flushed; status is `completed`, `error` or `cancelled`; contains no cumulative text |
+| `assistant.delta` | `attempt`, `round`, `text: string` | Each nonempty visible `chunk_text`, unredacted and emitted immediately; never cumulative response or thinking |
+| `assistant.completed` | `attempt`, `round`, `status: string` | Stream ended/closed; status is `completed`, `error` or `cancelled`; contains no cumulative text |
 | `tool.call` | `attempt`, `round`, `call_id: string`, `name: string`, `input: JSON` | Actual dispatch begins, or a validation/guard rejection is recorded |
 | `tool.result` | `attempt`, `round`, `call_id: string`, `name: string`, `status: string`, `result: JSON`, `duration_ms: number` | Outcome; duration uses a monotonic clock and is zero for unexecuted validation/guard rejections |
 | `round.completed` | `attempt`, `round`, `status: string` | `completed`, `retry`, `error` or `cancelled`; emitted before the next round starts |
@@ -91,7 +97,7 @@ Tool result statuses:
 - `error`: execution raised; result is a fixed safe message, not `str(exception)`.
 - `rejected`: hook refused/cancelled the call; fixed safe result.
 - `cancelled`: executing asyncio task was cancelled; cancellation still propagates.
-- `validation_error`: input validation rejected the call; redacted validation text.
+- `validation_error`: input validation rejected the call; the supplied visible validation text is unchanged.
 - `guard_rejected`: tool-loop guard discarded the call; fixed safe result.
 
 Every emitted tool call has one result during normal execution or cooperative
@@ -112,90 +118,57 @@ schema validation can still return the last cleaned response, hence
 object (`--output-schema '{}'`) still skips validation as before and reports
 `schema_valid: null`; supplying a schema alone does not imply validation ran.
 
-## Text and privacy policy
+## Unredacted text and structural exclusions
 
-Tool arguments/results retain their textual JSON structure and full text lengths;
-there is no summary, character-count truncation or LLM summarization. Textual
-JSON strings are sanitized recursively; formatting is retained if unchanged.
-Structured text content blocks are included. Omitted content is replaced with
-`[OMITTED: non-text or private content]`; credentials use `[REDACTED]`.
+Normal JSON-compatible tool inputs/results retain their string keys, nested
+values and full text lengths after JSONL decoding. The event channel performs
+**no credential masking, text-pattern matching, truncation, summarization,
+browser-name suppression, or parsing/reformatting of JSON-looking strings**. Unicode,
+whitespace, quoted JSON, long identifiers and text resembling URLs, keys or data
+URIs remain exactly as supplied. Textual resource/content blocks are retained.
+A field called `base64`, `binary`, `signature`, `history` or `messages` is not
+suppressed merely because of its name. Browser text is included as actually
+returned by the tool; this does not grant new browser permissions or undo any
+upstream redaction. Already-masked upstream text remains masked.
 
-- Reuse the existing tool-summary credential redactor for labeled secrets and
-  bearer credentials, with additional structured credential-key protection.
-  Recognized token-count/usage fields such as `input_tokens`, `max_tokens`,
-  `reasoning_tokens`, `total_tokens`, `total_input_tokens`, `billed_input_tokens`,
-  `billed_output_tokens`, `billed_cached_tokens` and `billed_cache_creation_tokens`
-  are preserved in tool structures and visible text, not treated as credentials.
-  Genuine token/credential fields such as `token`, `access_token` and `api_key`
-  remain redacted.
-- Omit image/audio/file/resource/blob blocks, bytes, opaque objects, cycles,
-  explicit binary/base64 fields, data URIs and long base64-like runs (128+
-  characters). A long opaque identifier can conservatively be omitted too.
-- Omit whole typed private reasoning/thinking blocks (including nested lists
-  and textual JSON) without removing neighboring visible text blocks. Also omit
-  thinking/signature fields, provider state, internal metadata, and structured
-  `history`/`messages` fields. No private reasoning, encrypted continuation state,
-  raw histories or provider metadata are sourced from the model stream.
-- Browser arguments use the existing safe metadata allowlist. Browser results,
-  nested browser calls, browser-keyed fields, and unknown browser-named plugin
-  payloads are omitted, including snapshots, page content, user input, cookies
-  and private browser payloads.
-- Never serialize raw execution exception objects/messages to this channel.
+Every nonempty visible assistant chunk is appended and flushed as its own
+`assistant.delta` immediately. There is no word/token carry, content filter,
+coalescing, or final buffered-text flush. Concatenating deltas reconstructs the
+visible chunk stream, while stdout, model history and delegation progress keep
+their original behavior. The thinking stream, signatures and provider continuation
+state are not added as event sources. Nested delegate/provider loops remain
+outside this job-only observer.
 
-Data-URI matching requires a standalone `data:` marker and its separating comma.
-Ordinary text such as `metadata:ready` and `data:ready` (without a URI comma) is
-preserved.
+The writer only converts structure for JSON safety and the retained nontext/
+internal-data exclusions. Excluded values use the existing marker
+`[OMITTED: non-text or private content]`:
 
-### Assistant chunk-boundary handling
+- Explicit image/audio/video/blob/base64 attachments, encoded file payloads and
+  MIME-tagged binary/media payloads are omitted. Raw bytes, bytearrays and
+  memoryviews are omitted. Textual file descriptions and resources are preserved;
+  a resource carrying a binary `blob` is not. Strings are opaque text, even if
+  they resemble encoded media; the writer does not inspect or decode their
+  contents.
+- Explicit typed reasoning/thinking blocks are omitted, not neighboring visible
+  text blocks. Reserved internal fields `_metadata`, `provider_state`,
+  `provider_metadata`, `encrypted_content`, `thinking_content`, `thinking_signature`
+  and `reasoning_content` are excluded. Raw protocol history arrays identified
+  by standard message `role` plus `content` or `tool_calls` records are excluded.
+  An isolated message-shaped tool argument remains ordinary JSON data. Other tool
+  text/fields are retained, and strings containing JSON are not parsed
+  to look for such records.
+- Cyclic references, unsupported objects, non-string-keyed dictionaries and
+  non-finite floats are represented by the marker. No arbitrary `repr`, object
+  stringification or model dumps are invoked. Tuples become JSON arrays; normal
+  string-keyed JSON dictionaries/lists are copied without mutating source data.
+- Execution exceptions still produce the existing fixed status messages rather
+  than raw exception objects or internals. Ordinary tool-returned error text is
+  included as supplied. Event I/O diagnostics remain payload-free.
 
-A filter is created locally for each model round, including retries. It retains
-at most 256 characters of an unfinished word, candidate data-URI/private-block
-header, URL authority, or private-block closing-marker lookahead between chunks,
-not the full response or private block. Once a labeled credential/Bearer value,
-data-URI payload, URL userinfo or PEM-style private-key block is recognized, its
-contents are suppressed incrementally, without first writing fragments and later
-attempting to retract them. Benign text continues
-to stream during the round; the trailing safe token/header is flushed before
-`assistant.completed` on success, error or cooperative cancellation. State is
-cleared at closure and never shared with the next tool round, empty-response
-retry, schema retry, or another job. Stdout, model history and the existing
-progress callback still receive the original output/chunks.
-
-Recognized credential labels use `:` or `=`; standalone Bearer values use a
-whitespace separator. Quoted values support escaped quotes. Authorization/Cookie
-headers conservatively suppress the rest of their line. Data-URI payloads end
-at whitespace, quotes or angle brackets. URL authorities are withheld until `@`
-identifies userinfo or a path/query/fragment boundary, delimiter or round closure
-resolves an ordinary host. Userinfo is replaced with `[REDACTED]@`; normal URLs,
-including numeric ports and bracketed IPv6 hosts, are preserved. An unfinished
-colon-bearing authority that is not a numeric host/port or bracketed IPv6 form
-is omitted on closure rather than released as a possible password.
-
-Standard `-----BEGIN ...PRIVATE KEY-----` blocks are suppressed through their
-`-----END ...PRIVATE KEY-----` marker, even across lines and character-sized
-chunks. A recognized unquoted credential label such as `private_key: ` or
-`PRIVATE_KEY=` before the opening marker does not end suppression at the first
-header space; the existing `[REDACTED]` marker is retained for that labeled value.
-Missing closing markers never cause buffered private contents to be flushed on
-finish, error or cancellation. Tool input/result text uses the same opening and
-closing patterns: an unclosed recognized block is omitted through the end of
-that string, not through neighboring text blocks or fields. Safe text before a
-block and after a closing marker remains visible. Non-private complete markers,
-such as public certificate blocks, remain visible. Oversized ambiguous words, authorities
-and headers are explicitly omitted rather than buffered without a bound; an
-oversized private-block candidate is suppressed through a recognized end marker
-or round closure. Delta boundaries need not match the provider's chunk boundaries.
-
-Redaction remains conservative and heuristic, not arbitrary data-loss prevention:
-unlabeled or obfuscated secrets, encoded markers, unusual separators and other
-unrecognized forms cannot reliably be identified. An unfinished numeric URL
-userinfo value without its `@` is indistinguishable from an ordinary numeric
-host/port, so malformed/truncated ambiguous forms are not a DLP guarantee.
-Ordinary prose resembling a credential can be over-redacted, as can oversized
-ambiguous tokens/URI headers or incomplete private-block candidates.
-Treat this private temporary file as sensitive, restrict readers, do not publish
-it, and delete it after the final drain. Visible assistant text is still the
-assistant's public output, not the thinking stream.
+These structural exclusions are **not a secret scrubber**. The temporary file
+must be treated as sensitive, accessible only to trusted readers, and removed
+by the consumer after the final drain. No event data is persisted elsewhere and
+other channels' privacy, summary, permission and logging behavior is unchanged.
 
 ## Example
 

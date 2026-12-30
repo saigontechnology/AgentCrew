@@ -257,8 +257,10 @@ agentcrew job --agent "CodeAssistant" \
 ```
 
 For live-only assistant and tool steps, add `--events-file /private/tmp/job/events.jsonl`
-with a fresh filename in a private directory. Stdout stays the final answer; the
-consumer drains and deletes the temporary JSONL file after the process stops.
+with a fresh filename in a trusted private directory. The opt-in file contains
+**unredacted text** and may contain sensitive data; restrict access. Stdout stays
+the final answer. The consumer must drain and delete the file promptly after
+confirmed process termination.
 See the [job event wire contract and lifecycle](docs/job-events.md).
 
 **A2A server example:**

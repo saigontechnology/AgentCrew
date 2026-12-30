@@ -248,7 +248,7 @@ def acp_agent(
     "--events-file",
     default=None,
     type=click.Path(),
-    help="Stream live job steps to a fresh private JSONL file (consumer deletes it)",
+    help="Unredacted live job text; use a fresh private file and drain/delete promptly",
 )
 @click.argument(
     "task",

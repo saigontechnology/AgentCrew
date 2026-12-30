@@ -9,7 +9,6 @@ from loguru import logger
 
 from AgentCrew.modules.agents.base import MessageType
 from AgentCrew.modules.agents.job_events import (
-    AssistantTextFilter,
     EventCallback,
     emit_event,
 )
@@ -177,7 +176,6 @@ async def _run_agent_loop(
             tools_enabled=tools_enabled,
         )
 
-        text_filter = AssistantTextFilter() if event_callback is not None else None
         try:
             iterator = aiter(stream)
             try:
@@ -195,15 +193,13 @@ async def _run_agent_loop(
                 response_message, chunk_text, thinking_chunk = first_item
                 if response_message:
                     current_response = response_message
-                if chunk_text and text_filter is not None:
-                    safe_text = text_filter.feed(chunk_text)
-                    if safe_text:
-                        emit_event(
-                            event_callback,
-                            "assistant.delta",
-                            round=event_round,
-                            text=safe_text,
-                        )
+                if chunk_text and event_callback is not None:
+                    emit_event(
+                        event_callback,
+                        "assistant.delta",
+                        round=event_round,
+                        text=chunk_text,
+                    )
                 if chunk_text and progress_callback is not None:
                     await progress_callback("response", chunk_text)
                 if thinking_chunk:
@@ -224,15 +220,6 @@ async def _run_agent_loop(
                 await _close_stream(stream, stream_error)
             finally:
                 stream_error = stream_error or sys.exc_info()[1]
-                if text_filter is not None:
-                    pending_text = text_filter.finish()
-                    if pending_text:
-                        emit_event(
-                            event_callback,
-                            "assistant.delta",
-                            round=event_round,
-                            text=pending_text,
-                        )
                 if event_callback is not None:
                     emit_event(
                         event_callback,
