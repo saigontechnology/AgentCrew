@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import random
 import sys
@@ -906,7 +907,7 @@ class MCPService:
         """Create a lazy handler that re-lists resources and replaces cached snapshots."""
 
         def handler_factory(service_instance=None):
-            async def refresh_resources(**_params) -> dict[str, Any]:
+            async def refresh_resources(**_params) -> list[dict[str, Any]]:
                 server_config = self._get_server_config(server_name)
                 if not server_config:
                     raise ValueError(
@@ -948,7 +949,15 @@ class MCPService:
                     len(refreshed),
                     server_name,
                 )
-                return {"server": server_name, "resources": refreshed}
+                return [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {"server": server_name, "resources": refreshed},
+                            ensure_ascii=False,
+                        ),
+                    }
+                ]
 
             return refresh_resources
 
