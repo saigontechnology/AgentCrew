@@ -173,9 +173,15 @@ is omitted on closure rather than released as a possible password.
 
 Standard `-----BEGIN ...PRIVATE KEY-----` blocks are suppressed through their
 `-----END ...PRIVATE KEY-----` marker, even across lines and character-sized
-chunks. Missing closing markers never cause buffered private contents to be
-flushed on finish, error or cancellation. Non-private complete markers, such as
-public certificate blocks, remain visible. Oversized ambiguous words, authorities
+chunks. A recognized unquoted credential label such as `private_key: ` or
+`PRIVATE_KEY=` before the opening marker does not end suppression at the first
+header space; the existing `[REDACTED]` marker is retained for that labeled value.
+Missing closing markers never cause buffered private contents to be flushed on
+finish, error or cancellation. Tool input/result text uses the same opening and
+closing patterns: an unclosed recognized block is omitted through the end of
+that string, not through neighboring text blocks or fields. Safe text before a
+block and after a closing marker remains visible. Non-private complete markers,
+such as public certificate blocks, remain visible. Oversized ambiguous words, authorities
 and headers are explicitly omitted rather than buffered without a bound; an
 oversized private-block candidate is suppressed through a recognized end marker
 or round closure. Delta boundaries need not match the provider's chunk boundaries.

@@ -57,7 +57,8 @@ PRIVATE_BLOCK_TYPES = frozenset(
     }
 )
 DATA_URI = re.compile(r"(?i)(?<![\w])data:[^\s\"'<>,]*,[^\s\"'<>]*")
-PRIVATE_KEY_BEGIN = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----")
+PRIVATE_KEY_PREFIX = "-----BEGIN "
+PRIVATE_KEY_BEGIN = re.compile(re.escape(PRIVATE_KEY_PREFIX) + r"[^-]*PRIVATE KEY-----")
 PRIVATE_KEY_END = re.compile(r"-----END [^-]*PRIVATE KEY-----")
 
 
@@ -139,11 +140,17 @@ class AssistantTextFilter:
                         PRIVATE_KEY_BEGIN.fullmatch(self._pending)
                         or len(self._pending) > self.MAX_PENDING
                     ):
-                        output.append(OMITTED)
+                        if not self._redacted:
+                            output.append(OMITTED)
+                        self._redacted = True
                         self._pending = ""
                         self._mode = "pem_body"
                     elif char in "\r\n" or self._pending.endswith("-----"):
-                        output.append(self._pending)
+                        output.append(
+                            self._pending[len(PRIVATE_KEY_PREFIX) - 1 :]
+                            if self._redacted
+                            else self._pending
+                        )
                         self._pending = ""
                         self._mode = "text"
                     continue
@@ -168,7 +175,7 @@ class AssistantTextFilter:
                             self._escaped = False
                             self._mode = "quoted_secret"
                         else:
-                            self._scheme = char.lower()
+                            self._scheme = char
                             self._mode = "secret"
                     continue
                 if self._mode == "quoted_secret":
@@ -179,16 +186,23 @@ class AssistantTextFilter:
                     continue
                 if self._mode == "secret":
                     if (
+                        self._scheme == PRIVATE_KEY_PREFIX[:-1]
+                        and char == PRIVATE_KEY_PREFIX[-1]
+                    ):
+                        self._pending = PRIVATE_KEY_PREFIX
+                        self._mode = "pem_header"
+                        continue
+                    if (
                         not self._header
                         and char.isspace()
-                        and self._scheme in {"bearer", "basic"}
+                        and self._scheme.lower() in {"bearer", "basic"}
                     ):
                         self._scheme = ""
                         self._mode = "secret_wait"
                         continue
                     self._scheme = (
-                        (self._scheme + char.lower())[:7]
-                        if len(self._scheme) < 7
+                        (self._scheme + char)[: len(PRIVATE_KEY_PREFIX)]
+                        if len(self._scheme) < len(PRIVATE_KEY_PREFIX)
                         else self._scheme
                     )
                     if char in "\r\n" or (
@@ -248,8 +262,9 @@ class AssistantTextFilter:
                         self._mode = "word_overflow"
                     continue
                 word, self._pending = self._pending, ""
-                if word == "-----BEGIN" and char == " ":
-                    self._pending = word + char
+                if word == PRIVATE_KEY_PREFIX[:-1] and char == PRIVATE_KEY_PREFIX[-1]:
+                    self._pending = PRIVATE_KEY_PREFIX
+                    self._redacted = False
                     self._mode = "pem_header"
                 elif word.lower() == "data" and char == ":" and self._word_boundary:
                     self._pending = word + char
@@ -281,7 +296,7 @@ class AssistantTextFilter:
         if self._mode == "url_authority":
             pending = self._safe_url_authority(self._pending)
         elif self._mode == "pem_header":
-            pending = OMITTED
+            pending = "" if self._redacted else OMITTED
         else:
             pending = (
                 self._pending if self._mode in {"text", "data", "url_slashes"} else ""
@@ -327,7 +342,7 @@ def _text_value(value: Any, ancestors: set[int] | None = None) -> Any:
         value = DATA_URI.sub(OMITTED, value)
         value = re.sub(r"[A-Za-z0-9+/=_-]{128,}", OMITTED, value)
         value = re.sub(
-            r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+            PRIVATE_KEY_BEGIN.pattern + r".*?(?:" + PRIVATE_KEY_END.pattern + r"|\Z)",
             OMITTED,
             value,
             flags=re.DOTALL,

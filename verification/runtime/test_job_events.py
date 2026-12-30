@@ -818,6 +818,18 @@ def test_ordinary_data_labels_and_token_counts_survive_file_redaction(tmp_path):
             "Visible " + OMITTED + " after.",
         ),
         (
+            "Visible private_key: -----BEGIN PRIVATE KEY-----\nSPLIT_VALUE\n-----END PRIVATE KEY----- after.",
+            "Visible private_key: [REDACTED] after.",
+        ),
+        (
+            "Visible PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nSPLIT_VALUE\n-----END PRIVATE KEY----- after.",
+            "Visible PRIVATE_KEY=[REDACTED] after.",
+        ),
+        (
+            "Visible private_key: -----BEGIN PRIVATE KEY-----\nSPLIT_VALUE\n-----END PRIVATE KEY-----\nThen -----BEGIN PRIVATE KEY-----\nSPLIT_VALUE\n-----END PRIVATE KEY----- after.",
+            "Visible private_key: [REDACTED]\nThen " + OMITTED + " after.",
+        ),
+        (
             "Visible https://example.invalid:8443/path?q=ready after.",
             "Visible https://example.invalid:8443/path?q=ready after.",
         ),
@@ -869,6 +881,36 @@ def test_every_marker_split_is_safe_in_actual_jsonl(tmp_path, text, expected):
             "PRIVATE_SECOND",
             "\n",
         ],
+        [
+            "private_key: -----BEGIN PRIVATE KEY-----\nPRIVATE_FIRST\nPRIVATE_SECOND\n-----END PRIVATE KEY-----\n"
+        ],
+        [
+            "private_",
+            "key: -----BE",
+            "GIN ",
+            "PRIVATE KEY-----\n",
+            "PRIVATE_FIRST\n",
+            "PRIVATE_SECOND\n",
+            "-----END PRIVATE KEY-----\n",
+        ],
+        list(
+            "private_key: -----BEGIN PRIVATE KEY-----\nPRIVATE_FIRST\nPRIVATE_SECOND\n-----END PRIVATE KEY-----\n"
+        ),
+        [
+            "PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nPRIVATE_FIRST\nPRIVATE_SECOND\n-----END PRIVATE KEY-----\n"
+        ],
+        [
+            "PRIVATE_KEY",
+            "=-----BE",
+            "GIN ",
+            "PRIVATE KEY-----\n",
+            "PRIVATE_FIRST\n",
+            "PRIVATE_SECOND\n",
+            "-----END PRIVATE KEY-----\n",
+        ],
+        list(
+            "PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nPRIVATE_FIRST\nPRIVATE_SECOND\n-----END PRIVATE KEY-----\n"
+        ),
         list("Authorization: Bearer PRIVATE_FIRSTPRIVATE_SECOND\n"),
         list("data:text/plain;base64,PRIVATE_FIRSTPRIVATE_SECOND\n"),
         [
@@ -920,14 +962,24 @@ async def test_stream_filter_is_live_and_never_writes_credential_fragments(
     agent.process_messages = process_messages
     progress = AsyncMock()
     task = asyncio.create_task(run(agent, writer, progress_callback=progress))
+    pending_task = asyncio.create_task(pending.wait())
     try:
-        await asyncio.wait_for(pending.wait(), 2)
+        done, _pending = await asyncio.wait(
+            (task, pending_task), timeout=2, return_when=asyncio.FIRST_COMPLETED
+        )
+        if task in done:
+            await task
+        assert pending_task in done
         live = read_events(path)
         assert not task.done()
         assert not any(e["type"] == "assistant.completed" for e in live)
         text = "".join(e["text"] for e in live if e["type"] == "assistant.delta")
         sensitive = "".join(sensitive_chunks)
-        if sensitive.startswith("Authorization"):
+        if sensitive.startswith("private_key:"):
+            safe_middle = "private_key: [REDACTED]\n"
+        elif sensitive.startswith("PRIVATE_KEY="):
+            safe_middle = "PRIVATE_KEY=[REDACTED]\n"
+        elif sensitive.startswith("Authorization"):
             safe_middle = "Authorization: [REDACTED]\n"
         elif sensitive.startswith("Bearer"):
             safe_middle = "Bearer [REDACTED]\n"
@@ -946,7 +998,8 @@ async def test_stream_filter_is_live_and_never_writes_credential_fragments(
         release.set()
         if not task.done():
             task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        pending_task.cancel()
+        await asyncio.gather(task, pending_task, return_exceptions=True)
         writer.close()
     assert response == "".join(chunks)
     assert [c.args for c in progress.await_args_list] == [
@@ -1040,6 +1093,14 @@ def test_filter_carry_is_bounded_and_safe_text_does_not_wait_for_completion(tmp_
     for opening, closing in (
         ("https://fixture-user:", "@example.invalid/path safe after "),
         ("-----BEGIN PRIVATE KEY-----\n", "\n-----END PRIVATE KEY----- safe after "),
+        (
+            "private_key: -----BEGIN PRIVATE KEY-----\n",
+            "\n-----END PRIVATE KEY----- safe after ",
+        ),
+        (
+            "PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\n",
+            "\n-----END PRIVATE KEY----- safe after ",
+        ),
     ):
         text_filter = AssistantTextFilter()
         writer("assistant.delta", {"text": text_filter.feed(opening)})
@@ -1186,6 +1247,14 @@ async def test_empty_response_retry_starts_with_fresh_filter_and_flushes_safe_te
         ("https://fixture-user:PRIVATE_INTERRUPTED", "https://" + OMITTED),
         ("https://fixture-user:PRIVATE_INTERRUPTED@", "https://[REDACTED]@"),
         ("-----BEGIN PRIVATE KEY-----\nPRIVATE_INTERRUPTED\n", OMITTED),
+        (
+            "private_key: -----BEGIN PRIVATE KEY-----\nPRIVATE_INTERRUPTED\n",
+            "private_key: [REDACTED]",
+        ),
+        (
+            "PRIVATE_KEY=-----BEGIN PRIVATE KEY-----\nPRIVATE_INTERRUPTED\n",
+            "PRIVATE_KEY=[REDACTED]",
+        ),
     ],
 )
 async def test_remaining_formats_never_flush_private_contents_on_interruption(
@@ -1265,5 +1334,47 @@ def test_safe_urls_and_public_marker_neighbors_survive_character_chunks(tmp_path
                 writer("assistant.delta", {"text": safe})
         writer("assistant.delta", {"text": text_filter.finish()})
         assert "".join(e["text"] for e in read_events(path)) == text
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize(
+    "event_type, field", [("tool.call", "input"), ("tool.result", "result")]
+)
+@pytest.mark.parametrize("closed", [False, True])
+def test_private_blocks_in_nested_tool_text_end_at_marker_or_text_end(
+    tmp_path, event_type, field, closed
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    text = "Safe within text.\n-----BEGIN RSA PRIVATE KEY-----\nNOT_KEY_FIRST\nNOT_KEY_SECOND\n"
+    if closed:
+        text += "-----END RSA PRIVATE KEY-----\nSafe after closing."
+    blocks = [
+        {"type": "text", "text": "Safe neighboring block before."},
+        {"type": "text", "text": text},
+        {"type": "text", "text": "Safe neighboring block after."},
+    ]
+    payload = {"content": blocks, "encoded": json.dumps(blocks)}
+    try:
+        writer(
+            event_type, {"name": "read_file", "call_id": "synthetic", field: payload}
+        )
+        raw = path.read_text()
+        assert "NOT_KEY_FIRST" not in raw and "NOT_KEY_SECOND" not in raw
+        event = read_events(path)[0]
+        assert event["v"] == 1
+        expected_text = (
+            "Safe within text.\n"
+            + OMITTED
+            + ("\nSafe after closing." if closed else "")
+        )
+        expected_blocks = [
+            blocks[0],
+            {"type": "text", "text": expected_text},
+            blocks[2],
+        ]
+        assert event[field]["content"] == expected_blocks
+        assert json.loads(event[field]["encoded"]) == expected_blocks
     finally:
         writer.close()
