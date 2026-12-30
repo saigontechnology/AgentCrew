@@ -256,6 +256,11 @@ agentcrew job --agent "CodeAssistant" \
   ./src/**/*.py
 ```
 
+For live-only assistant and tool steps, add `--events-file /private/tmp/job/events.jsonl`
+with a fresh filename in a private directory. Stdout stays the final answer; the
+consumer drains and deletes the temporary JSONL file after the process stops.
+See the [job event wire contract and lifecycle](docs/job-events.md).
+
 **A2A server example:**
 
 ```bash

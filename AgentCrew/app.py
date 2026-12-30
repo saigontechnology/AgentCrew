@@ -524,12 +524,21 @@ class AgentCrewApplication:
         output_schema: str | None = None,
         token_usage_file: str | None = None,
         reason_effort: str | None = None,
+        events_file: str | None = None,
     ) -> str:
         from AgentCrew.modules.agents import LocalAgent, run_agent_loop
         from AgentCrew.modules.llm.model_registry import ModelRegistry
 
         previous_output_mode, restore_job_logs = _begin_job_output_mode()
+        event_writer = None
+        attempt = 0
+        schema_valid = None
         try:
+            if events_file:
+                from AgentCrew.modules.agents.job_events import JobEventWriter
+
+                event_writer = JobEventWriter(events_file, token_usage_file)
+                event_writer("job.started", {"agent": agent or "job"})
             with self._host_lifecycle() as runner:
                 runtime_model = self.setup.resolve_runtime_model(provider, model_id)
 
@@ -585,6 +594,7 @@ class AgentCrewApplication:
                         reset_inference_scope,
                     )
 
+                    nonlocal attempt, schema_valid
                     job_scope = f"job:{uuid.uuid4()}"
                     job_scope_token = bind_inference_scope(job_scope)
                     try:
@@ -600,6 +610,7 @@ class AgentCrewApplication:
                             schema_prompt, schema_dict = self._parse_output_schema(
                                 output_schema
                             )
+                            schema_valid = False
                             if (
                                 "structured_output"
                                 in ModelRegistry.get_model_capabilities(
@@ -674,6 +685,14 @@ class AgentCrewApplication:
                                 llm.model if llm else "",
                             )
 
+                        loop_events = {}
+                        if event_writer is not None:
+
+                            def on_event(event_type, fields):
+                                event_writer(event_type, {**fields, "attempt": attempt})
+
+                            loop_events["event_callback"] = on_event
+
                         while attempt < max_attempts:
                             attempt += 1
                             response, token_usage = await run_agent_loop(
@@ -681,6 +700,7 @@ class AgentCrewApplication:
                                 history=history,
                                 scope_id=job_scope,
                                 request_usage_callback=record_request_usage,
+                                **loop_events,
                             )
                             if not output_schema or not schema_dict:
                                 break
@@ -697,6 +717,16 @@ class AgentCrewApplication:
                                         ],
                                     }
                                 )
+                                if event_writer is not None and attempt < max_attempts:
+                                    event_writer(
+                                        "job.retry",
+                                        {
+                                            "attempt": attempt,
+                                            "next_attempt": attempt + 1,
+                                            "reason": "empty_response",
+                                            "scope": "schema",
+                                        },
+                                    )
                                 continue
 
                             success, retry_message = (
@@ -704,9 +734,20 @@ class AgentCrewApplication:
                                     response, schema_dict
                                 )
                             )
+                            schema_valid = success
                             if success:
                                 break
                             else:
+                                if event_writer is not None and attempt < max_attempts:
+                                    event_writer(
+                                        "job.retry",
+                                        {
+                                            "attempt": attempt,
+                                            "next_attempt": attempt + 1,
+                                            "reason": "schema_validation",
+                                            "scope": "schema",
+                                        },
+                                    )
                                 if retry_message:
                                     history.append(
                                         {
@@ -753,9 +794,30 @@ class AgentCrewApplication:
                     finally:
                         reset_inference_scope(job_scope_token)
 
-                return runner.run(execute_job())
-        except Exception:
+                result = runner.run(execute_job())
+            if event_writer is not None:
+                event_writer(
+                    "job.completed", {"attempt": attempt, "schema_valid": schema_valid}
+                )
+            return result
+        except BaseException as error:
+            if event_writer is not None:
+                event_writer(
+                    "job.failed",
+                    {
+                        "attempt": attempt,
+                        "status": "cancelled"
+                        if isinstance(
+                            error, (asyncio.CancelledError, KeyboardInterrupt)
+                        )
+                        else "error",
+                    },
+                )
+            if not isinstance(error, Exception):
+                raise
             logger.exception("Failed to run job")
             raise
         finally:
+            if event_writer is not None:
+                event_writer.close()
             _end_job_output_mode(previous_output_mode, restore_job_logs)
