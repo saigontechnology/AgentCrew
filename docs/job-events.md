@@ -74,14 +74,14 @@ ignore unknown fields/types and reject or explicitly handle unknown versions.
 |---|---|---|
 | `job.started` | `agent: string` | File is open, before runtime setup; `job` for the lightweight agent |
 | `round.started` | `attempt`, `round` | Beginning of a model request, including empty-response recovery requests |
-| `assistant.delta` | `attempt`, `round`, `text: string` | Visible **incremental** text, never the cumulative response or thinking stream |
-| `assistant.completed` | `attempt`, `round`, `status: string` | Stream ended/closed; status is `completed`, `error` or `cancelled`; contains no cumulative text |
+| `assistant.delta` | `attempt`, `round`, `text: string` | Sanitized visible **incremental** text; bounded lookahead can regroup/delay provider chunks; never cumulative response or thinking |
+| `assistant.completed` | `attempt`, `round`, `status: string` | Stream ended/closed after safe pending text is flushed; status is `completed`, `error` or `cancelled`; contains no cumulative text |
 | `tool.call` | `attempt`, `round`, `call_id: string`, `name: string`, `input: JSON` | Actual dispatch begins, or a validation/guard rejection is recorded |
 | `tool.result` | `attempt`, `round`, `call_id: string`, `name: string`, `status: string`, `result: JSON`, `duration_ms: number` | Outcome; duration uses a monotonic clock and is zero for unexecuted validation/guard rejections |
 | `round.completed` | `attempt`, `round`, `status: string` | `completed`, `retry`, `error` or `cancelled`; emitted before the next round starts |
 | `job.retry` (request) | `attempt`, `round`, `next_round: integer`, `scope: "request"`, `reason: "empty_response"`, `retry: integer` | Internal empty-response retry, not a new schema attempt |
 | `job.retry` (schema) | `attempt`, `next_attempt: integer`, `scope: "schema"`, `reason: string` | `schema_validation` or `empty_response`; only emitted when another attempt will run |
-| `job.completed` | `attempt`, `schema_valid: boolean or null` | Existing `run_job()` returned; null without schema validation, true on successful validation, false if existing retries exhausted |
+| `job.completed` | `attempt`, `schema_valid: boolean or null` | Existing `run_job()` returned; null when validation was skipped (including `{}`), true/false only after an actual validation outcome |
 | `job.failed` | `attempt`, `status: "error" or "cancelled"` | Existing job raised; intentionally no raw exception details |
 
 Tool result statuses:
@@ -108,7 +108,9 @@ responses). Rounds rejected by the guard may already have streamed visible text;
 those events do not imply that the discarded assistant round entered history.
 The current schema retry limit and return/exit semantics are unchanged: exhausted
 schema validation can still return the last cleaned response, hence
-`schema_valid: false` must not be treated as a validated answer.
+`schema_valid: false` must not be treated as a validated answer. An empty schema
+object (`--output-schema '{}'`) still skips validation as before and reports
+`schema_valid: null`; supplying a schema alone does not imply validation ran.
 
 ## Text and privacy policy
 
@@ -120,10 +122,16 @@ Structured text content blocks are included. Omitted content is replaced with
 
 - Reuse the existing tool-summary credential redactor for labeled secrets and
   bearer credentials, with additional structured credential-key protection.
+  Recognized token-count/usage fields such as `input_tokens`, `max_tokens`,
+  `reasoning_tokens` and `total_tokens` are preserved, not treated as credentials.
+  Genuine token/credential fields such as `token`, `access_token` and `api_key`
+  remain redacted.
 - Omit image/audio/file/resource/blob blocks, bytes, opaque objects, cycles,
   explicit binary/base64 fields, data URIs and long base64-like runs (128+
   characters). A long opaque identifier can conservatively be omitted too.
-- Omit thinking, signatures, provider state, internal metadata, and structured
+- Omit whole typed private reasoning/thinking blocks (including nested lists
+  and textual JSON) without removing neighboring visible text blocks. Also omit
+  thinking/signature fields, provider state, internal metadata, and structured
   `history`/`messages` fields. No private reasoning, encrypted continuation state,
   raw histories or provider metadata are sourced from the model stream.
 - Browser arguments use the existing safe metadata allowlist. Browser results,
@@ -132,11 +140,37 @@ Structured text content blocks are included. Omitted content is replaced with
   and private browser payloads.
 - Never serialize raw execution exception objects/messages to this channel.
 
-Redaction is conservative and heuristic, not a data-loss prevention guarantee:
-arbitrary unlabeled secrets in ordinary prose or split across assistant chunks
-cannot reliably be identified. Treat this private temporary file as sensitive,
-restrict readers, do not publish it, and delete it after the final drain. Visible
-assistant text is still the assistant's public output, not the thinking stream.
+Data-URI matching requires a standalone `data:` marker and its separating comma.
+Ordinary text such as `metadata:ready` and `data:ready` (without a URI comma) is
+preserved.
+
+### Assistant chunk-boundary handling
+
+A filter is created locally for each model round, including retries. It retains
+at most 256 characters of an unfinished word or candidate data-URI header between
+chunks, not the full response. Once a labeled credential/Bearer value or data-URI
+payload is recognized, its contents are suppressed incrementally, without first
+writing fragments and later attempting to retract them. Benign text continues
+to stream during the round; the trailing safe token/header is flushed before
+`assistant.completed` on success, error or cooperative cancellation. State is
+cleared at closure and never shared with the next tool round, empty-response
+retry, schema retry, or another job. Stdout, model history and the existing
+progress callback still receive the original output/chunks.
+
+Recognized credential labels use `:` or `=`; standalone Bearer values use a
+whitespace separator. Quoted values support escaped quotes. Authorization/Cookie
+headers conservatively suppress the rest of their line. Data-URI payloads end
+at whitespace, quotes or angle brackets. Oversized ambiguous words/headers are
+explicitly omitted rather than buffered without a bound. Delta boundaries need
+not match the provider's chunk boundaries.
+
+Redaction remains conservative and heuristic, not arbitrary data-loss prevention:
+unlabeled or obfuscated secrets, encoded markers, unusual separators and other
+unrecognized forms cannot reliably be identified. Ordinary prose resembling a
+credential can be over-redacted, as can oversized ambiguous tokens/URI headers.
+Treat this private temporary file as sensitive, restrict readers, do not publish
+it, and delete it after the final drain. Visible assistant text is still the
+assistant's public output, not the thinking stream.
 
 ## Example
 

@@ -610,7 +610,6 @@ class AgentCrewApplication:
                             schema_prompt, schema_dict = self._parse_output_schema(
                                 output_schema
                             )
-                            schema_valid = False
                             if (
                                 "structured_output"
                                 in ModelRegistry.get_model_capabilities(

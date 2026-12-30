@@ -16,7 +16,11 @@ from click.testing import CliRunner
 
 from AgentCrew.modules.agents import agent_runner
 from AgentCrew.modules.agents.agent_response_stream import AgentResponseStream
-from AgentCrew.modules.agents.job_events import OMITTED, JobEventWriter
+from AgentCrew.modules.agents.job_events import (
+    OMITTED,
+    AssistantTextFilter,
+    JobEventWriter,
+)
 from AgentCrew.modules.agents.local_agent import LocalAgent
 from AgentCrew.modules.agents.tool_loop_guard import ToolLoopGuard
 from AgentCrew.modules.events.hooks import CancelOperation
@@ -304,11 +308,10 @@ async def test_parallel_result_is_live_before_batch_exit_but_history_stays_order
         "fast",
     ]
     events = read_events(path)
-    assert [e["text"] for e in events if e["type"] == "assistant.delta"] == [
-        "Inspect",
-        " now",
-        "Done",
-    ]
+    assert (
+        "".join(e["text"] for e in events if e["type"] == "assistant.delta")
+        == "Inspect nowDone"
+    )
     assert "PRIVATE_" not in path.read_text()
     assert any(
         c.args == ("thinking", "PRIVATE_THINKING") for c in progress.await_args_list
@@ -510,6 +513,7 @@ def test_actual_job_schema_retries_usage_isolation_and_lifetime(
         events = read_events(events_path)
         assert events[0]["type"] == "job.started"
         assert events[-1] == {**events[-1], "type": "job.completed", "attempt": 2}
+        assert events[-1]["schema_valid"] is True
         assert [
             (e["scope"], e["reason"], e["attempt"], e["next_attempt"])
             for e in events
@@ -716,3 +720,383 @@ def test_nested_browser_history_and_prefixed_credentials_are_private(tmp_path):
     events = read_events(path)
     assert all(event["call_id"] == identifier for event in events)
     assert events[0]["input"]["tool_uses"] == [OMITTED]
+
+
+@pytest.mark.parametrize(
+    "block_type",
+    [
+        "reasoning",
+        "thinking",
+        "redacted_thinking",
+        "reasoning_content",
+        "analysis_text",
+    ],
+)
+def test_typed_private_blocks_are_omitted_from_file_without_losing_visible_neighbors(
+    tmp_path, block_type
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    private = {
+        "type": block_type,
+        "text": "PRIVATE_BLOCK_TEXT",
+        "content": [{"text": "PRIVATE_BLOCK_CONTENT"}],
+    }
+    visible = {"type": "text", "text": "Neighboring visible text."}
+    payload = {
+        "blocks": [visible, [private, visible]],
+        "encoded": json.dumps([private, visible]),
+    }
+    for event_type, key in (("tool.call", "input"), ("tool.result", "result")):
+        writer(event_type, {"name": "read_file", key: payload})
+    writer.close()
+    assert "PRIVATE_BLOCK" not in path.read_text()
+    for event in read_events(path):
+        value = event.get("input", event.get("result"))
+        assert value["blocks"] == [visible, [OMITTED, visible]]
+        assert json.loads(value["encoded"]) == [OMITTED, visible]
+
+
+def test_ordinary_data_labels_and_token_counts_survive_file_redaction(tmp_path):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    ordinary = (
+        "metadata:ready data:ready input_tokens=12 max_tokens:64 reasoning_tokens=4"
+    )
+    payload = {
+        "input_tokens": 12,
+        "max_tokens": 64,
+        "reasoning_tokens": 4,
+        "token_usage": {"total_tokens": 80},
+        "text": ordinary,
+        "token": "PRIVATE_TOKEN",
+        "api_key": "PRIVATE_KEY",
+    }
+    writer("tool.result", {"name": "read_file", "result": payload})
+    writer.close()
+    assert "PRIVATE_" not in path.read_text()
+    value = read_events(path)[0]["result"]
+    assert value == {**payload, "token": "[REDACTED]", "api_key": "[REDACTED]"}
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            "Visible Authorization: Bearer SPLIT_VALUE\nAfter.",
+            "Visible Authorization: [REDACTED]\nAfter.",
+        ),
+        ("Visible Bearer SPLIT_VALUE after.", "Visible Bearer [REDACTED] after."),
+        ("Visible api_key=SPLIT_VALUE after.", "Visible api_key=[REDACTED] after."),
+        (
+            "Visible data:text/plain;base64,SPLIT_VALUE after.",
+            "Visible " + OMITTED + " after.",
+        ),
+        (
+            "metadata:ready data:ready max_tokens=42",
+            "metadata:ready data:ready max_tokens=42",
+        ),
+    ],
+)
+def test_every_marker_split_is_safe_in_actual_jsonl(tmp_path, text, expected):
+    for split in range(len(text) + 1):
+        path = tmp_path / f"events-{split}"
+        writer = JobEventWriter(str(path))
+        text_filter = AssistantTextFilter()
+        for chunk in (text[:split], text[split:]):
+            safe = text_filter.feed(chunk)
+            if safe:
+                writer("assistant.delta", {"round": 1, "text": safe})
+            assert "SPLIT_VALUE" not in path.read_text()
+        tail = text_filter.finish()
+        if tail:
+            writer("assistant.delta", {"round": 1, "text": tail})
+        writer.close()
+        reconstructed = "".join(event["text"] for event in read_events(path))
+        assert reconstructed == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sensitive_chunks",
+    [
+        ["Auth", "orization: Bea", "rer ", "PRIVATE_FIRST", "PRIVATE_SECOND", "\n"],
+        ["Be", "arer ", "PRIVATE_FIRST", "PRIVATE_SECOND", "\n"],
+        ["api_", "key", "=", "PRIVATE_FIRST", "PRIVATE_SECOND", "\n"],
+        [
+            "da",
+            "ta:",
+            "text/plain;base",
+            "64,",
+            "PRIVATE_FIRST",
+            "PRIVATE_SECOND",
+            "\n",
+        ],
+        list("Authorization: Bearer PRIVATE_FIRSTPRIVATE_SECOND\n"),
+        list("data:text/plain;base64,PRIVATE_FIRSTPRIVATE_SECOND\n"),
+    ],
+)
+async def test_stream_filter_is_live_and_never_writes_credential_fragments(
+    tmp_path, sensitive_chunks
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent([])
+    pending = asyncio.Event()
+    release = asyncio.Event()
+    chunks = ["Benign text is live.\n", *sensitive_chunks, "Safe tail "]
+
+    async def items(state):
+        agent_callback([], TokenUsage())
+        response = ""
+        for chunk in chunks:
+            response += chunk
+            yield response, chunk, None
+            raw = path.read_text()
+            assert "PRIVATE_FIRST" not in raw and "PRIVATE_SECOND" not in raw
+        pending.set()
+        await release.wait()
+
+    def process_messages(history, callback, *, tools_enabled):
+        nonlocal agent_callback
+        agent_callback = callback
+        return AgentResponseStream(agent, lambda: None, items)
+
+    agent_callback = None
+    agent.process_messages = process_messages
+    progress = AsyncMock()
+    task = asyncio.create_task(run(agent, writer, progress_callback=progress))
+    try:
+        await asyncio.wait_for(pending.wait(), 2)
+        live = read_events(path)
+        assert not task.done()
+        assert not any(e["type"] == "assistant.completed" for e in live)
+        text = "".join(e["text"] for e in live if e["type"] == "assistant.delta")
+        sensitive = "".join(sensitive_chunks)
+        if sensitive.startswith("Authorization"):
+            safe_middle = "Authorization: [REDACTED]\n"
+        elif sensitive.startswith("Bearer"):
+            safe_middle = "Bearer [REDACTED]\n"
+        elif sensitive.startswith("api_key"):
+            safe_middle = "api_key=[REDACTED]\n"
+        else:
+            safe_middle = OMITTED + "\n"
+        assert text == "Benign text is live.\n" + safe_middle + "Safe tail "
+        release.set()
+        response, _usage = await asyncio.wait_for(task, 2)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        writer.close()
+    assert response == "".join(chunks)
+    assert [c.args for c in progress.await_args_list] == [
+        ("response", chunk) for chunk in chunks
+    ]
+    assert (
+        "PRIVATE_FIRST" not in path.read_text()
+        and "PRIVATE_SECOND" not in path.read_text()
+    )
+    assert read_events(path)[-1]["type"] == "round.completed"
+
+
+@pytest.mark.asyncio
+async def test_filter_flushes_safe_tails_and_resets_between_tool_rounds(tmp_path):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent(
+        [
+            ([call("tool")], ["Safe start\nAuthorization: Bearer PRIVATE_ROUND"]),
+            ([], ["Next round metadata:ready data:ready"]),
+        ]
+    )
+    response, _usage = await run(agent, writer)
+    writer.close()
+    assert response == "Next round metadata:ready data:ready"
+    assert "PRIVATE_ROUND" not in path.read_text()
+    events = read_events(path)
+    second = [e for e in events if e.get("round") == 2]
+    assert (
+        "".join(e["text"] for e in second if e["type"] == "assistant.delta") == response
+    )
+    assert second[-2]["type"] == "assistant.completed"
+    assert second[-3]["type"] == "assistant.delta"
+    assert second[-3]["text"] == "data:ready"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_interruption_flushes_safe_pending_text_without_carry_contamination(
+    tmp_path, cancelled
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent([])
+
+    async def items(state):
+        yield "Visible trailingword", "Visible trailingword", None
+        if cancelled:
+            raise asyncio.CancelledError()
+        raise RuntimeError("PRIVATE_ERROR")
+
+    agent.process_messages = lambda *args, **kwargs: AgentResponseStream(
+        agent, lambda: None, items
+    )
+    with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
+        await run(agent, writer)
+    events = read_events(path)
+    assert (
+        "".join(e["text"] for e in events if e["type"] == "assistant.delta")
+        == "Visible trailingword"
+    )
+    assert events[-2]["type"] == "assistant.completed"
+    assert events[-3]["text"] == "trailingword"
+    next_agent = make_agent([([], ["Clean data:ready"])])
+    await run(next_agent, writer, event_round=2)
+    writer.close()
+    assert (
+        "".join(
+            e["text"]
+            for e in read_events(path)
+            if e["type"] == "assistant.delta" and e["round"] == 2
+        )
+        == "Clean data:ready"
+    )
+
+
+def test_filter_carry_is_bounded_and_safe_text_does_not_wait_for_completion(tmp_path):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    text_filter = AssistantTextFilter()
+    for _ in range(30):
+        safe = text_filter.feed("safe ordinary text. " * 100)
+        writer("assistant.delta", {"text": safe})
+        assert len(text_filter._pending) <= text_filter.MAX_PENDING
+    assert "safe ordinary text. " * 100 in path.read_text()
+    for _ in range(20):
+        safe = text_filter.feed("x" * 1000)
+        if safe:
+            writer("assistant.delta", {"text": safe})
+        assert len(text_filter._pending) <= text_filter.MAX_PENDING
+    writer.close()
+
+
+def test_empty_schema_reports_null_without_changing_skipped_validation(
+    tmp_path, monkeypatch
+):
+    from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+    monkeypatch.setattr(ModelRegistry, "get_model_capabilities", Mock(return_value=[]))
+    agent = make_agent([([], ['  {"unvalidated":true}  '])])
+    app = make_app(agent)
+    app._parse_output_schema.return_value = ("empty schema", {})
+    path = tmp_path / "events"
+    response = AgentCrewApplication.run_job(
+        app, "fixture", agent="offline", events_file=str(path), output_schema="{}"
+    )
+    assert response == '{"unvalidated":true}'
+    app._validate_response_against_schema.assert_not_called()
+    assert read_events(path)[-1]["schema_valid"] is None
+
+
+def test_scheme_prefixed_labeled_values_do_not_release_the_credential(tmp_path):
+    text = "Before access_token=Bearer PRIVATE_VALUE after."
+    for split in range(len(text) + 1):
+        path = tmp_path / f"events-{split}"
+        writer = JobEventWriter(str(path))
+        text_filter = AssistantTextFilter()
+        for chunk in (text[:split], text[split:]):
+            writer("assistant.delta", {"text": text_filter.feed(chunk)})
+            assert "PRIVATE_VALUE" not in path.read_text()
+        writer("assistant.delta", {"text": text_filter.finish()})
+        writer.close()
+        assert (
+            "".join(e["text"] for e in read_events(path))
+            == "Before access_token=[REDACTED] after."
+        )
+
+
+def test_schema_retry_does_not_inherit_sensitive_stream_state(tmp_path, monkeypatch):
+    from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+    monkeypatch.setattr(ModelRegistry, "get_model_capabilities", Mock(return_value=[]))
+    agent = make_agent(
+        [([], ["Authorization: Bearer ", "PRIVATE_SCHEMA"]), ([], ['{"ok":true}'])]
+    )
+    app = make_app(agent, [(False, "retry"), (True, None)])
+    path = tmp_path / "events"
+    response = AgentCrewApplication.run_job(
+        app, "fixture", agent="offline", events_file=str(path), output_schema="schema"
+    )
+    assert response == '{"ok":true}'
+    assert "PRIVATE_SCHEMA" not in path.read_text()
+    events = read_events(path)
+    assert events[-1]["schema_valid"] is True
+    assert (
+        "".join(
+            e["text"]
+            for e in events
+            if e["type"] == "assistant.delta" and e["attempt"] == 2
+        )
+        == response
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_sensitive_round_does_not_suppress_next_independent_round(
+    tmp_path,
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent([])
+
+    async def items(state):
+        yield (
+            "Authorization: Bearer PRIVATE_FAILURE",
+            "Authorization: Bearer PRIVATE_FAILURE",
+            None,
+        )
+        raise RuntimeError("PRIVATE_ERROR")
+
+    agent.process_messages = lambda *args, **kwargs: AgentResponseStream(
+        agent, lambda: None, items
+    )
+    with pytest.raises(RuntimeError):
+        await run(agent, writer)
+    next_agent = make_agent([([], ["Visible next round."])])
+    await run(next_agent, writer, event_round=2)
+    writer.close()
+    assert "PRIVATE_" not in path.read_text()
+    assert (
+        "".join(
+            e["text"]
+            for e in read_events(path)
+            if e["type"] == "assistant.delta" and e["round"] == 2
+        )
+        == "Visible next round."
+    )
+
+
+@pytest.mark.asyncio
+async def test_empty_response_retry_starts_with_fresh_filter_and_flushes_safe_text(
+    tmp_path,
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent([([], []), ([], ["After empty metadata:ready data:ready"])])
+    response, _usage = await run(agent, writer)
+    writer.close()
+    events = read_events(path)
+    assert [(e["scope"], e["reason"]) for e in events if e["type"] == "job.retry"] == [
+        ("request", "empty_response")
+    ]
+    assert (
+        "".join(
+            e["text"]
+            for e in events
+            if e["type"] == "assistant.delta" and e["round"] == 2
+        )
+        == response
+    )
+    assert response == "After empty metadata:ready data:ready"

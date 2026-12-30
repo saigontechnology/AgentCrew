@@ -17,6 +17,203 @@ from loguru import logger
 EventCallback = Callable[[str, dict[str, Any]], None]
 OMITTED = "[OMITTED: non-text or private content]"
 CREDENTIAL_KEYS = r"password|passwd|secret|credential|api[_-]?key|access[_-]?key|token|authorization|cookie|private[_-]?key"
+TOKEN_COUNTS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "max_tokens",
+        "max_input_tokens",
+        "max_output_tokens",
+        "total_tokens",
+        "cached_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "delegated_tokens",
+        "reasoning_tokens",
+        "token_count",
+        "token_counts",
+        "token_usage",
+    }
+)
+PRIVATE_BLOCK_TYPES = frozenset(
+    {
+        "reasoning",
+        "thinking",
+        "redacted_thinking",
+        "reasoning_content",
+        "thinking_content",
+        "reasoning_text",
+        "reasoning_summary",
+        "reasoning_summary_text",
+        "analysis",
+        "analysis_text",
+        "thought",
+        "thoughts",
+    }
+)
+DATA_URI = re.compile(r"(?i)(?<![\w])data:[^\s\"'<>,]*,[^\s\"'<>]*")
+
+
+def _is_credential_key(key: str) -> bool:
+    normalized = key.lower().strip().removeprefix("--").replace("-", "_")
+    return normalized not in TOKEN_COUNTS and bool(
+        re.search(CREDENTIAL_KEYS, key, re.IGNORECASE)
+    )
+
+
+class AssistantTextFilter:
+    """Bounded, per-round lookahead; never emit a value before recognizing its label."""
+
+    MAX_PENDING = 256
+
+    def __init__(self) -> None:
+        self._mode = "text"
+        self._pending = ""
+        self._header = False
+        self._quote = ""
+        self._escaped = False
+        self._previous = ""
+        self._word_boundary = True
+        self._redacted = False
+        self._scheme = ""
+
+    def feed(self, text: str) -> str:
+        """Return safe text now, carrying at most one token or data-URI header."""
+        output = []
+        for char in text:
+            again = True
+            while again:
+                again = False
+                if self._mode == "secret_wait":
+                    if char.isspace():
+                        if not self._redacted:
+                            output.append(char)
+                    else:
+                        output.append(
+                            (char if char in "\"'" else "")
+                            + ("" if self._redacted else "[REDACTED]")
+                        )
+                        self._redacted = True
+                        if char in "\"'":
+                            self._quote = char
+                            self._escaped = False
+                            self._mode = "quoted_secret"
+                        else:
+                            self._scheme = char.lower()
+                            self._mode = "secret"
+                    continue
+                if self._mode == "quoted_secret":
+                    if char == self._quote and not self._escaped:
+                        output.append(char)
+                        self._mode = "text"
+                    self._escaped = char == "\\" and not self._escaped
+                    continue
+                if self._mode == "secret":
+                    if (
+                        not self._header
+                        and char.isspace()
+                        and self._scheme in {"bearer", "basic"}
+                    ):
+                        self._scheme = ""
+                        self._mode = "secret_wait"
+                        continue
+                    self._scheme = (
+                        (self._scheme + char.lower())[:7]
+                        if len(self._scheme) < 7
+                        else self._scheme
+                    )
+                    if char in "\r\n" or (
+                        not self._header and (char.isspace() or char in ",;}\"'<>]")
+                    ):
+                        self._mode = "text"
+                        again = True
+                    continue
+                if self._mode == "label":
+                    if char in ":=":
+                        output.append(char)
+                        self._redacted = False
+                        self._mode = "secret_wait"
+                    elif char.isspace() or char in "\"'":
+                        output.append(char)
+                    else:
+                        self._mode = "text"
+                        again = True
+                    continue
+                if self._mode in {"data", "data_overflow"}:
+                    if char == ",":
+                        if self._mode == "data":
+                            output.append(OMITTED)
+                        self._pending = ""
+                        self._mode = "data_payload"
+                    elif char.isspace() or char in "\"'<>":
+                        output.append(self._pending)
+                        self._pending = ""
+                        self._mode = "text"
+                        again = True
+                    elif self._mode == "data":
+                        self._pending += char
+                        if len(self._pending) > self.MAX_PENDING:
+                            output.append(OMITTED)
+                            self._pending = ""
+                            self._mode = "data_overflow"
+                    continue
+                if self._mode == "data_payload":
+                    if char.isspace() or char in "\"'<>":
+                        self._mode = "text"
+                        again = True
+                    continue
+                if self._mode == "word_overflow":
+                    if not (char.isalnum() or char in "_-"):
+                        self._mode = "text"
+                        again = True
+                    continue
+                if char.isalnum() or char in "_-":
+                    if not self._pending:
+                        self._word_boundary = not (
+                            self._previous.isalnum() or self._previous == "_"
+                        )
+                    self._pending += char
+                    if len(self._pending) > self.MAX_PENDING:
+                        output.append(OMITTED)
+                        self._pending = ""
+                        self._mode = "word_overflow"
+                    continue
+                word, self._pending = self._pending, ""
+                if word.lower() == "data" and char == ":" and self._word_boundary:
+                    self._pending = word + char
+                    self._mode = "data"
+                elif word.lower() == "bearer" and char.isspace():
+                    output.append(word + char)
+                    self._header = False
+                    self._redacted = False
+                    self._mode = "secret_wait"
+                elif (
+                    word
+                    and _is_credential_key(word)
+                    and (char.isspace() or char in "\"':=")
+                ):
+                    output.append(word + char)
+                    self._header = word.lower() in {"authorization", "cookie"}
+                    self._redacted = False
+                    self._mode = "secret_wait" if char in ":=" else "label"
+                else:
+                    output.append(word + char)
+            self._previous = char
+        return "".join(output)
+
+    def finish(self) -> str:
+        """Flush incomplete safe tokens; discard only already-classified values."""
+        pending = self._pending if self._mode in {"text", "data"} else ""
+        self._pending = ""
+        self._mode = "text"
+        self._header = False
+        self._quote = ""
+        self._escaped = False
+        self._previous = ""
+        self._word_boundary = True
+        self._redacted = False
+        self._scheme = ""
+        return pending
 
 
 def emit_event(callback: EventCallback | None, event_type: str, **fields: Any) -> None:
@@ -45,7 +242,7 @@ def _text_value(value: Any, ancestors: set[int] | None = None) -> Any:
                 if sanitized == parsed
                 else json.dumps(sanitized, ensure_ascii=False)
             )
-        value = re.sub(r"data:[^\s\"'<>]+", OMITTED, value, flags=re.IGNORECASE)
+        value = DATA_URI.sub(OMITTED, value)
         value = re.sub(r"[A-Za-z0-9+/=_-]{128,}", OMITTED, value)
         value = re.sub(
             r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
@@ -64,7 +261,11 @@ def _text_value(value: Any, ancestors: set[int] | None = None) -> Any:
             r"(?i)((?:[\w-]*(?:"
             + CREDENTIAL_KEYS
             + r""")[\w-]*)["']?\s*[:=]\s*)(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)""",
-            lambda match: match[1] + "[REDACTED]",
+            lambda match: (
+                match[1] + "[REDACTED]"
+                if _is_credential_key(re.split(r"[\"'\s:=]", match[1], maxsplit=1)[0])
+                else match[0]
+            ),
             value,
         )
     if value is None or isinstance(value, (bool, int)):
@@ -76,6 +277,11 @@ def _text_value(value: Any, ancestors: set[int] | None = None) -> Any:
     ancestors.add(id(value))
     try:
         if isinstance(value, dict):
+            if (
+                isinstance(value.get("type"), str)
+                and value["type"].lower() in PRIVATE_BLOCK_TYPES
+            ):
+                return OMITTED
             if isinstance(value.get("type"), str) and value["type"] in {
                 "image",
                 "image_url",
@@ -93,11 +299,14 @@ def _text_value(value: Any, ancestors: set[int] | None = None) -> Any:
             for key, item in value.items():
                 if not isinstance(key, str):
                     continue
-                if re.search(CREDENTIAL_KEYS, key, re.IGNORECASE):
+                if _is_credential_key(key):
                     safe[key] = "[REDACTED]"
-                elif re.search(
-                    r"(?i)base64|binary|encrypted_content|signature|thinking|reasoning|provider_state|provider_metadata|browser|^_metadata$|^history$|^messages$",
-                    key,
+                elif (
+                    key.lower() not in TOKEN_COUNTS
+                    and re.search(
+                        r"(?i)base64|binary|encrypted_content|signature|thinking|reasoning|provider_state|provider_metadata|browser|^_metadata$|^history$|^messages$",
+                        key,
+                    )
                 ) or key in {
                     "image",
                     "image_url",
