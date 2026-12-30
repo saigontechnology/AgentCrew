@@ -234,9 +234,61 @@ class AnthropicService(BaseLLMService):
                     )
                 AnthropicService._validate_message_content(role, block.get("content"))
 
+    @staticmethod
+    def _is_replayable_thinking(block: Any) -> bool:
+        """A thinking block can only be replayed with its own text and signature."""
+        if not isinstance(block, dict):
+            return False
+        if block.get("type") == "redacted_thinking":
+            return bool(block.get("data"))
+        return bool(
+            str(block.get("thinking", "")).strip()
+            and isinstance(block.get("signature"), str)
+            and block["signature"]
+        )
+
+    @classmethod
+    def _sanitize_thinking_blocks(
+        cls, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Remove thinking blocks Anthropic would reject with an invalid signature.
+
+        Signatures are bound to the exact thinking text, model and account, so
+        blocks that are unsigned, empty, or produced by another provider or model
+        cannot be validated. Thinking from turns before the latest user message is
+        ignored by the API, so it is dropped. Only the current tool-use turn keeps
+        its signed blocks.
+        """
+        last_user_idx = -1
+        for idx, msg in enumerate(messages):
+            if msg.get("role") in ("user", "consolidated"):
+                last_user_idx = idx
+
+        sanitized: list[dict[str, Any]] = []
+        for idx, msg in enumerate(messages):
+            content = msg.get("content")
+            if msg.get("role") != "assistant" or not isinstance(content, list):
+                sanitized.append(msg)
+                continue
+            kept = []
+            for block in content:
+                is_thinking = isinstance(block, dict) and block.get("type") in (
+                    "thinking",
+                    "redacted_thinking",
+                )
+                if is_thinking and (
+                    idx < last_user_idx or not cls._is_replayable_thinking(block)
+                ):
+                    continue
+                kept.append(block)
+            if len(kept) != len(content):
+                msg = {**msg, "content": kept}
+            sanitized.append(msg)
+        return sanitized
+
     def _convert_internal_format(self, messages: list[dict[str, Any]]) -> Any:
         claude_messages = []
-        for msg in messages:
+        for msg in self._sanitize_thinking_blocks(messages):
             claude_msg = {"role": msg.get("role", "")}
             if claude_msg["role"] == "tool" or claude_msg["role"] == "consolidated":
                 claude_msg["role"] = "user"
@@ -285,7 +337,7 @@ class AnthropicService(BaseLLMService):
                     claude_msg["content"] = [tool_result]
                 else:
                     # Regular content
-                    if msg["content"] is str:
+                    if isinstance(msg["content"], str):
                         claude_msg["content"] = [
                             {"type": "text", "text": msg["content"]}
                         ]
@@ -294,11 +346,51 @@ class AnthropicService(BaseLLMService):
                             msg["content"]
                         )
 
+            # Anthropic rejects empty/whitespace-only text blocks
+            content = claude_msg.get("content")
+            if isinstance(content, list):
+                content = [
+                    b
+                    for b in content
+                    if not (
+                        isinstance(b, dict)
+                        and b.get("type") == "text"
+                        and not str(b.get("text", "")).strip()
+                    )
+                ]
+                if not content:
+                    content = [{"type": "text", "text": "(empty)"}]
+                claude_msg["content"] = content
+            elif isinstance(content, str) and not content.strip():
+                claude_msg["content"] = [{"type": "text", "text": "(empty)"}]
+
             self._validate_message_content(
                 claude_msg["role"], claude_msg.get("content")
             )
             claude_messages.append(claude_msg)
         return claude_messages
+
+    @staticmethod
+    def _format_refusal_message(message: Any) -> str:
+        """Describe an API refusal, including the reason when the API provides one."""
+        details = []
+        stop_details = getattr(message, "stop_details", None)
+        category = getattr(stop_details, "category", None)
+        explanation = getattr(stop_details, "explanation", None)
+        if category:
+            details.append(f"category: {category}")
+        if explanation:
+            details.append(f"reason: {explanation}")
+        message_id = getattr(message, "id", None)
+        if isinstance(message_id, str) and message_id:
+            details.append(f"message id: {message_id}")
+        text = (
+            "Request has been refused. Please create new conversation or "
+            "rollback to older message."
+        )
+        if details:
+            text += f" ({'; '.join(details)})"
+        return text
 
     def process_stream_chunk(
         self,
@@ -361,9 +453,7 @@ class AnthropicService(BaseLLMService):
                 hasattr(chunk.message, "stop_reason")
                 and chunk.message.stop_reason == "refusal"
             ):
-                raise ValueError(
-                    "Request has been refused. Please create new conversation or rollback to older message."
-                )
+                raise ValueError(self._format_refusal_message(chunk.message))
 
             elif (
                 hasattr(chunk.message, "stop_reason")
