@@ -163,23 +163,51 @@ def chat_content(message):
 async def test_refresh_is_provider_safe_and_keeps_resource_metadata(
     harness, empty, parallel
 ):
+    second_uri = "ui://screens/example%20screen.html?view=grid&language=vi#section-2"
+    expected_resources = [
+        {
+            "uri": URI,
+            "name": "Example",
+            "title": "Màn hình\nDetails",
+            "description": "Fictional café\nSecond line.",
+            "mimeType": "text/plain",
+        },
+        {"uri": second_uri, "name": "Minimal resource"},
+    ]
     if empty:
         harness.session.list_resources.return_value.resources = []
+        expected_resources = []
+        expected_text = "### Server: `fixture`\n\nNo resources available."
+    else:
+        first_resource = harness.session.list_resources.return_value.resources[0]
+        first_resource.title = "Màn hình\nDetails"
+        first_resource.description = "Fictional café\nSecond line."
+        harness.session.list_resources.return_value.resources.append(
+            Resource(uri=second_uri, name="Minimal resource")
+        )
+        expected_text = (
+            "### Server: `fixture`\n\n"
+            "- Resource\n"
+            f"  - **uri**: `{URI}`\n"
+            "  - **name**: Example\n"
+            "  - **title**: Màn hình\n    Details\n"
+            "  - **description**: Fictional café\n    Second line.\n"
+            "  - **mimeType**: text/plain\n"
+            "- Resource\n"
+            f"  - **uri**: `{second_uri}`\n"
+            "  - **name**: Minimal resource"
+        )
     message = await execute(harness, "fixture__refresh_resources", parallel=parallel)
     content = chat_content(message)
-    assert isinstance(content, list)
-    assert len(content) == 1
-    assert content[0]["type"] == "text"
-    payload = json.loads(content[0]["text"])
-    assert payload == {
-        "server": "fixture",
-        "resources": harness.service.server_resources["fixture"],
-    }
-    assert bool(payload["resources"]) is not empty
+    assert content == [{"type": "text", "text": expected_text}]
+    assert harness.service.server_resources["fixture"] == expected_resources
+    harness.service._replace_server_resources.assert_awaited_once_with(
+        "fixture", expected_resources
+    )
     harness.service._close_session.assert_awaited_once()
     harness.service._publish_refreshed_mcp_resources.assert_called_once_with(
         "fixture",
-        payload["resources"],
+        expected_resources,
         harness.agent,
         require_active=False,
     )

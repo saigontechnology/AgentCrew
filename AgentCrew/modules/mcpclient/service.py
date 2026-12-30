@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import os
 import random
 import sys
@@ -949,15 +948,17 @@ class MCPService:
                     len(refreshed),
                     server_name,
                 )
-                return [
-                    {
-                        "type": "text",
-                        "text": json.dumps(
-                            {"server": server_name, "resources": refreshed},
-                            ensure_ascii=False,
-                        ),
-                    }
-                ]
+                lines = [f"### Server: `{server_name}`", ""]
+                for resource in refreshed:
+                    lines.extend(["- Resource", f"  - **uri**: `{resource['uri']}`"])
+                    for key in ("name", "title", "description", "mimeType"):
+                        value = resource.get(key)
+                        if value is not None and value != "":
+                            text = str(value).replace("\n", "\n    ")
+                            lines.append(f"  - **{key}**: {text}")
+                if not refreshed:
+                    lines.append("No resources available.")
+                return [{"type": "text", "text": "\n".join(lines)}]
 
             return refresh_resources
 
