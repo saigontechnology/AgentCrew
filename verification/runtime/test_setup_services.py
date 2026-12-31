@@ -29,7 +29,7 @@ def startup(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENTCREW_PERSISTENCE_DIR", str(tmp_path / "persistents"))
     for key in (
         "WEB_SEARCH_PROVIDER", "TAVILY_API_KEY", "FIRECRAWL_API_KEY",
-        "KEENABLE_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+        "KEENABLE_API_KEY", "TINYFISH_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
         "DEEPINFRA_API_KEY", "ELEVENLABS_API_KEY",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -95,7 +95,7 @@ def startup(monkeypatch, tmp_path):
         module(name, **{attribute: factory(name)})
     module("web_search", **{
         f"{provider}SearchService": factory(f"search.{provider.lower()}")
-        for provider in ("Tavily", "Keenable", "Firecrawl")
+        for provider in ("Tavily", "Keenable", "Firecrawl", "Tinyfish")
     })
     module("command_execution", CommandExecutionService=SimpleNamespace(
         get_instance=factory("command_execution")
@@ -238,7 +238,7 @@ def test_success_preserves_order_registration_trust_and_ownership(
     assert not h.notices
 
 
-@pytest.mark.parametrize("provider", ["tavily", "keenable", "firecrawl"])
+@pytest.mark.parametrize("provider", ["tavily", "keenable", "firecrawl", "tinyfish"])
 def test_search_provider_selection(startup, monkeypatch, provider):
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", provider)
     services = startup.run(need_memory=False)
@@ -274,6 +274,16 @@ def test_optional_failures_do_not_stop_other_services(startup, monkeypatch, name
         assert h.app._standalone_llm_services == [h.main]
     else:
         h.manager.close_service.assert_not_called()
+
+
+def test_missing_tinyfish_key_points_to_tinyfish(startup, monkeypatch):
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "tinyfish")
+    startup.errors["search.tinyfish"] = ValueError("TINYFISH_API_KEY not found in environment variables")
+    services = startup.run(need_memory=False)
+    assert services["web_search"] is None
+    assert len(startup.notices) == 1
+    assert "https://agent.tinyfish.ai/api-keys" in startup.notices[0]
+    assert "tavily" not in startup.notices[0].lower()
 
 
 @pytest.mark.parametrize("shrink,summary", [(False, True), (True, False), (False, False)])
