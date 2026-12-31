@@ -1,0 +1,1000 @@
+"""Offline JSONL job contract, with no providers, credentials or user state."""
+
+import asyncio
+import importlib
+import json
+import socket
+import stat
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+from click.testing import CliRunner
+
+from AgentCrew.modules.agents import agent_runner
+from AgentCrew.modules.agents.agent_response_stream import AgentResponseStream
+from AgentCrew.modules.agents.job_events import (
+    OMITTED,
+    JobEventWriter,
+)
+from AgentCrew.modules.agents.local_agent import LocalAgent
+from AgentCrew.modules.agents.tool_loop_guard import ToolLoopGuard
+from AgentCrew.modules.events.hooks import CancelOperation
+from AgentCrew.modules.llm.token_usage import TokenUsage
+
+with patch("socket.has_ipv6", False):
+    from AgentCrew.app import AgentCrewApplication
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch, tmp_path):
+    def reject(*args, **kwargs):
+        raise AssertionError("No network in job event verification")
+
+    monkeypatch.setattr(socket.socket, "connect", reject)
+    monkeypatch.setattr(socket.socket, "connect_ex", reject)
+    monkeypatch.setattr(socket, "create_connection", reject)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("AGENTCREW_DISABLE_GUI", "true")
+    assert (
+        Path(agent_runner.__file__).resolve()
+        == ROOT / "AgentCrew/modules/agents/agent_runner.py"
+    )
+    monkeypatch.setattr(
+        agent_runner, "ToolLoopGuard", lambda: ToolLoopGuard(max_tool_rounds=10)
+    )
+
+
+def read_events(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def call(identifier, name="read_file", **arguments):
+    return {"id": identifier, "name": name, "input": arguments}
+
+
+def make_agent(rounds, execute=None):
+    agent = object.__new__(LocalAgent)
+    agent.name = "offline"
+    agent.history = []
+    agent.llm = SimpleNamespace(provider_name="offline", model="offline")
+    agent.validate_tool_use = Mock(
+        side_effect=lambda tool: (
+            "Invalid input" if tool["input"].get("invalid") else None
+        )
+    )
+    agent.execute_tool_call = AsyncMock(
+        side_effect=execute or (lambda tool: {"text": tool["id"]})
+    )
+    agent.extract_last_user_message_for_memory = Mock(return_value="fixture")
+    agent.store_memory_if_available = Mock()
+    agent.set_custom_system_prompt = Mock()
+
+    def format_message(kind, data):
+        if "tool_use" in data:
+            return {
+                "role": "tool",
+                "tool_call_id": data["tool_use"]["id"],
+                "content": data["tool_result"],
+                "is_error": data.get("is_error", False),
+                "is_rejected": data.get("is_rejected", False),
+            }
+        return {
+            "role": "assistant",
+            "content": data.get("message", ""),
+            "tool_uses": data.get("tool_uses", []),
+        }
+
+    agent.format_message = format_message
+    iterator = iter(rounds)
+
+    def process_messages(history, callback, *, tools_enabled):
+        tools, chunks = next(iterator)
+
+        async def items(state):
+            callback(tools, TokenUsage(input_tokens=2, output_tokens=3))
+            text = ""
+            for chunk in chunks:
+                text += chunk
+                yield text, chunk, ("PRIVATE_THINKING", "PRIVATE_SIGNATURE")
+
+        return AgentResponseStream(
+            agent, lambda: {"encrypted_content": "PRIVATE_STATE"}, items
+        )
+
+    agent.process_messages = process_messages
+    return agent
+
+
+async def run(agent, writer=None, **kwargs):
+    return await agent_runner._run_agent_loop(
+        agent,
+        agent.history,
+        event_callback=writer,
+        tool_loop_guard=ToolLoopGuard(max_tool_rounds=10),
+        **kwargs,
+    )
+
+
+def test_writer_private_fresh_flush_close_and_visible_events(tmp_path):
+    path = tmp_path / "events.jsonl"
+    writer = JobEventWriter(str(path))
+    writer("job.started", {"agent": "offline"})
+    assert read_events(path)[0]["type"] == "job.started"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    writer("job.completed", {"attempt": 1})
+    writer.close()
+    writer.close()
+    writer("job.failed", {})
+    events = read_events(path)
+    assert [e["seq"] for e in events] == [1, 2]
+    assert all(e["v"] == 1 and e["timestamp"].endswith("+00:00") for e in events)
+    assert path.read_bytes().endswith(b"\n")
+    assert path.exists()
+
+
+@pytest.mark.parametrize(
+    "destination", ["existing", "symlink", "directory", "missing-parent", "fifo"]
+)
+def test_writer_never_overwrites_unsafe_destinations(destination, tmp_path):
+    target = tmp_path / "target"
+    target.write_text("unchanged")
+    path = tmp_path / "events"
+    if destination == "existing":
+        path.write_text("original")
+    elif destination == "symlink":
+        path.symlink_to(target)
+    elif destination == "directory":
+        path.mkdir()
+    elif destination == "fifo":
+        import os
+
+        os.mkfifo(path)
+    else:
+        path = path / "events"
+    writer = JobEventWriter(str(path))
+    writer("job.started", {})
+    writer.close()
+    assert target.read_text() == "unchanged"
+    if destination == "existing":
+        assert path.read_text() == "original"
+
+
+def test_usage_collision_resolved_before_creation(tmp_path):
+    path = tmp_path / "same"
+    alias = tmp_path / "alias"
+    alias.symlink_to(path)
+    with pytest.raises(ValueError, match="different files"):
+        JobEventWriter(str(path), str(alias))
+    assert not path.exists()
+
+
+def test_write_and_close_errors_disable_stream_without_payload_diagnostics(
+    tmp_path, monkeypatch
+):
+    writer = JobEventWriter(str(tmp_path / "events"))
+    original = writer._file
+    broken = Mock()
+    broken.write.side_effect = OSError("DO_NOT_LOG")
+    broken.close.side_effect = OSError("DO_NOT_LOG")
+    writer._file = broken
+    logs = Mock()
+    monkeypatch.setattr("AgentCrew.modules.agents.job_events.logger.warning", logs)
+    writer("assistant.delta", {"text": "DO_NOT_LOG"})
+    writer("job.completed", {})
+    writer.close()
+    original.close()
+    assert broken.write.call_count == 1
+    assert "DO_NOT_LOG" not in str(logs.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_parallel_result_is_live_before_batch_exit_but_history_stays_ordered(
+    tmp_path,
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    slow_started = asyncio.Event()
+    slow_release = asyncio.Event()
+    fast_done = asyncio.Event()
+
+    async def execute(tool):
+        if tool["id"] == "slow":
+            slow_started.set()
+            await slow_release.wait()
+        else:
+            await slow_started.wait()
+            fast_done.set()
+        return tool["id"]
+
+    agent = make_agent(
+        [([call("slow"), call("fast")], ["Inspect", " now"]), ([], ["Done"])], execute
+    )
+    progress = AsyncMock()
+    task = asyncio.create_task(run(agent, writer, progress_callback=progress))
+    try:
+        await asyncio.wait_for(fast_done.wait(), 2)
+        await asyncio.sleep(0)
+        events = read_events(path)
+        assert not task.done()
+        assert [
+            (e["call_id"], e["result"]) for e in events if e["type"] == "tool.result"
+        ] == [("fast", "fast")]
+        slow_release.set()
+        response, usage = await asyncio.wait_for(task, 2)
+    finally:
+        slow_release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        writer.close()
+    assert response == "Done"
+    assert usage.total_input_tokens == 4
+    assert [m["tool_call_id"] for m in agent.history if m["role"] == "tool"] == [
+        "slow",
+        "fast",
+    ]
+    events = read_events(path)
+    assert [e["text"] for e in events if e["type"] == "assistant.delta"] == [
+        "Inspect",
+        " now",
+        "Done",
+    ]
+    assert "PRIVATE_" not in path.read_text()
+    assert any(
+        c.args == ("thinking", "PRIVATE_THINKING") for c in progress.await_args_list
+    )
+    assert [e["type"] for e in events if e["type"].startswith("round.")] == [
+        "round.started",
+        "round.completed",
+    ] * 2
+    assert all(e["duration_ms"] >= 0 for e in events if e["type"] == "tool.result")
+
+
+@pytest.mark.asyncio
+async def test_disabled_observer_preserves_response_history_usage_and_validation():
+    tools = [
+        call("a"),
+        call("invalid", invalid=True),
+        call("barrier", "activate_skill"),
+    ]
+    records = []
+    for enabled in (False, True):
+        agent = make_agent([(tools, ["Checking"]), ([], ["Done"])])
+        events = []
+        result, usage = await run(
+            agent,
+            (lambda kind, fields, events=events: events.append((kind, fields)))
+            if enabled
+            else None,
+        )
+        assert agent.validate_tool_use.call_count == 3
+        assert agent.execute_tool_call.await_count == 2
+        records.append((result, asdict(usage), agent.history))
+    assert records[0] == records[1]
+
+
+@pytest.mark.asyncio
+async def test_paired_validation_hook_error_guard_and_barriers(tmp_path):
+    order = []
+
+    async def execute(tool):
+        order.append(tool["id"])
+        if tool["input"].get("reject"):
+            raise CancelOperation("RAW_EXCEPTION_SECRET")
+        if tool["input"].get("fail"):
+            raise RuntimeError("RAW_EXCEPTION_SECRET")
+        return "ok"
+
+    tools = [
+        call("parallel-reject", reject=True),
+        call("invalid", invalid=True),
+        call("sequential-reject", "activate_skill", reject=True),
+        call("parallel-fail", fail=True),
+        call("sequential-fail", "ask", fail=True),
+        call("success"),
+    ]
+    agent = make_agent([(tools, ["Checking"]), ([], ["Done"])], execute)
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    await run(agent, writer)
+    writer.close()
+    events = read_events(path)
+    results = [e for e in events if e["type"] == "tool.result"]
+    assert [e["status"] for e in results] == [
+        "rejected",
+        "validation_error",
+        "rejected",
+        "error",
+        "error",
+        "success",
+    ]
+    assert "RAW_EXCEPTION_SECRET" not in path.read_text()
+    assert agent.validate_tool_use.call_count == len(tools)
+    assert order == [t["id"] for t in tools if t["id"] != "invalid"]
+    for tool in tools:
+        assert [e["type"] for e in events if e.get("call_id") == tool["id"]] == [
+            "tool.call",
+            "tool.result",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_guard_omitted_calls_are_paired_and_not_executed():
+    repeated = [([call(str(i))], ["Checking"]) for i in range(5)]
+    agent = make_agent(repeated + [([], ["Done"])])
+    events = []
+    with pytest.raises(RuntimeError):
+        await run(
+            agent,
+            lambda kind, fields, events=events: events.append({"type": kind, **fields}),
+        )
+    assert agent.execute_tool_call.await_count == 2
+    assert agent.validate_tool_use.call_count == 2
+    results = [e for e in events if e["type"] == "tool.result"]
+    assert [e["status"] for e in results] == [
+        "success",
+        "success",
+        "guard_rejected",
+        "guard_rejected",
+        "guard_rejected",
+    ]
+    assert len([e for e in events if e["type"] == "round.started"]) == len(
+        [e for e in events if e["type"] == "round.completed"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["read_file", "activate_skill"])
+async def test_tool_cancellation_pairs_and_propagates(name):
+    async def execute(tool):
+        raise asyncio.CancelledError()
+
+    agent = make_agent([([call("cancel", name)], ["Checking"])], execute)
+    events = []
+    with pytest.raises(asyncio.CancelledError):
+        await run(
+            agent,
+            lambda kind, fields, events=events: events.append({"type": kind, **fields}),
+        )
+    assert [e["status"] for e in events if e["type"] == "tool.result"] == ["cancelled"]
+    assert events[-1] == {"type": "round.completed", "round": 1, "status": "cancelled"}
+    assert not any(m["role"] == "tool" for m in agent.history)
+
+
+@pytest.mark.asyncio
+async def test_empty_response_retry_and_exhaustion_events():
+    for rounds, fails in (([([], []), ([], ["Done"])], False), ([([], [])] * 6, True)):
+        agent = make_agent(rounds)
+        events = []
+        task = run(
+            agent,
+            lambda kind, fields, events=events: events.append({"type": kind, **fields}),
+        )
+        if fails:
+            with pytest.raises(RuntimeError, match="empty response"):
+                await task
+        else:
+            assert (await task)[0] == "Done"
+        retries = [e for e in events if e["type"] == "job.retry"]
+        assert len(retries) == (5 if fails else 1)
+        assert all(
+            e["scope"] == "request" and e["reason"] == "empty_response" for e in retries
+        )
+        assert len([e for e in events if e["type"] == "round.started"]) == len(rounds)
+        assert len([e for e in events if e["type"] == "round.completed"]) == len(rounds)
+
+
+def make_app(agent, validations=None):
+    @contextmanager
+    def host():
+        with asyncio.Runner() as runner:
+            yield runner
+
+    setup = SimpleNamespace(
+        resolve_runtime_model=Mock(
+            return_value=SimpleNamespace(provider="offline", model_id="offline")
+        ),
+        setup_services=Mock(return_value={}),
+        setup_agents=Mock(),
+    )
+    return SimpleNamespace(
+        _host_lifecycle=host,
+        setup=setup,
+        agent_manager=SimpleNamespace(
+            get_local_agent=Mock(return_value=agent),
+            select_agent_async=AsyncMock(return_value=True),
+        ),
+        _parse_output_schema=Mock(return_value=("schema prompt", {"type": "object"})),
+        _validate_response_against_schema=Mock(side_effect=validations),
+        _clean_json_response=lambda response: AgentCrewApplication._clean_json_response(
+            None, response
+        ),
+    )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_actual_job_schema_retries_usage_isolation_and_lifetime(
+    tmp_path, monkeypatch, enabled
+):
+    from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+    monkeypatch.setattr(ModelRegistry, "get_model_capabilities", Mock(return_value=[]))
+    agent = make_agent([([], ["invalid"]), ([], ['{"ok":true}'])])
+    app = make_app(agent, [(False, "Please retry"), (True, None)])
+    events_path = tmp_path / "events"
+    usage_path = tmp_path / "usage.json"
+    result = AgentCrewApplication.run_job(
+        app,
+        "fixture",
+        agent="offline",
+        events_file=str(events_path) if enabled else None,
+        token_usage_file=str(usage_path),
+        output_schema="schema",
+    )
+    assert result == '{"ok":true}'
+    assert "job." not in usage_path.read_text()
+    assert "input_tokens" in usage_path.read_text()
+    assert app._validate_response_against_schema.call_count == 2
+    assert "job." not in json.dumps(agent.history)
+    if enabled:
+        events = read_events(events_path)
+        assert events[0]["type"] == "job.started"
+        assert events[-1] == {**events[-1], "type": "job.completed", "attempt": 2}
+        assert events[-1]["schema_valid"] is True
+        assert [
+            (e["scope"], e["reason"], e["attempt"], e["next_attempt"])
+            for e in events
+            if e["type"] == "job.retry"
+        ] == [("schema", "schema_validation", 1, 2)]
+        assert [
+            (e["attempt"], e["round"]) for e in events if e["type"] == "round.started"
+        ] == [(1, 1), (2, 1)]
+        assert events_path.exists()
+    else:
+        assert not events_path.exists()
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("RAW_SECRET"), asyncio.CancelledError()]
+)
+def test_job_failure_closes_without_unlink_or_exception_payload(tmp_path, error):
+    agent = make_agent([])
+    app = make_app(agent)
+    app.setup.resolve_runtime_model.side_effect = error
+    path = tmp_path / "events"
+    with pytest.raises(type(error)):
+        AgentCrewApplication.run_job(
+            app, "fixture", agent="offline", events_file=str(path)
+        )
+    events = read_events(path)
+    assert [e["type"] for e in events] == ["job.started", "job.failed"]
+    assert events[-1]["status"] == (
+        "cancelled" if isinstance(error, asyncio.CancelledError) else "error"
+    )
+    assert "RAW_SECRET" not in path.read_text()
+
+
+@pytest.mark.parametrize("module_name", ["AgentCrew.main", "AgentCrew.main_docker"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_cli_parity_forwarding_and_clean_output(
+    module_name, enabled, monkeypatch, tmp_path
+):
+    module = importlib.import_module(module_name)
+    app = SimpleNamespace(run_job=Mock(return_value='{"final":true}'))
+    monkeypatch.setattr("AgentCrew.app.AgentCrewApplication", Mock(return_value=app))
+    arguments = ["fixture"]
+    path = str(tmp_path / "events")
+    if enabled:
+        arguments = ["--events-file", path, *arguments]
+    result = CliRunner().invoke(module.job, arguments)
+    assert result.exit_code == 0, result.output
+    assert result.stdout == '{"final":true}\n'
+    assert result.stderr == ""
+    assert app.run_job.call_args.kwargs["events_file"] == (path if enabled else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["error", "cancelled", "timeout"])
+async def test_interrupted_assistant_stream_closes_and_pairs_round(failure):
+    agent = make_agent([])
+    closed = asyncio.Event()
+
+    async def items(state):
+        try:
+            if failure == "timeout":
+                await asyncio.Event().wait()
+            yield "Visible", "Visible", ("PRIVATE_THINKING", "PRIVATE_SIGNATURE")
+            if failure == "cancelled":
+                raise asyncio.CancelledError()
+            raise RuntimeError("RAW_STREAM_SECRET")
+        finally:
+            closed.set()
+
+    agent.process_messages = lambda *args, **kwargs: AgentResponseStream(
+        agent, lambda: None, items
+    )
+    events = []
+    exception = {
+        "error": RuntimeError,
+        "cancelled": asyncio.CancelledError,
+        "timeout": TimeoutError,
+    }[failure]
+    with pytest.raises(exception):
+        await run(
+            agent,
+            lambda kind, fields: events.append({"type": kind, **fields}),
+            first_response_timeout=0.01,
+        )
+    assert closed.is_set()
+    completed = [event for event in events if event["type"] == "assistant.completed"]
+    assert completed == [
+        {
+            "type": "assistant.completed",
+            "round": 1,
+            "status": "cancelled" if failure == "cancelled" else "error",
+        }
+    ]
+    assert events[-1]["type"] == "round.completed"
+    assert "PRIVATE_" not in json.dumps(events)
+    assert "RAW_STREAM_SECRET" not in json.dumps(events)
+
+
+def test_schema_exhaustion_preserves_return_and_reports_not_valid(
+    tmp_path, monkeypatch
+):
+    from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+    monkeypatch.setattr(ModelRegistry, "get_model_capabilities", Mock(return_value=[]))
+    agent = make_agent([([], ["invalid"])] * 4)
+    app = make_app(agent, [(False, "retry")] * 4)
+    path = tmp_path / "events"
+    result = AgentCrewApplication.run_job(
+        app, "fixture", agent="offline", events_file=str(path), output_schema="schema"
+    )
+    assert result == "invalid"
+    events = read_events(path)
+    assert events[-1]["type"] == "job.completed"
+    assert events[-1]["schema_valid"] is False
+    assert events[-1]["attempt"] == 4
+    assert len([e for e in events if e["type"] == "job.retry"]) == 3
+
+
+@pytest.mark.parametrize("unavailable", ["existing", "write"])
+def test_actual_job_result_is_unaffected_by_unavailable_event_output(
+    tmp_path, monkeypatch, unavailable
+):
+    agent = make_agent([([], ["Done"])])
+    app = make_app(agent)
+    path = tmp_path / "events"
+    if unavailable == "existing":
+        path.write_text("do not overwrite")
+    else:
+
+        def broken_write(value):
+            raise OSError("RAW_WRITE_SECRET")
+
+        monkeypatch.setattr(
+            "AgentCrew.modules.agents.job_events._json_value", broken_write
+        )
+    assert (
+        AgentCrewApplication.run_job(
+            app, "fixture", agent="offline", events_file=str(path)
+        )
+        == "Done"
+    )
+    assert path.read_text() == ("do not overwrite" if unavailable == "existing" else "")
+
+
+@pytest.mark.asyncio
+async def test_observer_exception_does_not_change_job_loop():
+    agent = make_agent([([call("tool")], ["Check"]), ([], ["Done"])])
+
+    def broken_observer(event_type, fields):
+        raise RuntimeError("PRIVATE_OBSERVER_DETAIL")
+
+    assert (await run(agent, broken_observer))[0] == "Done"
+    assert agent.execute_tool_call.await_count == 1
+
+
+@pytest.mark.parametrize("module_name", ["AgentCrew.main", "AgentCrew.main_docker"])
+def test_cli_failure_output_contract(module_name, monkeypatch, tmp_path):
+    module = importlib.import_module(module_name)
+    app = SimpleNamespace(run_job=Mock(side_effect=RuntimeError("offline failure")))
+    monkeypatch.setattr("AgentCrew.app.AgentCrewApplication", Mock(return_value=app))
+    result = CliRunner().invoke(
+        module.job, ["--events-file", str(tmp_path / "events"), "fixture"]
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == "❌ Error: offline failure\n"
+
+
+def test_empty_schema_reports_null_without_changing_skipped_validation(
+    tmp_path, monkeypatch
+):
+    from AgentCrew.modules.llm.model_registry import ModelRegistry
+
+    monkeypatch.setattr(ModelRegistry, "get_model_capabilities", Mock(return_value=[]))
+    agent = make_agent([([], ['  {"unvalidated":true}  '])])
+    app = make_app(agent)
+    app._parse_output_schema.return_value = ("empty schema", {})
+    path = tmp_path / "events"
+    response = AgentCrewApplication.run_job(
+        app, "fixture", agent="offline", events_file=str(path), output_schema="{}"
+    )
+    assert response == '{"unvalidated":true}'
+    app._validate_response_against_schema.assert_not_called()
+    assert read_events(path)[-1]["schema_valid"] is None
+
+
+@pytest.fixture
+def visible_payload():
+    return {
+        "text": "  café 日本語 🙂\t\r\nnext line  ",
+        "json_text": ' {  "token" : "fixture", "type":"thinking", "a":1,"a":2 }\r\n',
+        "password": "fixture password text",
+        "token": "fixture token text",
+        "access_token": "fixture access text",
+        "api_key": "fixture key text",
+        "authorization": "Bearer fixture-value",
+        "private_key": "-----BEGIN PRIVATE KEY-----\nNOT_A_KEY\n-----END PRIVATE KEY-----",
+        "url": "https://fixture-user:fixture-value@example.invalid/path",
+        "data": "data:text/plain;base64,ordinary-visible-text",
+        "metadata": "metadata:ready data:ready",
+        "binary": "ordinary text, not an attachment",
+        "base64": "ordinary label",
+        "blob": "ordinary label",
+        "signature": "ordinary visible signature",
+        "thinking": "ordinary tool field, not a hidden stream block",
+        "reasoning": "ordinary visible tool field",
+        "history": ["readable release notes"],
+        "messages": ["readable notification"],
+        "message": {"role": "user", "content": "ordinary tool argument"},
+        "text_file": {
+            "type": "file",
+            "name": "notes.txt",
+            "data": "ordinary file text",
+            "text": "readable file text",
+        },
+        "browser_snapshot": "synthetic visible page text",
+        "name": "get_browser_content",
+        "recipient_name": "functions.perform_browser_keyboard_action",
+        "long_text": "X" * 2048,
+        "upstream": "[REDACTED]",
+        "nested": [None, True, 7, 1.25, {"type": ["ordinary", None], "role": []}],
+        "counts": {
+            "input_tokens": 2,
+            "billed_input_tokens": 2,
+            "total_input_tokens": 2,
+        },
+        "resource": {
+            "type": "resource",
+            "resource": {
+                "uri": "fixture://text",
+                "mimeType": "text/plain",
+                "text": "resource text\r\n",
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "name", ["read_file", "get_browser_content", "custom_browser_plugin"]
+)
+@pytest.mark.parametrize(
+    "event_type,field", [("tool.call", "input"), ("tool.result", "result")]
+)
+def test_tool_text_and_json_values_round_trip_exactly_without_redaction(
+    tmp_path, visible_payload, name, event_type, field
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    before = json.dumps(visible_payload, ensure_ascii=False)
+    identifier = "call_" + "x" * 200
+    writer(event_type, {"call_id": identifier, "name": name, field: visible_payload})
+    event = read_events(path)[0]
+    assert event[field] == visible_payload
+    assert event["call_id"] == identifier
+    assert event["name"] == name
+    assert json.dumps(visible_payload, ensure_ascii=False) == before
+    writer.close()
+    assert read_events(path)[0][field] == visible_payload
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "image", "source": {"type": "base64", "data": "MEDIA_PAYLOAD"}},
+        {"type": "image_url", "image_url": "MEDIA_PAYLOAD"},
+        {"type": "input_image", "image_url": "MEDIA_PAYLOAD"},
+        {"type": "audio", "data": "MEDIA_PAYLOAD"},
+        {"type": "video", "data": "MEDIA_PAYLOAD"},
+        {"type": "file", "file_data": "MEDIA_PAYLOAD"},
+        {"type": "base64", "data": "MEDIA_PAYLOAD"},
+        {"type": "blob", "data": "MEDIA_PAYLOAD"},
+        {
+            "type": "resource",
+            "resource": {"mimeType": "image/png", "blob": "MEDIA_PAYLOAD"},
+        },
+        {"mimeType": "application/octet-stream", "blob": "MEDIA_PAYLOAD"},
+        {"media_type": "image/png", "data": "MEDIA_PAYLOAD"},
+    ],
+)
+def test_explicit_media_attachments_stay_out_of_tool_events(tmp_path, block):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    writer(
+        "tool.result",
+        {
+            "name": "read_file",
+            "result": [
+                {"type": "text", "text": "visible before"},
+                block,
+                {"type": "text", "text": "visible after"},
+            ],
+        },
+    )
+    result = read_events(path)[0]["result"]
+    assert result == [
+        {"type": "text", "text": "visible before"},
+        OMITTED,
+        {"type": "text", "text": "visible after"},
+    ]
+    assert "MEDIA_PAYLOAD" not in path.read_text()
+    writer.close()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "reasoning",
+        "thinking",
+        "redacted_thinking",
+        "reasoning_content",
+        "analysis_text",
+    ],
+)
+def test_typed_nonvisible_blocks_stay_out_without_parsing_neighboring_text(
+    tmp_path, kind
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    quoted = ' { "type": "thinking", "text": "ordinary visible JSON string" } '
+    writer(
+        "tool.result",
+        {
+            "result": [
+                {"type": "text", "text": quoted},
+                {"type": kind, "text": "INTERNAL_ONLY", "content": "INTERNAL_ONLY"},
+                {"type": "text", "text": "visible after"},
+            ]
+        },
+    )
+    assert read_events(path)[0]["result"] == [
+        {"type": "text", "text": quoted},
+        OMITTED,
+        {"type": "text", "text": "visible after"},
+    ]
+    assert "INTERNAL_ONLY" not in path.read_text()
+    writer.close()
+
+
+def test_structural_conversion_omits_unsupported_values_cycles_and_internal_records(
+    tmp_path,
+):
+    class Opaque:
+        def __str__(self):
+            raise AssertionError("must not stringify opaque values")
+
+        def __repr__(self):
+            raise AssertionError("must not repr opaque values")
+
+        def model_dump(self):
+            raise AssertionError("must not dump opaque values")
+
+    cycle = []
+    cycle.append(cycle)
+    shared = {"text": "unchanged"}
+    internal = {
+        key: {"text": "INTERNAL_ONLY"}
+        for key in (
+            "_metadata",
+            "provider_state",
+            "provider_metadata",
+            "encrypted_content",
+            "thinking_content",
+            "thinking_signature",
+            "reasoning_content",
+        )
+    }
+    payload = {
+        "bytes": b"INTERNAL_ONLY",
+        "bytearray": bytearray(b"INTERNAL_ONLY"),
+        "memoryview": memoryview(b"INTERNAL_ONLY"),
+        "opaque": Opaque(),
+        "exception": RuntimeError("INTERNAL_ONLY"),
+        "cycle": cycle,
+        "nonfinite": [float("nan"), float("inf"), -float("inf")],
+        "nonstring_keys": {1: "unsupported map"},
+        "internal": internal,
+        "raw_history": [{"role": "assistant", "content": "INTERNAL_ONLY"}],
+        "tool_history": [
+            {"role": "assistant", "tool_calls": [{"id": "INTERNAL_ONLY"}]}
+        ],
+        "tuple": ("plain", 1),
+        "shared": [shared, shared],
+    }
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    writer("tool.result", {"result": payload})
+    result = read_events(path)[0]["result"]
+    assert result == {
+        "bytes": OMITTED,
+        "bytearray": OMITTED,
+        "memoryview": OMITTED,
+        "opaque": OMITTED,
+        "exception": OMITTED,
+        "cycle": [OMITTED],
+        "nonfinite": [OMITTED] * 3,
+        "nonstring_keys": OMITTED,
+        "internal": dict.fromkeys(internal, OMITTED),
+        "raw_history": [OMITTED],
+        "tool_history": [OMITTED],
+        "tuple": ["plain", 1],
+        "shared": [shared, shared],
+    }
+    assert cycle[0] is cycle
+    assert "INTERNAL_ONLY" not in path.read_text()
+    writer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["finish", "error", "cancelled"])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["One complete visible word"],
+        ["Authorization: Bearer ", "fixture-value", "\r\n"],
+        [
+            "private_key: -----BEGIN PRIVATE KEY-----\n",
+            "NOT_A_KEY\n",
+            "-----END PRIVATE KEY-----\n",
+        ],
+        ["https://fixture-user:", "fixture-value", "@example.invalid/path"],
+        ["data:", "text/plain;base64,", "ordinary-visible-text"],
+        list("café 日本語 🙂\t\r\nend"),
+        [" \t\r\n", "", "✓", "\n"],
+        [' {  "token" : "fixture", "a":1,"a":2 }\r\n'],
+        ["X" * 2048],
+    ],
+)
+async def test_each_visible_delta_is_exact_and_live_before_stream_exit(
+    tmp_path, chunks, ending
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    agent = make_agent([])
+    pending = asyncio.Event()
+    release = asyncio.Event()
+    progress = AsyncMock()
+    seen = []
+
+    async def items(state, callback):
+        callback([], TokenUsage(input_tokens=2, output_tokens=3))
+        cumulative = ""
+        for chunk in chunks:
+            cumulative += chunk
+            yield (
+                cumulative,
+                chunk,
+                ("INTERNAL_STREAM_THINKING", "INTERNAL_STREAM_SIGNATURE"),
+            )
+            if chunk:
+                seen.append(chunk)
+            assert [
+                event["text"]
+                for event in read_events(path)
+                if event["type"] == "assistant.delta"
+            ] == seen
+        pending.set()
+        await release.wait()
+        if ending == "error":
+            raise RuntimeError("INTERNAL_STREAM_EXCEPTION")
+        if ending == "cancelled":
+            raise asyncio.CancelledError()
+
+    def process_messages(history, callback, *, tools_enabled):
+        return AgentResponseStream(
+            agent,
+            lambda: {"encrypted_content": "INTERNAL_PROVIDER_STATE"},
+            lambda state: items(state, callback),
+        )
+
+    agent.process_messages = process_messages
+    task = asyncio.create_task(run(agent, writer, progress_callback=progress))
+    ready = asyncio.create_task(pending.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {task, ready}, timeout=2, return_when=asyncio.FIRST_COMPLETED
+        )
+        if task in done:
+            await task
+        assert ready in done
+        assert not task.done()
+        events = read_events(path)
+        assert [
+            event["text"] for event in events if event["type"] == "assistant.delta"
+        ] == [chunk for chunk in chunks if chunk]
+        assert not any(event["type"] == "assistant.completed" for event in events)
+        release.set()
+        if ending == "finish":
+            response, usage = await task
+            assert response == "".join(chunks)
+            assert usage.total_input_tokens == 2
+        else:
+            with pytest.raises(
+                RuntimeError if ending == "error" else asyncio.CancelledError
+            ):
+                await task
+    finally:
+        release.set()
+        for active in (task, ready):
+            if not active.done():
+                active.cancel()
+        await asyncio.gather(task, ready, return_exceptions=True)
+        writer.close()
+    events = read_events(path)
+    assert [
+        event["text"] for event in events if event["type"] == "assistant.delta"
+    ] == [chunk for chunk in chunks if chunk]
+    assert [
+        event["status"] for event in events if event["type"] == "assistant.completed"
+    ] == [{"finish": "completed", "error": "error", "cancelled": "cancelled"}[ending]]
+    assert events[-1]["type"] == "round.completed"
+    assert [
+        item.args[1] for item in progress.await_args_list if item.args[0] == "response"
+    ] == [chunk for chunk in chunks if chunk]
+    assert "INTERNAL_STREAM_" not in path.read_text()
+    assert "INTERNAL_PROVIDER_STATE" not in path.read_text()
+
+
+@pytest.mark.asyncio
+async def test_runner_emits_original_tool_input_and_result_without_channel_masking(
+    tmp_path, visible_payload
+):
+    path = tmp_path / "events"
+    writer = JobEventWriter(str(path))
+    tool = {"id": "exact", "name": "get_browser_content", "input": visible_payload}
+    agent = make_agent([([tool], ["Inspect "]), ([], ["Done"])])
+    agent.execute_tool_call = AsyncMock(return_value=visible_payload)
+    response, _usage = await run(agent, writer)
+    writer.close()
+    assert response == "Done"
+    events = read_events(path)
+    assert [e["input"] for e in events if e["type"] == "tool.call"] == [visible_payload]
+    assert [e["result"] for e in events if e["type"] == "tool.result"] == [
+        visible_payload
+    ]
+    assert agent.execute_tool_call.await_args.args == (tool,)
+    assert [m["content"] for m in agent.history if m["role"] == "tool"] == [
+        visible_payload
+    ]
+
+
+@pytest.mark.parametrize("module_name", ["AgentCrew.main", "AgentCrew.main_docker"])
+def test_events_help_warns_about_unredacted_private_temporary_output(module_name):
+    module = importlib.import_module(module_name)
+    result = CliRunner().invoke(module.job, ["--help"])
+    assert result.exit_code == 0
+    help_text = " ".join(result.output.split())
+    assert "Unredacted" in help_text
+    assert "private file" in help_text
+    assert "drain/delete promptly" in help_text

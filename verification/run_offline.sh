@@ -52,6 +52,7 @@ result = pytest.main([
     "--basetemp", os.path.join(os.environ["TMPDIR"], "pytest"),
     "verification/browser/test_observation_models.py",
     "verification/runtime/test_parallel_executor.py",
+    "verification/runtime/test_job_events.py",
     "verification/runtime/test_tool_rejection.py",
     "verification/runtime/test_mcp_resource_content.py",
     "verification/runtime/test_a2a_exit.py",

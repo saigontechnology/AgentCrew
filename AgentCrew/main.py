@@ -570,6 +570,12 @@ def acp_agent(
     type=click.Path(),
     help="Write token usage as JSON to this file",
 )
+@click.option(
+    "--events-file",
+    default=None,
+    type=click.Path(),
+    help="Unredacted live job text; use a fresh private file and drain/delete promptly",
+)
 @click.argument(
     "task",
     nargs=1,
@@ -591,6 +597,7 @@ def job(
     memory_path,
     output_schema,
     token_usage_file,
+    events_file,
     task,
     files,
     trusted_project_plugins,
@@ -618,6 +625,7 @@ def job(
             memory_path=memory_path,
             output_schema=output_schema,
             token_usage_file=token_usage_file,
+            events_file=events_file,
             reason_effort=reason_effort,
         )
         click.echo(response)
